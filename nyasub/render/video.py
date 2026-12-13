@@ -139,8 +139,9 @@ def _safe(name):
     return re.sub(r"[^\w\-]+", "_", name, flags=re.UNICODE).strip("_") or "font"
 
 
-def collect_fonts(ass_paths, out_dir, mode="subset"):
+def collect_fonts(ass_paths, out_dir, mode="subset", extra_fonts=None):
     """把 ASS 用到的字体放进 out_dir。mode：subset 只含用到的字 / full 完整字体。
+    extra_fonts：{family: Path/str}，项目内置的附加字体（如 ARIB-TTML 外字字体 NyaSubAribGaiji）。
     返回 (字体文件列表, 提示列表)。"""
     if mode == "none":
         return [], []
@@ -153,7 +154,11 @@ def collect_fonts(ass_paths, out_dir, mode="subset"):
     out_dir.mkdir(parents=True)
     files, notes, done = [], [], {}
     for (family, bold), chars in sorted(want.items()):
-        hit = fonts.find(family, bold)
+        extra = (extra_fonts or {}).get(family)
+        if extra and Path(extra).exists():
+            hit = (str(extra), 0, False)
+        else:
+            hit = fonts.find(family, bold)
         if not hit:
             notes.append(f"找不到字体「{family}」，没有嵌入（播放端会换成别的字体）")
             continue

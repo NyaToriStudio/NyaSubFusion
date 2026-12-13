@@ -21,11 +21,28 @@ def ts(t):
 
 
 _PUA = re.compile(r"[\uE000-\uF8FF]+")
+GAIJI_FONT = "NyaSubAribGaiji"
 
 
-def esc(text):
-    clean = _PUA.sub("", text or "")
-    return clean.replace("{", "｛").replace("}", "｝").replace("\r", "").replace("\\N", "\n").replace("\n", "\\N")
+def esc(text, gaiji=None, restore_font=""):
+    raw = text or ""
+    if not gaiji:
+        clean = _PUA.sub("", raw)
+        return clean.replace("{", "｛").replace("}", "｝").replace("\r", "").replace("\\N", "\n").replace("\n", "\\N")
+    out, buf = [], []
+    for ch in raw:
+        cp = ord(ch)
+        if 0xE000 <= cp <= 0xF8FF:
+            if cp in gaiji:
+                buf.append(ch)
+            continue
+        if buf:
+            out.append(f"{{\\fn{GAIJI_FONT}}}{''.join(buf)}{{\\fn{restore_font}}}")
+            buf.clear()
+        out.append(ch.replace("{", "｛").replace("}", "｝"))
+    if buf:
+        out.append(f"{{\\fn{GAIJI_FONT}}}{''.join(buf)}{{\\fn{restore_font}}}")
+    return "".join(out).replace("\r", "").replace("\\N", "\n").replace("\n", "\\N")
 
 
 def color(hex_rgb, alpha=0):
@@ -892,8 +909,9 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
     return px, py, used, placed
 
 
-def write(path, items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fallback="main"):
-    """items 来自 layout.build。hardsub_boxes：[{start, end, rect, vertical}]，原画面硬字幕的位置。"""
+def write(path, items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fallback="main", gaiji=None):
+    """items 来自 layout.build。hardsub_boxes：[{start, end, rect, vertical}]，原画面硬字幕的位置。
+    gaiji：ARIB-TTML 内嵌外字字体（NyaSubAribGaiji）包含的未映射私有区码位集合；传入时保留并用 \\fn 切字体，供 MKV / 压制内嵌渲染。"""
     px, py, used, placed = place(items, profile, styles, aspect, hardsub_boxes, margin_v, fallback)
     out = [header(px, py, used)]
     for p in placed:
@@ -901,8 +919,9 @@ def write(path, items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46
         layer_no = p.get("ass_layer", 1 if p["kind"] == "info" else 0)
         if p.get("vchars"):  # 竖排：一个字一个事件，各自定位（各家播放器显示得都一样）
             st_name = p.get("style") or it["layers"][0][0].style
+            st_font = used[st_name].font if st_name in used else ""
             out += [f"Dialogue: {layer_no},{ts(it['start'])},{ts(it['end'])},{st_name},,0,0,0,,{{\\an5\\pos({x},{y})}}{c}"
-                    for x, y, ch in p["vchars"] if (c := esc(ch))]
+                    for x, y, ch in p["vchars"] if (c := esc(ch, gaiji, st_font))]
             continue
         if p["ruby"]:
             an = p.get("an") or 2
@@ -911,12 +930,13 @@ def write(path, items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46
                 bottom = p["y"] + total_h if an >= 7 else (p["y"] + total_h / 2 if an >= 4 else p["y"])
             else:
                 bottom = py - p["margin_v"]
-            out += _positioned(it, p["rows"], px, bottom, p.get("x"), an=an, layer_no=layer_no)
+            out += _positioned(it, p["rows"], px, bottom, p.get("x"), an=an, layer_no=layer_no, gaiji=gaiji)
             continue
         first = it["layers"][0][0].style
         parts = []
         for _, (ly, _, lines) in enumerate(it["layers"]):
-            seg = esc("\n".join(plain(l) for l in lines))
+            st_font = used[ly.style].font if ly.style in used else ""
+            seg = esc("\n".join(plain(l) for l in lines), gaiji, st_font)
             if seg:
                 parts.append(seg if not parts else f"{{\\r{ly.style}}}{seg}")
         if not parts:
@@ -968,7 +988,7 @@ def _rows(it, used):
     return rows
 
 
-def _positioned(it, rows, px, bottom, cx=None, an=2, layer_no=0):
+def _positioned(it, rows, px, bottom, cx=None, an=2, layer_no=0, gaiji=None):
     """逐块定位：底字和注音都用 \\an2 以同一个中心 x 定位，注音一定正好在底字上方；
     宽度只影响块与块之间的间距。没有注音的块用 \\an1 从左边定位。
     an 的列（1/4/7 左对齐、2/5/8 居中、3/6/9 右对齐）决定每行的起始横坐标。"""
@@ -988,12 +1008,12 @@ def _positioned(it, rows, px, bottom, cx=None, an=2, layer_no=0):
         col = _inline_color(ly.annotate.color) if ly.annotate.color else ""
         bord = st.outline * ly.annotate.size
         for text, rt, bw, cw in r["chunks"]:
-            body = esc(text).replace(" ", "\\h")
+            body = esc(text, gaiji, st.font).replace(" ", "\\h")
             if rt:
                 cx_ = round(x + cw / 2)
                 out.append(f"Dialogue: {layer_no},{t0},{t1},{ly.style},ruby,0,0,0,,{{\\an2\\pos({cx_},{round(y)})}}{body}")
                 out.append(f"Dialogue: {layer_no},{t0},{t1},{ly.style},ruby,0,0,0,,{{\\an2\\pos({cx_},{round(ruby_y)})"
-                           f"\\fs{r['rsize']:.0f}\\bord{bord:.1f}\\shad{st.shadow * ly.annotate.size:.1f}{col}}}{esc(rt)}")
+                           f"\\fs{r['rsize']:.0f}\\bord{bord:.1f}\\shad{st.shadow * ly.annotate.size:.1f}{col}}}{esc(rt, gaiji, st.font)}")
             elif text:
                 out.append(f"Dialogue: {layer_no},{t0},{t1},{ly.style},ruby,0,0,0,,{{\\an1\\pos({round(x + (cw - bw) / 2)},{round(y)})}}{body}")
             x += cw

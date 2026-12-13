@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 
 from ..sources.subtitle import OWN_MARK, _NS, _TTML_DOC, _ttml_time, extract_arib_ttml_glyphs, resolve_arib_svg_map
 from . import fonts
-from .ass import ts
+from .ass import esc as ass_esc, ts
 
 # 电视机上的字幕字体是丸ゴシック；电脑上按这个顺序找（圆体优先，其次等宽的哥特体：ARIB 每个字占固定宽度）
 FONTS = ("Kosugi Maru", "M PLUS Rounded 1c", "Zen Maru Gothic", "Hiragino Maru Gothic ProN", "BIZ UDGothic",
@@ -108,7 +108,7 @@ def parse_ttml(path):
     return out, canvas
 
 
-def _box_events(b, start, end, font, em_scale):
+def _box_events(b, start, end, font, em_scale, gaiji=None):
     bg = _rgba(b["bg"])
     lines = []
     t0, t1 = ts(start), ts(end)
@@ -126,7 +126,7 @@ def _box_events(b, start, end, font, em_scale):
         if tag != cur:
             text += "{" + tag + "}"
             cur = tag
-        text += s["text"].replace("{", "｛").replace("}", "｝").replace("\n", "")
+        text += ass_esc(s["text"].replace("\n", ""), gaiji, font)
     lines.append(f"Dialogue: 1,{t0},{t1},Broadcast,,0,0,0,,{{\\an4\\pos({x},{y + h / 2:g}){edge}}}{text}")
     return lines
 
@@ -146,6 +146,9 @@ def _header(canvas, font, size):
 def ttml_to_ass(path, out, offset=0.0, font=""):
     """ARIB-TTML → 原样的 ASS。offset：字幕对时算出的偏移（秒，加到每条的时间上）。返回写了几条字幕。"""
     docs, canvas = parse_ttml(path)
+    glyphs = extract_arib_ttml_glyphs(path)
+    svg_map = resolve_arib_svg_map(glyphs) if glyphs else {}
+    gaiji = {cp for cp in glyphs if cp not in svg_map} or None
     font = pick_font(font)
     em_scale = fonts.metrics(font).em_scale
     body = []
@@ -154,7 +157,7 @@ def ttml_to_ass(path, out, offset=0.0, font=""):
         if b <= 0:
             continue
         for box in d["boxes"]:
-            body += _box_events(box, max(0.0, a), b, font, em_scale)
+            body += _box_events(box, max(0.0, a), b, font, em_scale, gaiji=gaiji)
     size = round(canvas[1] / 15 / em_scale)
     with open(out, "w", encoding="utf-8-sig", newline="\n") as f:
         f.write(_header(canvas, font, size) + "\n" + "\n".join(body) + "\n")

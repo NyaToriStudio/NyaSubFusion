@@ -524,13 +524,15 @@ export function EditorPage() {
         return;
       }
       const blurControl = () => { if (active && active !== document.body) active.blur?.(); };
+      // 画面上点选了一条字幕时，方向键让给 SubtitleOverlay 微调位置（两个监听都在捕获阶段，Editor 先注册，须显式让位）
+      const subPicked = !!document.querySelector(".subs .drag.picked");
       // ↑↓ 上下条（不滚列表、不误改已失焦/残留焦点的 select 或 slider），←→ 后退 / 前进 2 秒（Shift 10 秒）
-      if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !mod && !e.altKey) {
+      if (!subPicked && (e.key === "ArrowUp" || e.key === "ArrowDown") && !mod && !e.altKey) {
         e.preventDefault();
         blurControl();
         step(e.key === "ArrowUp" ? -1 : 1);
       }
-      if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !mod && !e.altKey) {
+      if (!subPicked && (e.key === "ArrowLeft" || e.key === "ArrowRight") && !mod && !e.altKey) {
         e.preventDefault();
         blurControl();
         const curT = player.current?.currentTime() ?? timeRef.current;

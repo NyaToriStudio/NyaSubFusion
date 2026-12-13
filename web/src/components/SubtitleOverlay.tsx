@@ -207,6 +207,9 @@ function useDrag(it: PreviewItem, ctl?: Ctl) {
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    // 防止点击画面字幕时焦点仍留在右栏输入框/下拉框上，导致紧接着按方向键微调位置被拦截
+    const active = document.activeElement as HTMLElement | null;
+    if (active && active !== document.body) active.blur?.();
     const node = e.currentTarget, sub = node.closest(".subs") as HTMLElement;
     const x0 = e.clientX, y0 = e.clientY;
     const start = offRef.current ?? [0, 0];

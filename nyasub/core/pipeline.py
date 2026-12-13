@@ -1541,10 +1541,34 @@ class Run:
             out.append(c)
         return out
 
+    def _arib_gaiji(self):
+        """若本集 4K ARIB-TTML 有无法转成标准 Unicode 的 SVG 外字，生成/复用 arib_glyphs.ttf 并返回 (ttf路径, 未映射码位集合)。"""
+        from ..sources import subtitle
+
+        bins = sorted(self.proj.root.glob("media/arib_ttml_*.bin"))
+        if not bins:
+            return None, set()
+        glyphs = subtitle.extract_arib_ttml_glyphs(bins[0])
+        if not glyphs:
+            return None, set()
+        svg_map = subtitle.resolve_arib_svg_map(glyphs)
+        unmapped = {cp for cp in glyphs if cp not in svg_map}
+        if not unmapped:
+            return None, set()
+        ttf_path = self.proj.media("arib_glyphs.ttf")
+        if not ttf_path.exists() or ttf_path.stat().st_mtime < bins[0].stat().st_mtime:
+            data = subtitle.build_arib_gaiji_ttf(glyphs)
+            if not data:
+                return None, set()
+            ttf_path.parent.mkdir(parents=True, exist_ok=True)
+            ttf_path.write_bytes(data)
+        return ttf_path, unmapped
+
     def _render(self, cues, tokens, aspect, boxes, only=None):
         from ..render import ass, layout, srt
 
         self._learn_words()
+        _, gaiji_cps = self._arib_gaiji()
         targets = {lang.canonical(t) for t in self.cfg.project.targets}
         seen = set()
         written = []
@@ -1563,7 +1587,8 @@ class Run:
             items = layout.build(cues, prof, self.cfg, self.src, tokens, ocr_rects=ocr_rects)
             path = self.proj.video.with_name(name)
             if prof.format == "ass":
-                ass.write(str(path), items, prof, self.cfg.render.styles, aspect, boxes, fallback=self.cfg.render.fallback_style)
+                ass.write(str(path), items, prof, self.cfg.render.styles, aspect, boxes,
+                          fallback=self.cfg.render.fallback_style, gaiji=gaiji_cps or None)
             else:
                 srt.write(str(path), items)
             log(f"已输出「{prof.name}」：{name}")
@@ -1777,7 +1802,9 @@ class Run:
                 tracks[0] = dict(tracks[0], path=self._srt_for_burn(tracks[0]))
             ass_files = [t["path"] for t in tracks if str(t["path"]).endswith(".ass")]
             fmode = "subset" if mode == "burn" else vc.fonts
-            files, notes = video.collect_fonts(ass_files, self.proj.media(f"{mode}_fonts"), fmode)
+            gaiji_ttf, _ = self._arib_gaiji()
+            extra_fonts = {"NyaSubAribGaiji": gaiji_ttf} if gaiji_ttf else None
+            files, notes = video.collect_fonts(ass_files, self.proj.media(f"{mode}_fonts"), fmode, extra_fonts=extra_fonts)
             for n in notes:
                 log(n)
             if files:

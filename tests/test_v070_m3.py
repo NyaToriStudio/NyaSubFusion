@@ -207,3 +207,59 @@ def test_arib_ttml_svg_gaiji_resolves_in_broadcast_and_kanji_cache(tmp_path, mon
     docs, _ = broadcast.parse_ttml(str(bin_path))
     assert docs[0]["boxes"][0]["spans"][0]["text"] == "材料は\u3000葛。"
     assert len(calls) == 1
+
+
+def test_unmapped_arib_gaiji_embeds_into_ass_and_mkv_font_collection(tmp_path):
+    """无法转标准 Unicode 的 ARIB-TTML 特殊符号外字：ASS 用 \\fnNyaSubAribGaiji 切字体并恢复当前层字体，MKV/压制可自动收集并子集化内嵌该字体。"""
+    from fontTools.ttLib import TTFont
+    from nyasub.core.config import Config, LayerCfg, LayoutCfg, ProfileCfg
+    from nyasub.render import ass, broadcast, layout, video
+    from nyasub.sources import subtitle
+
+    icon_d = "M100,200 C150,400 350,400 400,200 L400,800 z"
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg"><defs><font>
+      <font-face units-per-em="1024" ascent="920" descent="104" />
+      <glyph unicode="&#xe099;" horiz-adv-x="1024" d="{icon_d}" />
+    </font></defs></svg>"""
+    ttml = """<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling" xml:lang="ja">
+  <head><styling><style xml:id="b" tts:fontSize="144px 144px"/></styling>
+  <layout><region xml:id="r" tts:origin="100px 800px" tts:extent="800px 200px"/></layout></head>
+  <body><div begin="00:00:01.000" end="00:00:04.000">
+    <p region="r"><span style="b">記号&#xe099;あり</span></p>
+  </div></body>
+</tt>"""
+    bin_path = tmp_path / "arib_ttml_2.bin"
+    bin_path.write_bytes((svg + ttml).encode("utf-8"))
+
+    glyphs = subtitle.extract_arib_ttml_glyphs(bin_path)
+    ttf_path = tmp_path / "arib_glyphs.ttf"
+    ttf_path.write_bytes(subtitle.build_arib_gaiji_ttf(glyphs))
+
+    # 1) 双语 ASS 导出：保留 0xE099 并切 NyaSubAribGaiji，再恢复到 sub 层字体（Yu Gothic）
+    cfg = Config()
+    cfg.render.layouts["bi"] = LayoutCfg(layers=[
+        LayerCfg(role="translation", lang="zh-Hans", style="main"),
+        LayerCfg(role="original", style="sub"),
+    ])
+    prof = ProfileCfg(name="bi", default_layout="bi")
+    cues = [{"id": "q1", "start": 1.0, "end": 4.0, "type": "dialogue", "onscreen": False,
+             "orig": {"lang": "ja", "text": "記号\ue099あり"}, "tr": {"zh-Hans": {"text": "有记号"}}, "sources": ["c1"]}]
+    items = layout.build(cues, prof, cfg, "ja")
+    ass_path = tmp_path / "out.ass"
+    ass.write(ass_path, items, prof, cfg.render.styles, 16 / 9, [], gaiji={0xE099})
+    ass_txt = ass_path.read_text(encoding="utf-8-sig")
+    sub_font = cfg.render.styles["sub"].font
+    assert f"{{\\fnNyaSubAribGaiji}}\ue099{{\\fn{sub_font}}}" in ass_txt
+
+    # 2) 广播原样 ASS 同样用 NyaSubAribGaiji 包装未映射外字
+    bc_path = tmp_path / "bc.ass"
+    broadcast.ttml_to_ass(bin_path, bc_path, font="MS Gothic")
+    assert "{\\fnNyaSubAribGaiji}\ue099{\\fnMS Gothic}" in bc_path.read_text(encoding="utf-8-sig")
+
+    # 3) MKV 封装 / 压制字体收集：自动带上并子集化 NyaSubAribGaiji.ttf
+    files, _ = video.collect_fonts([ass_path], tmp_path / "mux_fonts", mode="subset",
+                                   extra_fonts={"NyaSubAribGaiji": ttf_path})
+    gaiji_files = [f for f in files if f.name == "NyaSubAribGaiji.ttf"]
+    assert len(gaiji_files) == 1
+    assert 0xE099 in TTFont(gaiji_files[0]).getBestCmap()
