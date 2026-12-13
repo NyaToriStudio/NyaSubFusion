@@ -334,3 +334,46 @@ def test_refine_ocr_outage_circuit_breaker_does_not_poison_text_local(tmp_path, 
     evs2 = [dict(e) for e in base_evs[:3]]
     out2 = refine.refine_ocr(evs2, Config(), str(tmp_path), None, video=str(vid), size=(320, 180))
     assert len(out2) == 3 and not any("text_local" in e for e in out2)
+
+    # 3) 偶发单帧 503：不静默放行进入后续翻译，抛错暂停以便基于 llm_cache 秒续补跑
+    calls_one = []
+
+    class OneBlip503:
+        kind = "openai"
+
+        def chat_json(self, system, *_a, **_k):
+            calls_one.append(1)
+            if len(calls_one) == 2:
+                raise RuntimeError("大模型接口多次失败：Error code: 503")
+            if "特写" in system:
+                return {"text": "テスト字幕", "kind": "caption"}
+            return {"items": []}
+
+    monkeypatch.setattr(client, "LLM", lambda *a, **k: OneBlip503())
+    evs3 = [dict(e) for e in base_evs[:3]]
+    with pytest.raises(RuntimeError, match="已暂停后续流程"):
+        refine.refine_ocr(evs3, Config(), str(tmp_path), None, video=str(vid), size=(320, 180))
+
+    # 4) 中途宕机（前 1 批成功、随后连续 2 批 503）：同样立即熔断中止，不跑完剩余批次
+    calls_mid = []
+
+    class MidOutage503:
+        kind = "openai"
+
+        def chat_json(self, system, *_a, **_k):
+            if "特写" in system:
+                return {"text": "ok", "kind": "caption"}
+            calls_mid.append(1)
+            if len(calls_mid) > 12:
+                raise RuntimeError("大模型接口多次失败：Error code: 503")
+            return {"items": []}
+
+    monkeypatch.setattr(client, "LLM", lambda *a, **k: MidOutage503())
+    evs4 = [dict(e) for e in base_evs] + [
+        {"id": f"o{i}", "start": float(i * 2), "end": float(i * 2 + 1.5), "snap_t": float(i * 2 + 0.5),
+         "text": f"テスト字幕{i}", "rect": [0.2, 0.88, 0.8, 0.96], "vertical": False, "lines": 1, "zone": "bottom", "score": 0.99}
+        for i in range(31, 45)
+    ]
+    with pytest.raises(RuntimeError, match="连续多批全部失败"):
+        refine.refine_ocr(evs4, Config(), str(tmp_path), None, video=str(vid), size=(320, 180))
+    assert len(calls_mid) == 36  # 第 1 批 12 帧成功 + 第 2/3 批 24 帧失败后立即熔断，不再跑第 4 批

@@ -658,7 +658,7 @@ class _Frame:
         return p if _imwrite(p, c) else None
 
 
-def _recheck_path(llm, p, cands):
+def _recheck_path(llm, p, cands, errors=None):
     """给定已裁好的特写图路径，问视觉模型并返回 {"text", "kind"}（失败或无图返回 {}）。"""
     if not p:
         return {}
@@ -671,6 +671,8 @@ def _recheck_path(llm, p, cands):
         raise
     except Exception as ex:
         log(f"  特写再问失败：{ex}")
+        if errors is not None:
+            errors.append(ex)
         return {}
     return {"text": (g.get("text") or "").strip().replace(" / ", "\n"),
             **({"kind": g["kind"]} if g.get("kind") in ("caption", "scene") else {})}
@@ -915,18 +917,22 @@ def _refine_frames(llm, events, todo, cfg, workdir, video, size, unread=(), work
     os.makedirs(read_dir, exist_ok=True)
     gone, added, short = set(), [], []
     n = {"read": 0, "matched": 0, "merged": 0, "missed": 0, "recheck": 0, "unseen": 0, "retimed": 0, "kept_local": 0,
-         "unconfirmed": 0, "frames_ok": 0, "api_err": 0}
+         "unconfirmed": 0, "frames_ok": 0, "api_err": 0, "recheck_err": 0, "last_err": ""}
     chunk = 12  # 原分辨率的整帧一张几 MB：一次截一小批，用完就删
     try:
         _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width, regions, frame_dir, read_dir,
                      gone, added, short, n, workdir, hints, workers=workers, skip_small_scene=skip_small_scene)
-    except FatalLLMError as ex:  # 已经复核过一部分的留着结果；第一帧就报鉴权 / 余额 / 模型不存在则直接上抛，不写坏缓存
-        if getattr(ex, "status", None) in (401, 402, 403, 404) and n["frames_ok"] == 0 and n["recheck"] == 0:
+    except FatalLLMError as ex:  # 鉴权 / 余额 / 模型不存在（含中途 402 欠费）直接中断，已成功帧在 llm_cache 里可秒续；仅不支持图片等温和跳过
+        if getattr(ex, "status", None) in (401, 402, 403, 404):
             raise
         _fatal(ex)
         short = []
-    if n["api_err"] > 0 and n["frames_ok"] == 0 and n["recheck"] == 0:
-        raise RuntimeError(f"视觉复核接口全部失败（{n['api_err']} 帧请求失败，0 帧成功），未写入阶段缓存，请待接口恢复后重试")
+    if n["api_err"] > 0 or n["recheck_err"] > 0:
+        raise RuntimeError(
+            f"视觉复核有 {n['api_err']} 帧、{n['recheck_err']} 次特写因接口报错未能完成"
+            f"（已成功 {n['frames_ok']} 帧均已缓存），已暂停后续流程以保护识别与翻译效果；"
+            f"待接口恢复后重试即可只补跑失败项并继续：{n['last_err']}"
+        )
     progress(len(times), len(times), "复核")
     n["missed"] = len(added)
     log(f"  模型读到 {n['read']} 块字：对上本地 {n['matched']} 条（其中 {n['retimed']} 条本地只认出一小块、重新找了时间），"
@@ -1201,6 +1207,7 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
             if err is not None:
                 n["api_err"] += 1
                 last_api_err = err
+                n["last_err"] = str(err)
                 if batch_all_api_err:
                     log(f"  {t:.1f}s 这一帧复核失败（{err}）")
                 else:
@@ -1232,9 +1239,12 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
                                          recheck_jobs, ti, skip_small_scene=skip_small_scene)
             plans.append((ti, t, frame, key, boxes, g_entries, m_cands))
 
-        if batch_all_api_err and dead_batches >= 2 and n["frames_ok"] == 0 and n["recheck"] == 0:
+        if batch_all_api_err and dead_batches >= 2:
             shutil.rmtree(frame_dir, ignore_errors=True)
-            raise RuntimeError(f"视觉复核接口连续多批全部失败（已失败 {n['api_err']} 帧，0 帧成功），中止复核以免长时间空转：{last_api_err}")
+            raise RuntimeError(
+                f"视觉复核接口连续多批全部失败（已失败 {n['api_err']} 帧，已成功 {n['frames_ok']} 帧均已缓存），"
+                f"已中止复核以保护后续翻译效果；待接口恢复后重试即可续跑：{last_api_err}"
+            )
 
         # 阶段 3：把这一批 12 帧里的所有特写打平并发请求，同时持续更新复核进度
         rc_done = 0
@@ -1244,7 +1254,11 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
             rc_done += 1
             progress(ci + 0.5 * len(part) + 0.5 * len(part) * (rc_done / len(recheck_jobs)), len(times), "复核")
 
-        rc_results = parallel_map(recheck_jobs, lambda j: _recheck_path(llm, j[1], j[2]), workers, on_done=on_rc)
+        rc_errors = []
+        rc_results = parallel_map(recheck_jobs, lambda j: _recheck_path(llm, j[1], j[2], rc_errors), workers, on_done=on_rc)
+        if rc_errors:
+            n["recheck_err"] += len(rc_errors)
+            n["last_err"] = str(rc_errors[-1])
         rechecks = {job[0]: res for job, res in zip(recheck_jobs, rc_results)}
 
         # 阶段 4：严格按原时间顺序写回特写结果、补出漏检与重找时间
@@ -1291,8 +1305,11 @@ def _refine_crops(llm, events, todo, workdir, batch, workers=1):
                 e["text_local"] = e["text"]
                 ok_crops += 1
             _apply(e, g)
-    if todo and ok_crops == 0:
-        raise RuntimeError("视觉复核特写接口全部失败（0 条成功），未写入阶段缓存，请待接口恢复后重试")
+    if todo and ok_crops < len(todo):
+        raise RuntimeError(
+            f"视觉复核有 {len(todo) - ok_crops} 条特写因接口报错未能完成（已成功 {ok_crops} 条均已缓存），"
+            f"已暂停后续流程以保护识别与翻译效果；待接口恢复后重试即可续跑"
+        )
     return events
 
 
