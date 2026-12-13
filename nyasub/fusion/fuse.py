@@ -106,13 +106,14 @@ def prefilter(ocr_events, duration, pack):
     """标记不需要的画面字：台标 / 水印、杂讯、视觉大模型判定的实物上的字（招牌、地图、包装…）。"""
     logos = _logo_ids(ocr_events, duration or max((e["end"] for e in ocr_events), default=0))
     titles = _rescued_titles(ocr_events)
+    split_frags = _rescued_split_frags(ocr_events, logos, pack)
     for e in ocr_events:
         e.pop("dropped", None)
         if e["id"] in logos:
             e["dropped"] = "logo"
         elif e.get("ruby_of"):  # 振假名：已经并到下面那条上（sources/ocr.attach_ruby）
             e["dropped"] = "ruby"
-        elif _is_junk(e, pack):
+        elif _is_junk(e, pack) and e["id"] not in split_frags:
             e["dropped"] = "junk"
         elif e.get("kind") == "scene" and e["id"] not in titles:
             e["dropped"] = "scene"
@@ -266,25 +267,87 @@ def _same_place(a, b, th=0.6):
     return small > 0 and ix * iy >= th * small
 
 
+def _same_box_static(a, b):
+    """静态画面字严格同框：不仅重叠度高，而且宽高尺度一致（排除不同长短的两句居中台词）。"""
+    wa, ha = a[2] - a[0], a[3] - a[1]
+    wb, hb = b[2] - b[0], b[3] - b[1]
+    if min(wa, ha, wb, hb) <= 0:
+        return False
+    return _same_place(a, b, th=0.75) and 0.75 <= wa / wb <= 1.33 and 0.75 <= ha / hb <= 1.33
+
+
+def _rescued_split_frags(ocr_events, logos, pack, max_gap=3.0):
+    """被动画遮挡或背景变化切碎的静态说明字前半/后半截（如地图上的「静岡市」先认出 0.9s，断档 2.7s 后又在同一框认出 4.1s）：
+    单独看不足 1.0s 会被 _is_junk 误杀；若 3 秒内同一像素框有高置信同字伙伴且合并跨度够长，保留下来交给 _join_split 缝合。"""
+    cands = [e for e in ocr_events if e["id"] not in logos and not e.get("ruby_of") and not e.get("moving")
+             and len(norm(e.get("text") or "")) >= 2 and pack.meaningful.search((e.get("text") or "").replace("\n", ""))]
+    cands.sort(key=lambda e: e["start"])
+    saved = set()
+    for i, a in enumerate(cands):
+        for b in cands[i + 1:]:
+            d_gap = b["start"] - a["end"]
+            if d_gap > max_gap:
+                break
+            if d_gap < -0.05 or max(b["end"], a["end"]) - min(a["start"], b["start"]) < 1.2:
+                continue
+            if min(a.get("score", 1.0), b.get("score", 1.0)) < 0.85:
+                continue
+            if full_sim(a["text"], b["text"]) >= 95 and _same_box_static(a["rect"], b["rect"]):
+                saved.add(a["id"])
+                saved.add(b["id"])
+    return saved
+
+
 def _join_split(ocr_events, gap=0.5):
     """同一行画面字被识别切成前后两条（「国連が昆虫食は世界の飢えを救う」31:16.9–20.2 和 20.2–21.3，背景一变跟踪就断了）：
     同一个位置、字一样、前后接着的，合成一条（时间接上），后面那条按重复去掉，否则同一句会显示、翻译两遍。
+    静态画面字因局部动画/背景闪烁漏检 1~3 秒断成两截的（如「静岡市」或长句硬字幕中间掉 1.2s），在严格同框同字且中间无异文插入时同样缝合；
+    底部居中的短应答（< 8 字，如连说两遍「そうそう」）仍只按 0.5 秒紧邻合并，绝不把真说两遍的短句吞掉。
     逐字出现的字幕先认出前半截（「昆虫が」→「昆虫が 国とか世界を救っちゃう」、「今では」→「今では 似たような…」）：
     前半截并进后面完整的那条（开始时间提前），否则前半截单独译一遍，“昆虫｜昆虫能拯救…”。"""
+    ordered = sorted(ocr_events, key=lambda e: e["start"])
+
+    def has_intervening(p, e):
+        t0, t1 = p["end"], e["start"]
+        if t1 - t0 <= gap:
+            return False
+        for m in ordered:
+            if m is p or m is e:
+                continue
+            if m["start"] >= t1 - 0.05:
+                break
+            if m["end"] > t0 + 0.05 and len(norm(m["text"])) >= 2 and _same_place(p["rect"], m["rect"], th=0.5) \
+                    and full_sim(p["text"], m["text"]) < 80:
+                return True
+        return False
+
     kept = []
-    for e in sorted(ocr_events, key=lambda e: e["start"]):
-        near = [p for p in reversed(kept) if -0.05 <= e["start"] - p["end"] <= gap and _same_place(p["rect"], e["rect"])]
-        prev = next((p for p in near if len(norm(e["text"])) >= 2 and full_sim(p["text"], e["text"]) >= 90), None)
-        if prev:
-            prev["end"] = max(prev["end"], e["end"])
-            e["dup_of"] = [prev["id"]]
-            continue
+    for e in ordered:
         a = norm(e["text"])
+        near = [p for p in reversed(kept) if -0.05 <= e["start"] - p["end"] <= gap and _same_place(p["rect"], e["rect"])]
+        prev = next((p for p in near if len(a) >= 2 and full_sim(p["text"], e["text"]) >= 90), None)
+        if prev is None and not e.get("moving") and len(a) >= (8 if _bottom_center(e) else 2):
+            max_g = 2.0 if _bottom_center(e) else 3.0
+            far = [p for p in reversed(kept)
+                   if not p.get("moving") and gap < e["start"] - p["end"] <= max_g
+                   and _same_box_static(p["rect"], e["rect"]) and full_sim(p["text"], e["text"]) >= 95
+                   and not has_intervening(p, e)]
+            prev = far[0] if far else None
+        if prev:
+            prev["start"] = round(min(prev["start"], e["start"]), 3)
+            prev["end"] = round(max(prev["end"], e["end"]), 3)
+            prev["card_span"] = [prev["start"], prev["end"]]
+            e["dup_of"] = [prev["id"]]
+            e["merged_into"] = prev["id"]
+            continue
         head = next((p for p in near if 2 <= len(norm(p["text"])) < len(a) and a.startswith(norm(p["text"]))), None)
         if head:
             kept.remove(head)
-            e["start"] = min(e["start"], head["start"])
+            e["start"] = round(min(e["start"], head["start"]), 3)
+            e["end"] = round(max(e["end"], head["end"]), 3)
+            e["card_span"] = [e["start"], e["end"]]
             head["dup_of"] = [e["id"]]
+            head["merged_into"] = e["id"]
         kept.append(e)
     return kept
 
@@ -463,10 +526,13 @@ def _group_layout_cards(ocr_events):
         head["lines"] = sum(e.get("lines") or 1 for e in members)
         head["score"] = round(sum(e.get("score", 1.0) for e in members) / len(members), 3)
         head["merged"] = [*(head.get("merged") or []), *[e["id"] for e in members[1:]]]
-        # 回写到原事件字典上，供 pipeline._fuse 写入 ocr_marks，闭合 _hardsub_boxes 与审校页画框的卡片几何契约
+        # 回写到原事件字典上，供 pipeline._fuse 写入 ocr_marks，闭合 _hardsub_boxes 与审校页画框的卡片几何/时间契约
         members[0]["card_rect"] = list(head["rect"])
+        members[0]["card_span"] = [head["start"], head["end"]]
         for m in members[1:]:
             m["merged_into"] = head["id"]
+            m.pop("card_rect", None)
+            m.pop("card_span", None)
         out.append(head)
     out.sort(key=lambda e: (e["start"], e["rect"][1]))
     return out
@@ -482,6 +548,15 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
     _drop_vlm_dups(ocr_events)
     _drop_misread(ocr_events, pack)
     ocr_events = _group_layout_cards(_join_split(_split_supers([e for e in ocr_events if not e.get("dropped")], pack)))
+    by_all = {e["id"]: e for e in ocr_all}
+    for e in ocr_all:
+        tgt = e.get("merged_into")
+        seen_ids = {e["id"]}
+        while tgt and tgt in by_all and tgt not in seen_ids and by_all[tgt].get("merged_into"):
+            seen_ids.add(tgt)
+            tgt = by_all[tgt]["merged_into"]
+        if tgt:
+            e["merged_into"] = tgt
 
     asr = [a for a in asr if not any(h in a["text"] for h in pack.hallucinations)
            and not (a.get("no_speech", 0) > 0.6 and a.get("logprob", 0) < -1.0)]
@@ -512,7 +587,7 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
             # 非底部居中的短说明/人名/地名牌（如「四十物 正子さん」「山口県 長門市」）若只是长旁白里的一个小片段，
             # 它本身是独立画面说明条而不是整句台词硬字幕，不按 dup_of 吞掉（交给 organize 决定是否出说明卡）
             short_card_in_long_sub = (
-                e.get("kind") == "caption" and not bc and len(et) <= 12 and len(st) > 0 and len(et) < 0.45 * len(st)
+                e.get("kind") != "scene" and not bc and len(et) <= 12 and len(st) > 0 and len(et) < 0.45 * len(st)
             )
             is_dup = bool(near and q_ok and not short_card_in_long_sub
                           and (best >= dup_th or sim(e["text"], said) >= dup_th)
@@ -534,11 +609,18 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         other_talk = sub_cov >= 0.6 and s < asr_th
         long_line = len(e["text"].replace("\n", "")) >= 6
         cx = (e["rect"][0] + e["rect"][2]) / 2
+        n_lines = max(1, e.get("lines") or 1)
+        max_chars = max((len(norm(ln)) for ln in (e["text"] or "").split("\n")), default=0) or 1
+        line_h = (e["rect"][3] - e["rect"][1]) / n_lines
+        char_w = (e["rect"][2] - e["rect"][0]) / max_chars
+        # 字高与单字宽同时很大的无人念大字（如章节标题「おいしい城下」y=78%..100%）：是过场/章节说明，不是采访台词
+        large_display = not e.get("vertical") and line_h >= 0.16 and char_w >= 0.062 and s < asr_th
         # 人名条：语言包的人名条格式，或靠左下的单行
         name_super = bool(pack.name_super and pack.name_super.search(e["text"])) or (e["lines"] == 1 and cx < 0.35)
         # 底部居中的基本都是台词；语音识别常漏掉方言，不能只靠它判断
-        if s >= asr_th or (_bottom_center(e) and not name_super and len(e["text"]) >= 3) or \
-                (e["zone"] == "bottom" and long_line and speech_ratio >= 0.3 and e["lines"] <= 3 and not name_super):
+        if s >= asr_th or (not large_display and (
+                (_bottom_center(e) and not name_super and len(e["text"]) >= 3)
+                or (e["zone"] == "bottom" and long_line and speech_ratio >= 0.3 and e["lines"] <= 3 and not name_super))):
             kind = "telop"
         else:
             kind = "info"

@@ -142,18 +142,33 @@ def chunk_system(src, tgt, context: str, tgt_opts: dict, synopsis: str = "",
 {SUBTITLE_FLOW_RULES}"""
 
 
+def _is_large_display(it) -> bool:
+    r = it.get("rect")
+    txt = (it.get("text") or "").strip()
+    if not r or not txt:
+        return False
+    lines = [ln.strip() for ln in txt.split("\n") if ln.strip()] or [txt]
+    n_lines = len(lines)
+    max_chars = max((len(ln) for ln in lines), default=1) or 1
+    w, h = r[2] - r[0], r[3] - r[1]
+    if it.get("zone") in ("left", "right"):
+        return (w / n_lines) >= 0.08 and (h / max_chars) >= 0.07
+    return (h / n_lines) >= 0.16 and (w / max_chars) >= 0.062
+
+
 def _position(it):
     zone = it.get("zone")
     r = it.get("rect")
     coord = f" x{int(round(r[0]*100))}-{int(round(r[2]*100))}% y{int(round(r[1]*100))}-{int(round(r[3]*100))}%" if r else ""
+    scale = "，大字" if _is_large_display(it) else ""
     if zone in ("left", "right"):
-        return {"left": "左侧竖排", "right": "右侧竖排"}[zone] + coord
+        return {"left": "左侧竖排", "right": "右侧竖排"}[zone] + coord + scale
     v = {"bottom": "底部", "top": "顶部", "middle": "中部"}.get(zone, "")
     if not r:
         return v
     cx = (r[0] + r[2]) / 2
     h = "居中" if abs(cx - 0.5) < 0.12 else ("偏左" if cx < 0.5 else "偏右")
-    return v + h + coord
+    return v + h + coord + scale
 
 
 def lines_text(it) -> str:

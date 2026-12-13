@@ -1587,6 +1587,8 @@ def create_app(token: str | None = None) -> FastAPI:
             )
             if mk.get("card_rect"):
                 item["rect"] = mk["card_rect"]
+            if mk.get("card_span"):
+                item["start"], item["end"] = mk["card_span"][0], mk["card_span"][1]
             ocr.append(item)
         return {
             "meta": res.get("probe"), "src": run.src, "targets": [lang.canonical(t) for t in run.cfg.project.targets],

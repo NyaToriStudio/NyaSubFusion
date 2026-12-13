@@ -170,3 +170,40 @@ def test_export_strips_unmapped_pua(tmp_path):
     # 纯 PUA 条目 q2 不应生成空 Dialogue / 空 SRT 块
     assert len([l for l in ass_txt.splitlines() if l.startswith("Dialogue:")]) == 1
     assert srt_txt.strip().startswith("1\n") and "\n2\n" not in srt_txt
+
+
+def test_arib_ttml_svg_gaiji_resolves_in_broadcast_and_kanji_cache(tmp_path, monkeypatch):
+    """4K ARIB-TTML 外字在广播原样 ASS 与融合字幕中共用映射，且复杂汉字外字可通过识别缓存自动转标准 Unicode。"""
+    from nyasub.render import broadcast
+    from nyasub.sources import subtitle
+
+    monkeypatch.setattr(subtitle, "_gaiji_cache_path", lambda: tmp_path / "gaiji_cache.json")
+    complex_d = ("M100,100 L900,100 L900,200 L100,200 z "
+                 "M200,300 L800,300 L800,600 L200,600 z "
+                 "M150,700 L850,700 L850,900 L150,900 z " + ("L500,500 " * 40))
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg"><defs><font>
+      <font-face units-per-em="1024" ascent="920" descent="104" />
+      <glyph unicode="&#xe00a;" horiz-adv-x="1024" d="{complex_d}" />
+    </font></defs></svg>"""
+    ttml = """<?xml version="1.0" encoding="UTF-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling" xml:lang="ja">
+  <head><styling><style xml:id="b" tts:fontSize="144px 144px"/></styling>
+  <layout><region xml:id="r" tts:origin="100px 800px" tts:extent="800px 200px"/></layout></head>
+  <body><div begin="00:00:01.000" end="00:00:04.000">
+    <p region="r"><span style="b">材料は&#x3000;&#xe00a;。</span></p>
+  </div></body>
+</tt>"""
+    bin_path = tmp_path / "arib_ttml_2.bin"
+    bin_path.write_bytes((svg + ttml).encode("utf-8"))
+
+    calls = []
+    monkeypatch.setattr(subtitle, "_ocr_arib_svg_kanji", lambda cp, g: (calls.append(cp), "葛")[1])
+
+    cues = subtitle.load_arib_ttml(str(bin_path))
+    assert cues[0]["text"] == "材料は\u3000葛。"
+    assert len(calls) == 1
+
+    # 第二次（例如导出广播字幕 .ja-broadcast.ass）直接命中持久化哈希缓存，不再重复跑 OCR
+    docs, _ = broadcast.parse_ttml(str(bin_path))
+    assert docs[0]["boxes"][0]["spans"][0]["text"] == "材料は\u3000葛。"
+    assert len(calls) == 1

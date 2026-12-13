@@ -928,7 +928,7 @@ class Run:
         out = fuse(aligned["subs"], events, asr["segments"], self.cfg.fusion.model_dump(), lang.get(self.src),
                    info["duration"])
         out["ocr_marks"] = {
-            e["id"]: {k: e[k] for k in ("dropped", "dup_of", "caption", "merged_into", "card_rect") if e.get(k)}
+            e["id"]: {k: e[k] for k in ("dropped", "dup_of", "caption", "merged_into", "card_rect", "card_span") if e.get(k)}
             for e in events
         }
         return out
@@ -974,7 +974,9 @@ class Run:
                 vert = False
             else:
                 continue
-            out.append({"id": oid, "start": e["start"], "end": e["end"], "rect": r, "vertical": vert})
+            span = mk.get("card_span")
+            s0, s1 = (span[0], span[1]) if span else (e["start"], e["end"])
+            out.append({"id": oid, "start": s0, "end": s1, "rect": r, "vertical": vert})
         return out
 
     # ---------- 翻译 ----------

@@ -137,7 +137,10 @@ _ARIB_SVG_UNICODE = {
     "195a934e2fba": "〽",   # U+303D 庵点（民谣 / 三味线 / 童谣演唱记号）
     "ff3b619a6a71": "📱",   # U+1F4F1 手机图标（手机操作音 / 来电）
     "42021ab25c62": "樋",   # U+6A0B 樋（如「神名樋山」异体字）
+    "690917048acf": "葛",   # U+845B 葛（JIS2004 / 旧字形异体字，如「葛布」「材料は葛」）
 }
+_SIMPLE_SHAPE_KANJI = set("一二三口日目十人八入力刀囗〇")
+_GAIJI_OCR_ENG = False  # False=未初始化，None=不可用
 
 
 def strip_pua(text):
@@ -236,6 +239,91 @@ def build_arib_gaiji_ttf(glyphs, family="NyaSubAribGaiji"):
     return buf.getvalue()
 
 
+def _gaiji_cache_path():
+    from .. import env
+
+    return env.home() / "cache" / "arib_svg_gaiji.json"
+
+
+def _ocr_arib_svg_kanji(cp, g):
+    """把未知的复杂 SVG 外字（JIS2004 异体汉字等）光栅化后用本机 OCR 识别为标准 Unicode 汉字；图标/简单图形不猜。"""
+    global _GAIJI_OCR_ENG
+    d = g.get("d") or ""
+    if len(d) < 350 or (d.count("M") + d.count("m")) < 3:
+        return None
+    try:
+        import numpy as np
+        from PIL import Image, ImageDraw, ImageFont
+
+        ttf = build_arib_gaiji_ttf({cp: g})
+        if not ttf:
+            return None
+        if _GAIJI_OCR_ENG is False:
+            from ..core.config import Config
+            from . import ocr
+
+            _GAIJI_OCR_ENG = ocr.make_engine(Config().ocr.model_dump(), "japan", quiet=True)
+        if not _GAIJI_OCR_ENG:
+            return None
+        from . import ocr
+
+        font = ImageFont.truetype(io.BytesIO(ttf), 96)
+        img = Image.new("RGB", (160, 160), (255, 255, 255))
+        ImageDraw.Draw(img).text((32, 24), chr(cp), fill=(0, 0, 0), font=font)
+        dets = ocr._detect(_GAIJI_OCR_ENG, np.array(img)[:, :, ::-1], 0.3)
+        if len(dets) != 1:
+            return None
+        txt = (dets[0].get("text") or "").strip()
+        sc = float(dets[0].get("score") or 0.0)
+        if len(txt) == 1 and "\u4e00" <= txt <= "\u9fff" and txt not in _SIMPLE_SHAPE_KANJI and sc >= 0.95:
+            return txt
+    except Exception:
+        _GAIJI_OCR_ENG = None
+    return None
+
+
+def resolve_arib_svg_map(glyphs):
+    """将 ARIB-TTML 提取出的 {codepoint: glyph} 映射为 {codepoint: 标准 Unicode 字符}（内置快表 + 持久化缓存 + 汉字自动识别）。"""
+    if not glyphs:
+        return {}
+    out, unknown = {}, []
+    for cp, g in glyphs.items():
+        h = g.get("hash") or ""
+        if h in _ARIB_SVG_UNICODE:
+            out[cp] = _ARIB_SVG_UNICODE[h]
+        elif h:
+            unknown.append((cp, g, h))
+    if not unknown:
+        return out
+    import json
+
+    cache_file = None
+    cached = {}
+    try:
+        cache_file = _gaiji_cache_path()
+        if cache_file.exists():
+            cached = json.loads(cache_file.read_text(encoding="utf-8")) or {}
+    except Exception:
+        cached = {}
+    dirty = False
+    for cp, g, h in unknown:
+        if h in cached and isinstance(cached[h], str) and len(cached[h]) == 1:
+            out[cp] = cached[h]
+            continue
+        ch = _ocr_arib_svg_kanji(cp, g)
+        if ch:
+            out[cp] = ch
+            cached[h] = ch
+            dirty = True
+    if dirty and cache_file is not None:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps(cached, ensure_ascii=False, indent=1), encoding="utf-8")
+        except Exception:
+            pass
+    return out
+
+
 def _ttml_time(s):
     s = s.strip()
     if s.endswith("s") and ":" not in s:
@@ -301,7 +389,7 @@ def load_arib_ttml(path, ruby_ratio=0.7):
 
     raw = open(path, "rb").read()
     glyphs = extract_arib_ttml_glyphs(raw)
-    svg_map = {cp: _ARIB_SVG_UNICODE[g["hash"]] for cp, g in glyphs.items() if g["hash"] in _ARIB_SVG_UNICODE}
+    svg_map = resolve_arib_svg_map(glyphs)
     cues = []
     for m in _TTML_DOC.finditer(raw):
         try:

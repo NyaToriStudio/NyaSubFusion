@@ -812,6 +812,8 @@ def refine_ocr(events, cfg, workdir, cache_dir, video=None, size=None, batch=4, 
             return _refine_frames(llm, events, todo, cfg, workdir, video, size, unread, workers=workers)
         return _refine_crops(llm, events, todo, workdir, batch, workers=workers)
     except FatalLLMError as ex:
+        if getattr(ex, "status", None) in (401, 402, 403, 404):
+            raise
         _fatal(ex)
         return events
     finally:
@@ -913,14 +915,18 @@ def _refine_frames(llm, events, todo, cfg, workdir, video, size, unread=(), work
     os.makedirs(read_dir, exist_ok=True)
     gone, added, short = set(), [], []
     n = {"read": 0, "matched": 0, "merged": 0, "missed": 0, "recheck": 0, "unseen": 0, "retimed": 0, "kept_local": 0,
-         "unconfirmed": 0}
+         "unconfirmed": 0, "frames_ok": 0, "api_err": 0}
     chunk = 12  # 原分辨率的整帧一张几 MB：一次截一小批，用完就删
     try:
         _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width, regions, frame_dir, read_dir,
                      gone, added, short, n, workdir, hints, workers=workers, skip_small_scene=skip_small_scene)
-    except FatalLLMError as ex:  # 已经复核的留着结果（合并、补出的照样生效），没复核的保持本地结果
+    except FatalLLMError as ex:  # 已经复核过一部分的留着结果；第一帧就报鉴权 / 余额 / 模型不存在则直接上抛，不写坏缓存
+        if getattr(ex, "status", None) in (401, 402, 403, 404) and n["frames_ok"] == 0 and n["recheck"] == 0:
+            raise
         _fatal(ex)
         short = []
+    if n["api_err"] > 0 and n["frames_ok"] == 0 and n["recheck"] == 0:
+        raise RuntimeError(f"视觉复核接口全部失败（{n['api_err']} 帧请求失败，0 帧成功），未写入阶段缓存，请待接口恢复后重试")
     progress(len(times), len(times), "复核")
     n["missed"] = len(added)
     log(f"  模型读到 {n['read']} 块字：对上本地 {n['matched']} 条（其中 {n['retimed']} 条本地只认出一小块、重新找了时间），"
@@ -941,7 +947,8 @@ def _needs_small_recheck(box, text, vertical, kind, aspect, skip_small_scene):
     return _line_px(box, text, vertical, aspect) < SMALL_LINE
 
 
-def _plan_frame_groups(frame, key, groups, gone, aspect, n, recheck_jobs, frame_tag, skip_small_scene=False):
+def _plan_frame_groups(frame, key, groups, gone, aspect, n, recheck_jobs, frame_tag, skip_small_scene=False,
+                       frame_ok=True):
     """规划一帧内所有组：就地完成合并与计数字段，将需要截特写再问的条目加入本批共享的 recheck_jobs。"""
     from ..sources.ocr import compose_text
 
@@ -949,7 +956,8 @@ def _plan_frame_groups(frame, key, groups, gone, aspect, n, recheck_jobs, frame_
     for ei, (evs, its) in enumerate(groups):
         keep = evs[0]
         local, n_lines, _ = compose_text(evs, vertical=bool(keep.get("vertical")))
-        keep["text_local"] = local
+        if frame_ok or its:
+            keep["text_local"] = local
         if len(evs) > 1:
             _merge_into(keep, evs[1:])
             keep["text"] = local
@@ -1005,6 +1013,8 @@ def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, fr
         g = rechecks.get((frame_tag, "g", ei), {})
         n["recheck"] += bool(g)
         if mode == "unseen":
+            if g:
+                keep["text_local"] = local
             if truncated(g.get("text") or "", local):
                 short.append(keep)
                 g = {"kind": g["kind"]} if g.get("kind") else {}
@@ -1139,6 +1149,8 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
     from ..sources import media
     from .client import FatalLLMError
 
+    dead_batches = 0
+    last_api_err = None
     for ci in range(0, len(times), chunk):
         part = times[ci:ci + chunk]
         got = media.grab_frames(str(video), part, frame_dir, width=W, exact=True, quality=2)
@@ -1166,6 +1178,13 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
         progress(ci, len(times), "复核")
         read_results = parallel_map(read_jobs, read_one, workers, on_done=on_read)
         raw_by_idx = {i: res for (i, _), res in zip(read_jobs, read_results)}
+        batch_errs = [err for _, err in read_results if err is not None]
+        batch_all_api_err = bool(read_jobs) and len(batch_errs) == len(read_jobs)
+        if batch_all_api_err:
+            dead_batches += 1
+            last_api_err = batch_errs[-1]
+        elif read_jobs:
+            dead_batches = 0
 
         # 阶段 2：按时间顺序匹配整批 12 帧的整帧结果，统一规划跨帧待复核特写
         plans, recheck_jobs = [], []
@@ -1178,12 +1197,20 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
                     e["text_local"] = e["text"]
                 continue
             raw, err = raw_by_idx[ti]
+            frame_ok = False
             if err is not None:
-                log(f"  {t:.1f}s 这一帧复核失败（{err}），逐条截特写复核")
+                n["api_err"] += 1
+                last_api_err = err
+                if batch_all_api_err:
+                    log(f"  {t:.1f}s 这一帧复核失败（{err}）")
+                else:
+                    log(f"  {t:.1f}s 这一帧复核失败（{err}），逐条截特写复核")
                 items = None
             else:
                 try:
                     items = read_items(raw, regions)
+                    frame_ok = True
+                    n["frames_ok"] += 1
                 except (Cancelled, FatalLLMError):
                     raise
                 except Exception as ex:
@@ -1198,11 +1225,16 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
                 groups, misses = match_moment(items, visible, mine)
             boxes = dict((e["id"], b) for e, b in visible)
             g_entries = _plan_frame_groups(frame, key, groups, gone, aspect, n, recheck_jobs, ti,
-                                           skip_small_scene=skip_small_scene)
-            _plan_unseen_crops(g_entries, frame, key, boxes, recheck_jobs, ti)
+                                           skip_small_scene=skip_small_scene, frame_ok=frame_ok)
+            if not batch_all_api_err:
+                _plan_unseen_crops(g_entries, frame, key, boxes, recheck_jobs, ti)
             m_cands = _plan_frame_misses(frame, key, misses, (hints or {}).get(t), events, gone, added, W, H, aspect, t,
                                          recheck_jobs, ti, skip_small_scene=skip_small_scene)
             plans.append((ti, t, frame, key, boxes, g_entries, m_cands))
+
+        if batch_all_api_err and dead_batches >= 2 and n["frames_ok"] == 0 and n["recheck"] == 0:
+            shutil.rmtree(frame_dir, ignore_errors=True)
+            raise RuntimeError(f"视觉复核接口连续多批全部失败（已失败 {n['api_err']} 帧，0 帧成功），中止复核以免长时间空转：{last_api_err}")
 
         # 阶段 3：把这一批 12 帧里的所有特写打平并发请求，同时持续更新复核进度
         rc_done = 0
@@ -1252,10 +1284,15 @@ def _refine_crops(llm, events, todo, workdir, batch, workers=1):
 
     progress(0, len(todo), "复核", every=0)
     results = parallel_map(list(enumerate(batches)), ask_batch, workers, on_done=on_done)
+    ok_crops = 0
     for group, got in zip(batches, results):
         for e, g in zip(group, got):
-            e["text_local"] = e["text"]
+            if g:
+                e["text_local"] = e["text"]
+                ok_crops += 1
             _apply(e, g)
+    if todo and ok_crops == 0:
+        raise RuntimeError("视觉复核特写接口全部失败（0 条成功），未写入阶段缓存，请待接口恢复后重试")
     return events
 
 

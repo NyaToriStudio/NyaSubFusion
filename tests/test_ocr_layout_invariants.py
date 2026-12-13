@@ -207,3 +207,130 @@ def test_missing_font_metrics_fallback_keeps_layout_stable_cross_platform(monkey
     assert 0.60 <= m_missing.em_scale <= 0.85
     assert 150 <= m_missing.width("铺上草席", 60) <= 205
     fonts.metrics.cache_clear()
+
+
+def test_static_split_bridging_card_span_and_repeated_short_reaction_guard(tmp_path):
+    """静态同框断档缝合（#75 / #143）与 card_span 契约闭合；底部短应答（<8 字）跨秒连说两遍绝不误并。"""
+    ja = lang.get("ja")
+    fcfg = Config().fusion.model_dump()
+
+    # 1) #143：静岡市前半截 <1.0s 不被 _is_junk 误杀，与后半截跨 2.7s 缝合后自动与静岡県聚合成单张卡片，且不被长旁白吞掉
+    subs = [{"id": "c86", "start": 759.967, "end": 765.833, "text": "東海道　３つ目の城下町\n静岡県静岡市。"}]
+    asr = [{"id": "a1", "start": 760.53, "end": 765.01, "text": "東海道三つ目の城下町、静岡県静岡市。"}]
+    o409 = {"id": "o409", "start": 759.725, "end": 767.425, "text": "静岡県",
+            "rect": [0.2375, 0.7653, 0.2953, 0.8097], "vertical": False, "lines": 1, "zone": "bottom", "score": 0.977}
+    o411 = {"id": "o411", "start": 759.725, "end": 760.625, "text": "静岡市",
+            "rect": [0.2344, 0.7903, 0.2961, 0.8431], "vertical": False, "lines": 1, "zone": "bottom", "score": 0.999}
+    o412 = {"id": "o412", "start": 763.325, "end": 767.425, "text": "静岡市",
+            "rect": [0.2344, 0.7917, 0.2961, 0.8444], "vertical": False, "lines": 1, "zone": "bottom", "score": 0.999}
+    # 2) #75：长句底部居中硬字幕中间漏检/误读 1.2s，缝合为单条连续事件并回写 card_span
+    o303 = {"id": "o303", "start": 389.725, "end": 390.025, "text": "住民自体が本当にのんびりしているから",
+            "rect": [0.1891, 0.9042, 0.8109, 0.9833], "vertical": False, "lines": 1, "zone": "bottom", "score": 1.0}
+    o304 = {"id": "o304", "start": 391.125, "end": 392.525, "text": "21",
+            "rect": [0.1883, 0.9028, 0.8113, 0.9833], "vertical": False, "lines": 1, "zone": "bottom", "score": 0.704}
+    o305 = {"id": "o305", "start": 391.225, "end": 392.625, "text": "住民自体が本当にのんびりしているから",
+            "rect": [0.1883, 0.9028, 0.8117, 0.9833], "vertical": False, "lines": 1, "zone": "bottom", "score": 1.0}
+    # 3) 护栏：底部居中短应答（「そうそう」）隔 1.5s 真说了两遍 -> 保持独立两条
+    r_ack = [0.42, 0.905, 0.58, 0.983]
+    ack1 = {"id": "o1", "start": 10.0, "end": 11.0, "text": "そうそう", "rect": r_ack, "vertical": False, "lines": 1, "zone": "bottom", "score": 0.99}
+    ack2 = {"id": "o2", "start": 12.5, "end": 13.5, "text": "そうそう", "rect": r_ack, "vertical": False, "lines": 1, "zone": "bottom", "score": 0.99}
+
+    raw_events = [dict(x) for x in (ack1, ack2, o303, o304, o305, o409, o411, o412)]
+    work_events = [dict(x) for x in raw_events]
+    fused = fuse(subs, work_events, asr, fcfg, ja, duration=1000.0)
+    fused["ocr_marks"] = {
+        e["id"]: {k: e[k] for k in ("dropped", "dup_of", "caption", "merged_into", "card_rect", "card_span") if e.get(k)}
+        for e in work_events
+    }
+    items = {it["id"]: it for it in fused["items"]}
+
+    assert "o1" in items and "o2" in items
+    assert "o303" in items and "o305" not in items
+    assert items["o303"]["start"] == 389.725 and items["o303"]["end"] == 392.625
+    assert "o409" in items and "o411" not in items and "o412" not in items
+    assert items["o409"]["text"] == "静岡県\n静岡市"
+    assert items["o409"]["start"] == 759.725 and items["o409"]["end"] == 767.425
+
+    vid = tmp_path / "t.mp4"
+    vid.write_bytes(b"")
+    run = Run(str(vid), Config(), Options())
+    boxes = {b["id"]: b for b in run._hardsub_boxes(raw_events, fused, cues=[
+        {"id": "q75", "sources": ["o303"]}, {"id": "q143", "sources": ["o409"]},
+    ], avoid_overrides={})}
+    assert boxes["o303"]["start"] == 389.725 and boxes["o303"]["end"] == 392.625 and "o305" not in boxes
+    assert boxes["o409"]["start"] == 759.725 and boxes["o409"]["end"] == 767.425 and "o411" not in boxes and "o412" not in boxes
+
+
+def test_large_unspoken_display_title_vs_bloated_single_line_dialogue():
+    """#108/#598 大号过场标题不误标为 telop 且提示词带「大字」；#428 仅纵向粘连虚高的普通台词不误标「大字」。"""
+    from nyasub.llm import prompts
+
+    ja = lang.get("ja")
+    fcfg = Config().fusion.model_dump()
+    subs = [{"id": "c65", "start": 594.7, "end": 600.7, "text": "明治になって石造りになった蔵の一つが狩野川沿いに残っています。"}]
+    asr = [
+        {"id": "a1", "start": 594.84, "end": 600.32, "text": "明治になって石造りになった蔵の一つが、狩野川沿いに残っています。"},
+        {"id": "a2", "start": 2315.65, "end": 2318.72, "text": "そういう魅力っちゅうのがあるけどね、石には。"},
+    ]
+    o342 = {"id": "o342", "start": 592.925, "end": 601.525, "text": "おいしい城下",
+            "rect": [0.4211, 0.7806, 0.9914, 0.9986], "vertical": False, "lines": 1, "zone": "bottom", "score": 0.992}
+    o1260 = {"id": "o1260", "start": 2315.425, "end": 2316.025, "text": "そういう魅力っちゅうのがあるでね石には",
+             "rect": [0.1578, 0.8389, 0.8453, 0.9986], "vertical": False, "lines": 1, "zone": "bottom", "score": 0.991}
+    fused = fuse(subs, [dict(o342), dict(o1260)], asr, fcfg, ja, duration=3600.0)
+    by_id = {it["id"]: it for it in fused["items"]}
+    assert by_id["o342"]["src"] == "info"
+    assert "大字" in prompts.item_line(by_id["o342"])
+    assert by_id["o1260"]["src"] == "telop"
+    assert "大字" not in prompts.item_line(by_id["o1260"])
+
+
+def test_refine_ocr_outage_circuit_breaker_does_not_poison_text_local(tmp_path, monkeypatch):
+    """VLM 连续全灭（如 503 宕机）时快速熔断抛错、不写 text_local 伪装已复核；400 不支持图片仍温和降级且不写 text_local。"""
+    import numpy as np
+    import pytest
+    from nyasub.llm import client, refine
+    from nyasub.llm.client import FatalLLMError
+    from nyasub.sources import media
+
+    vid = tmp_path / "v.mp4"
+    vid.write_bytes(b"0")
+    img_p = tmp_path / "f.jpg"
+    ocr._imwrite(str(img_p), np.zeros((180, 320, 3), dtype=np.uint8))
+    monkeypatch.setattr(media, "grab_frames", lambda _v, part, *_a, **_k: {round(t, 3): str(img_p) for t in part})
+
+    base_evs = [
+        {"id": f"o{i}", "start": float(i * 2), "end": float(i * 2 + 1.5), "snap_t": float(i * 2 + 0.5),
+         "text": f"テスト字幕{i}", "rect": [0.2, 0.88, 0.8, 0.96], "vertical": False, "lines": 1, "zone": "bottom", "score": 0.99}
+        for i in range(1, 31)
+    ]
+
+    # 1) 503 连续全灭：最多跑 2 批（24 帧）即熔断抛错，不空转完 30 帧，也不打 text_local
+    calls_503 = []
+
+    class Dead503:
+        kind = "openai"
+
+        def chat_json(self, *_a, **_k):
+            calls_503.append(1)
+            raise RuntimeError("大模型接口多次失败：Error code: 503")
+
+    monkeypatch.setattr(client, "LLM", lambda *a, **k: Dead503())
+    evs1 = [dict(e) for e in base_evs]
+    with pytest.raises(RuntimeError, match="失败"):
+        refine.refine_ocr(evs1, Config(), str(tmp_path), None, video=str(vid), size=(320, 180))
+    assert len(calls_503) == 24
+    assert not any("text_local" in e for e in evs1)
+
+    # 2) 400 纯文本模型不支持图片：温和跳过，且不写 text_local（让 pipeline._refine 正常退回 group_static）
+    class NoVision400:
+        kind = "openai"
+
+        def chat_json(self, *_a, **_k):
+            err = FatalLLMError("image input is not supported")
+            err.status = 400
+            raise err
+
+    monkeypatch.setattr(client, "LLM", lambda *a, **k: NoVision400())
+    evs2 = [dict(e) for e in base_evs[:3]]
+    out2 = refine.refine_ocr(evs2, Config(), str(tmp_path), None, video=str(vid), size=(320, 180))
+    assert len(out2) == 3 and not any("text_local" in e for e in out2)

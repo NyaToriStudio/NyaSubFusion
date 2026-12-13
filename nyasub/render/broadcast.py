@@ -11,7 +11,7 @@
 import re
 import xml.etree.ElementTree as ET
 
-from ..sources.subtitle import OWN_MARK, _NS, _TTML_DOC, _ttml_time
+from ..sources.subtitle import OWN_MARK, _NS, _TTML_DOC, _ttml_time, extract_arib_ttml_glyphs, resolve_arib_svg_map
 from . import fonts
 from .ass import ts
 
@@ -51,6 +51,7 @@ def parse_ttml(path):
     """读出每条字幕在画面上的样子：[{"start", "end", "boxes": [{"x", "y", "w", "h", "bg", "spans": [...]}]}]，
     span：{"text", "fw", "fh", "sp", "color"}（字宽、字高、字间距、文字颜色）。另外返回画布大小 (宽, 高)。"""
     raw = open(path, "rb").read()
+    svg_map = resolve_arib_svg_map(extract_arib_ttml_glyphs(raw))
     docs, far = [], 0.0
     for m in _TTML_DOC.finditer(raw):
         try:
@@ -84,6 +85,8 @@ def parse_ttml(path):
                     for k in (sp.get("style") or "").split():
                         a.update(styles.get(k, {}))
                     text = "".join(sp.itertext())
+                    if svg_map and text:
+                        text = text.translate(svg_map)
                     if not text:
                         continue
                     fw, fh = _px(a.get("fontSize"), 0), _px(a.get("fontSize"), 1) or _px(a.get("fontSize"), 0)
