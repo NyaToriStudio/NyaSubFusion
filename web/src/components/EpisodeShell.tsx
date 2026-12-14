@@ -158,7 +158,8 @@ export function EpisodeShell({ tab, setTab, onSeries }: { tab: EpTab; setTab: (t
 }
 
 const PURPOSE_LBL: Record<string, string> = {
-  vision: "画面字复核", organize: "整理", translate: "翻译", listen: "听音标注", asr: "云端语音识别", research: "资料/歌词检索",
+  vision: "画面字复核", organize: "整理", translate: "翻译", listen: "听音标注",
+  asr: "云端语音识别", asr_refine: "多模态锚点精校", asr_recall: "人声空窗召回", research: "资料/歌词检索",
 };
 const KIND_LBL: Record<string, string> = { openai: "API", agy: "agy", codex: "codex" };
 

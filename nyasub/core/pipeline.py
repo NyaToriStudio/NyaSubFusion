@@ -158,35 +158,89 @@ class Run:
                 d["hybrid"] = 1
             if self.cfg.asr.backend == "api":
                 ep = self.cfg.endpoint("asr")
-                from ..sources.asr_api import chunk_seconds
+                from ..sources.asr_api import _is_openrouter_mai, chunk_seconds
 
-                d["api"] = {"kind": self.cfg.asr.api_kind, "base_url": ep["base_url"], "model": ep["model"],
+                kind = self.cfg.asr.api_kind
+                is_or_mai = (kind == "transcribe") and _is_openrouter_mai(ep)
+                d["api"] = {"kind": kind, "base_url": ep["base_url"], "model": ep["model"],
                             **({"backend": ep["kind"]} if ep.get("kind", "openai") != "openai" else {}),
                             "chunk": chunk_seconds(self.cfg.asr.model_dump(), ep)}
-                if self.cfg.asr.api_kind == "gemini" and self.cfg.effort("asr"):
+                if kind == "gemini" and self.cfg.effort("asr"):
                     d["api"]["effort"] = self.cfg.effort("asr")
-                if self.cfg.asr.api_kind == "gemini" and self.cfg.asr.api_visual:
+                if kind == "gemini" and self.cfg.asr.api_visual:
                     d["api"]["visual"] = float(self.cfg.asr.api_visual_interval or 5.0)
-                if self.cfg.asr.api_kind == "gemini":
+                if kind == "gemini":
                     d["api"]["keep_fillers"] = bool(self.cfg.asr.keep_fillers)
-                if self.cfg.asr.api_kind == "gemini":
+                elif (kind == "elevenlabs" or is_or_mai) and self.cfg.asr.keep_fillers:
+                    d["api"]["keep_fillers"] = True
+                if (kind == "elevenlabs" or is_or_mai) and not self.cfg.asr.api_diarize:
+                    d["api"]["diarize"] = False
+                if kind == "moss":
+                    if not self.cfg.asr.moss_align_long:
+                        d["api"]["moss_align_long"] = False
+                    elif self.cfg.asr.align_engine != "auto":
+                        d["api"]["align_engine"] = self.cfg.asr.align_engine
+                if kind in ("transcribe", "elevenlabs", "moss") and self.cfg.asr.segment_mode != "auto":
+                    d["api"]["segment"] = self.cfg.asr.segment_mode
+                if kind == "gemini":
                     from ..sources.asr_api import ALIGN_V
                     from ..sources.forced_align import FORCED_ALIGN_V
 
                     if self.cfg.asr.api_timing_provider == "forced_align":
-                        d["api"]["timing"] = ["forced_align", FORCED_ALIGN_V]
+                        d["api"]["timing"] = ["forced_align", self.cfg.asr.align_engine, FORCED_ALIGN_V]
                     elif self.cfg.asr.api_timing_provider == "local":
-                        d["api"]["timing"] = ["local", self.cfg.asr.model, ALIGN_V]
+                        t_fp = ["local", self.cfg.asr.model, ALIGN_V]
+                        if self.cfg.asr.align_fallback:
+                            t_fp += ["fallback", self.cfg.asr.align_engine, FORCED_ALIGN_V]
+                        d["api"]["timing"] = t_fp
                     elif self.cfg.asr.api_timing_model.strip():
                         if self.cfg.asr.api_timing_provider:
                             tep = self.cfg.endpoint("asr_timing")
-                            d["api"]["timing"] = [tep["base_url"], self.cfg.asr.api_timing_model.strip(), ALIGN_V]
+                            t_fp = [tep["base_url"], self.cfg.asr.api_timing_model.strip(), ALIGN_V]
                         else:
-                            d["api"]["timing"] = [self.cfg.asr.api_timing_model.strip(), ALIGN_V]
-                if self.cfg.asr.api_kind == "gemini" and (self.cfg.project.context.strip() or self.cfg.project.synopsis.strip()):  # 背景资料也发给大模型
+                            t_fp = [self.cfg.asr.api_timing_model.strip(), ALIGN_V]
+                        if self.cfg.asr.align_fallback:
+                            t_fp += ["fallback", self.cfg.asr.align_engine, FORCED_ALIGN_V]
+                        d["api"]["timing"] = t_fp
+                if kind == "gemini" and (self.cfg.project.context.strip() or self.cfg.project.synopsis.strip()):  # 背景资料也发给大模型
                     d["api"]["context"] = digest("\n\n".join(x for x in (self.cfg.project.context.strip(), self.cfg.project.synopsis.strip()) if x))
-                if self.cfg.asr.api_kind == "gemini" and self._user_terms():  # 术语表里人工给的名字也发给大模型
+                if (kind in ("gemini", "elevenlabs") or is_or_mai) and self._user_terms():  # 术语表里人工给的名字发给大模型或词表偏置转写接口
                     d["api"]["names"] = digest([[t.get("src"), t.get("reading"), t.get("type")] for t in self._user_terms()])
+            elif self.cfg.asr.segment_mode in ("sbd", "rules"):
+                d["segment"] = self.cfg.asr.segment_mode
+            if self.cfg.asr.api_refine or self.cfg.asr.gap_recall:
+                from ..sources.asr_refine import RECALL_V, REFINE_V
+                from ..sources.forced_align import FORCED_ALIGN_V
+
+                rep = self.cfg.endpoint("asr_refine")
+                ctx_s = "\n\n".join(x for x in (self.cfg.project.context.strip(), self.cfg.project.synopsis.strip()) if x)
+                terms_fp = digest([[t.get("src"), t.get("reading"), t.get("type")] for t in self._user_terms()]) if self._user_terms() else None
+                base_ref = {
+                    "base_url": rep["base_url"], "model": rep["model"],
+                    **({"backend": rep["kind"]} if rep.get("kind", "openai") != "openai" else {}),
+                    **({"effort": self.cfg.effort("asr_refine")} if self.cfg.effort("asr_refine") else {}),
+                    **({"keep_fillers": True} if self.cfg.asr.keep_fillers else {}),
+                    **({"visual": float(self.cfg.asr.api_visual_interval or 5.0)} if self.cfg.asr.api_visual else {}),
+                    **({"context": digest(ctx_s)} if ctx_s else {}),
+                    **({"names": terms_fp} if terms_fp else {}),
+                }
+                if self.cfg.asr.api_refine:
+                    d["refine"] = {**base_ref, "v": REFINE_V, "align": [self.cfg.asr.align_engine, FORCED_ALIGN_V]}
+                if self.cfg.asr.gap_recall:
+                    d["gap_recall"] = {**base_ref, "v": RECALL_V, "align": [self.cfg.asr.align_engine, FORCED_ALIGN_V]}
+            if self.cfg.asr.diarize != "off":
+                from ..sources.diarize import DIARIZE_V
+
+                d["diarize"] = [self.cfg.asr.diarize, DIARIZE_V]
+            if self.cfg.asr.speaker_names:
+                oep = self.cfg.endpoint("organize")
+                ctx_s = "\n\n".join(x for x in (self.cfg.project.context.strip(), self.cfg.project.synopsis.strip()) if x)
+                terms_fp = digest([[t.get("src"), t.get("reading"), t.get("tr"), t.get("type")] for t in self._user_terms()]) if self._user_terms() else None
+                d["speaker_names"] = {
+                    "model": oep["model"],
+                    **({"context": digest(ctx_s)} if ctx_s else {}),
+                    **({"names": terms_fp} if terms_fp else {}),
+                }
             return d or None
         if name in VIDEO_STAGES:  # 视频文件 + 实际封装 / 压制进去的字幕内容（默认轨不是第一条时也记上）
             return {"video": file_stamp(self.proj.video), "tracks": [
@@ -749,23 +803,27 @@ class Run:
         return subs is not None and len(subs) == 0
 
     def _separation_model(self):
-        from ..sources.vocals import MODEL
+        from ..sources import vocals
 
-        return MODEL["name"]
+        return vocals.model_spec(self.cfg.asr.separate_model)["name"]
 
     def _vocals(self, info):
-        """分离出的人声（media/vocals.wav），同一个视频只做一次。"""
+        """分离出的人声（media/vocals.wav），同一个视频同一模型只做一次。"""
         from .. import gpu
         from ..sources import vocals
 
+        spec = vocals.model_spec(self.cfg.asr.separate_model)
         out = self.proj.media("vocals.wav")
-        stamp = {"video": file_stamp(self.proj.video), "model": vocals.MODEL["name"]}
+        stamp = {"video": file_stamp(self.proj.video), "model": spec["name"]}
         if out.exists() and load_json(self.proj.media("vocals.json")) == stamp:
-            log("人声分离：复用已分离的人声")
+            log(f"人声分离：复用已分离的人声（{spec['name']}）")
             return out
-        on_gpu, sec = vocals.separate(self.proj.video, out, info.get("duration") or 0.0, gpu=gpu.vocals_ready())
+        on_gpu, sec = vocals.separate(
+            self.proj.video, out, info.get("duration") or 0.0, gpu=gpu.vocals_ready(),
+            model_id=spec["id"], hf_endpoint=self.cfg.asr.hf_endpoint,
+        )
         save_json(self.proj.media("vocals.json"), stamp)
-        log(f"人声分离完成，用时 {sec:.0f}s")
+        log(f"人声分离完成（{spec['name']}），用时 {sec:.0f}s")
         return out
 
     def _run_asr(self):
@@ -793,11 +851,11 @@ class Run:
 
             asr_context = "\n\n".join(x for x in (self.cfg.project.context.strip(), self.cfg.project.synopsis.strip()) if x)
             extra_kw = {}
+            if c.separate == "hybrid" and separated:
+                extra_kw["orig_wav"] = str(self.proj / orig_wav_rel)
             if c.api_kind == "gemini":
                 if c.api_visual and info.get("video"):
                     extra_kw["video_path"] = str(self.proj.video)
-                if c.separate == "hybrid" and separated:
-                    extra_kw["orig_wav"] = str(self.proj / orig_wav_rel)
                 if c.api_timing_provider == "local":
                     extra_kw["local_ref"] = lambda: asr.transcribe(
                         str(self.proj / wav), c.model_dump(), whisper_lang,
@@ -820,13 +878,75 @@ class Run:
                                             offset=info.get("audio_offset", 0.0), duration=info["duration"],
                                             fill_gaps=separated, junk=junk,
                                             detect_wav=self.proj / self.results["audio"]["wav"] if separated else None)
+            if c.segment_mode in ("sbd", "rules") and any(s.get("words") for s in segs):
+                from ..sources import segment
+
+                before_n = len(segs)
+                tagged = [dict(s, timing="word") if s.get("words") and not s.get("timing") else s for s in segs]
+                segs = segment.resegment_segments(tagged, language=detected or whisper_lang or "", mode=c.segment_mode, c=c.model_dump())
+                if len(segs) != before_n:
+                    log(f"智能断句（{'SaT-3L-SM + 文节 DP' if c.segment_mode == 'sbd' else '规则 + 文节 DP'}）：{before_n} 段 → {len(segs)} 段")
         # 只有别的（非拉丁）文字、完全没有这种语言文字的段丢掉：日语节目里冒出的“시청해주셔서 감사합니다”
         # （韩语的“谢谢观看”）是幻觉；英文歌词之类的拉丁字母不算
         pack = lang.get(lang.canonical(detected) if detected else src)
         foreign = re.compile(r"[가-힣぀-ヿ一-鿿Ѐ-ӿ؀-ۿ฀-๿]")
-        kept = [x for x in segs if pack.meaningful.search(x["text"]) or not foreign.search(x["text"])]
+
+        def drop_foreign(items):
+            return [x for x in items if pack.meaningful.search(x["text"]) or not foreign.search(x["text"])]
+
+        kept = drop_foreign(segs)
         if len(kept) < len(segs):
             log(f"去掉 {len(segs) - len(kept)} 段不是{pack.name}的语音识别结果（多半是幻觉）")
+
+        # 第三阶段（可选）：多模态锚点精校 + 人声能量空窗漏句召回
+        if c.api_refine or c.gap_recall:
+            from ..sources import asr_refine
+
+            rep = self.cfg.endpoint("asr_refine")
+            asr_ctx = "\n\n".join(x for x in (self.cfg.project.context.strip(), self.cfg.project.synopsis.strip()) if x)
+            ref_cfg = dict(
+                c.model_dump(),
+                api_effort=self.cfg.effort("asr_refine"),
+                context=asr_ctx,
+                names=self._user_terms(),
+            )
+            ref_kw = {
+                "c": ref_cfg,
+                "offset": info.get("audio_offset", 0.0),
+                "orig_wav": str(self.proj / orig_wav_rel) if (c.separate == "hybrid" and separated) else None,
+                "video_path": str(self.proj.video) if (c.api_visual and info.get("video")) else None,
+                "cache_dir": self.proj / "llm_cache",
+            }
+            eff_lang = detected or whisper_lang or ""
+            if c.api_refine and kept:
+                kept = asr_refine.refine_segments_multimodal(kept, str(self.proj / wav), rep, eff_lang, **ref_kw)
+            if c.gap_recall:
+                kept = asr_refine.recall_vocal_gaps(kept, str(self.proj / wav), rep, eff_lang, duration=info["duration"], **ref_kw)
+            before_f = len(kept)
+            kept = drop_foreign(kept)
+            if len(kept) < before_f:
+                log(f"去掉 {before_f - len(kept)} 段精校/召回中不是{pack.name}的异常结果")
+
+        # 第四阶段（可选）：离线 ONNX 声纹说话人分离/跨块统一 + 纯文本 LLM 说话人角色名归属
+        if c.diarize != "off" and kept:
+            from ..sources import diarize
+
+            kept = diarize.diarize_segments(kept, str(self.proj / wav), c=c.model_dump(), offset=info.get("audio_offset", 0.0))
+        if c.speaker_names and kept and any((s.get("speaker") or "").strip() for s in kept):
+            if self.cfg.endpoint_ready("organize"):
+                from ..llm.client import LLM
+                from ..llm.speakers import attribute_speakers
+
+                llm = LLM(self.cfg, cache_dir=self.proj / "llm_cache", effort=self.cfg.effort("organize"), purpose="organize")
+                attribute_speakers(
+                    llm, kept,
+                    context=self.cfg.project.context,
+                    synopsis=self.cfg.project.synopsis,
+                    terms=self._user_terms(),
+                )
+            else:
+                log("说话人角色归属：未配置整理/翻译大模型接口，保留声纹编号")
+
         log(f"语音识别完成：{len(kept)} 段，用时 {time.time() - t:.0f}s")
         return {"segments": kept, "language": detected}
 

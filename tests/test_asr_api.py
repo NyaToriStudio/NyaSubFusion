@@ -427,12 +427,16 @@ def test_llm_sentence_without_matching_text_keeps_its_time():
 
 
 def test_short_lines_only_added_where_llm_wrote_nothing():
-    """大模型漏掉的短感叹补进来；转写模型把名字写成片假名（「ケンタ」，大模型写「健太！」）或者听错的，旁边大模型有句子，不补。"""
-    ref = _ref([(10.0, "おはよう。", 0.2), (20.0, "え？", 0.2), (20.5, "え？", 0.1), (30.4, "ケンタ。", 0.1)])  # 第二个「え？」是重复
-    gem = _gem((10.0, 11.2, "おはよう。"), (30.0, 30.5, "健太！"))
+    """大模型漏掉的短感叹补进来；同音片假名（「ケンタ」↔「健太！」）按读音对上时间且不重复补；
+    彻底听错的短词（「ソニー」靠近「荘兄！」）不误补成重复台词。"""
+    ref = _ref([(10.0, "おはよう。", 0.2), (20.0, "え？", 0.2), (20.5, "え？", 0.1),
+                (30.4, "ケンタ。", 0.1), (40.3, "ソニー。", 0.1)])  # 第二个「え？」是重复
+    gem = _gem((10.0, 11.2, "おはよう。"), (30.0, 30.5, "健太！"), (40.0, 40.6, "荘兄！"))
     out = asr_api.align_to_reference(gem, ref)
-    assert [(s["text"], s["timing"]) for s in out] == [("おはよう。", "aligned"), ("え？", "word"), ("健太！", "segment")]
+    assert [(s["text"], s["timing"]) for s in out] == [
+        ("おはよう。", "aligned"), ("え？", "word"), ("健太！", "aligned"), ("荘兄！", "segment")]
     assert out[1]["start"] == 20.0 and out[1]["end"] == 20.4
+    assert out[2]["start"] == pytest.approx(30.4, abs=0.01) and out[2]["end"] == pytest.approx(30.8, abs=0.01)
 
 
 def test_timing_model_only_counts_for_llm_kind(sample):

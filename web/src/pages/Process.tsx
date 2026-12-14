@@ -17,9 +17,26 @@ const STATUS_LBL: Record<string, string> = { pending: "待执行", done: "可复
 const DOT: Record<string, string> = { done: "done", cached: "done", stale: "stale", missing: "stale", pending: "stale", running: "run", failed: "fail",
   waiting: "stale", cancelled: "stale", off: "off", empty: "off" };
 const SEP_LBL: Record<string, string> = { auto: "自动", on: "开", off: "关", hybrid: "双轨自适应" };
+const SEP_MODEL_LBL: Record<string, string> = {
+  kim_vocal_2: "Kim_Vocal_2（轻量快速 · 64 MB）",
+  mel_band_roformer: "Mel-Band RoFormer（高精 · CUDA / MLX）",
+};
+const ALIGN_ENGINE_LBL: Record<string, string> = {
+  auto: "自动（Qwen3 为主，低置信/小语种回退 MMS）",
+  qwen3: "Qwen3-ForcedAligner 0.6B（纯 Qwen3 · 913 MB）",
+  mms: "MMS-300M CTC（轻量旧版 · 300 MB）",
+};
+const SEGMENT_MODE_LBL: Record<string, string> = {
+  auto: "自动（SaT-3L-SM 神经断句 + 文节 DP）",
+  sbd: "强制 SaT-3L-SM + 文节 DP（143 MB ONNX）",
+  rules: "仅规则 + 文节 DP（离线轻量）",
+  off: "关闭（保留接口原始分段）",
+};
 const ASR_API_KINDS = {
-  transcribe: { label: "转写接口", model: "gpt-transcribe", desc: "OpenAI 兼容的 /v1/audio/transcriptions（gpt-transcribe、whisper-1 等）；只给文字的接口会切成小段识别" },
-  gemini: { label: "多模态大模型", model: "gemini-2.5-flash", desc: "Gemini 等能听音频的大模型（chat/completions + 音频），按句给时间，没有逐字时间。会带上「资料」里的节目说明，和术语表里手动加的、导入的名字（汉字和读音），人名能写对，例如八犬伝的「四白（よしろ）」；自动整理的术语不带" },
+  transcribe: { label: "转写接口", model: "gpt-transcribe", desc: "OpenAI / OpenRouter 兼容的 /v1/audio/transcriptions。OpenRouter 上推荐填 microsoft/mai-transcribe-2.5（自动启用 Azure 说话人分离、术语表 phraseList 偏置、clean/verbatim 风格与 -40ms 开口补偿），也支持 whisper-1 / voxtral 等" },
+  gemini: { label: "多模态大模型", model: "gemini-2.5-flash", desc: "Gemini 等能听音频的大模型（chat/completions + 音频），按句给时间，可配合本机 Qwen3 强制对齐或 MAI-2.5 借时间。会带上「资料」里的节目说明，和术语表里手动加的、导入的名字（汉字和读音），人名能写对，例如八犬伝的「四白（よしろ）」；自动整理的术语不带" },
+  elevenlabs: { label: "ElevenLabs Scribe", model: "scribe_v2", desc: "ElevenLabs Speech-to-Text（scribe_v2 / scribe_v3）：原生逐词时间戳、说话人分离、音频事件过滤与 keyterms 术语表偏置（v2 最多 100 词、v3 最多 1000 词）；接口地址默认 https://api.elevenlabs.io/v1，按 7 分钟切块避开 8 分钟服务端接缝漂移" },
+  moss: { label: "MOSS Pro", model: "moss-transcribe-diarize", desc: "MOSS-Transcribe-Diarize（OpenAI 兼容接口）：端到端联合转写与说话人分离（[S01] 编号），带跨语种幻觉自检重转；常规短段保留原生段级时间戳，超长段（>7s）可按需用本机强制对齐细拆字幕行" },
 };
 const LLM_MODE: Record<string, string> = { auto: "自动", api: "调接口", export: "导出任务文件", off: "不翻译" };
 
@@ -467,6 +484,19 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
     legacyBase,
     timingKind !== "openai" ? "对时需 OpenAI 兼容的转写接口（或将对时接口选为「本机强制对齐」/「本机 Whisper」）" : "",
   );
+  const listenProviderName = String(deepGet(doc.effective, "llm.listen") ?? "").trim();
+  const refineProviderName = String(val("asr.refine_provider") ?? "").trim();
+  const effectiveRefineProviderName = refineProviderName || listenProviderName || asrProviderName;
+  const refineProviderObj = allProviders.find((p) => p.name === effectiveRefineProviderName);
+  const refineKind = refineProviderObj?.kind ?? "openai";
+  const refineKey = modelKey(refineProviderObj, legacyBase);
+  const refineFetched = modelLists[refineKey];
+  const onFetchRefine = () => fetchModels(
+    refineProviderObj,
+    legacyBase,
+    refineProviderObj && refineKind === "codex" ? "Codex CLI 不支持音频输入，请选 OpenAI 兼容接口或 Antigravity CLI" : "",
+  );
+  const refineEnabled = Boolean(val("asr.api_refine")) || Boolean(val("asr.gap_recall"));
   const setKind = (k: keyof typeof ASR_API_KINDS) => {
     set("asr.api_kind", k);
     const m = String(val("asr.api_model") ?? "");
@@ -487,9 +517,9 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
             {providers.map((p) => <option key={p.name} value={p.name}>{p.kind === "agy" ? `${p.name} [agy]` : p.name}</option>)}
           </select>
           <Lbl ctx={ctx} k="asr.api_kind">接口类型</Lbl>
-          <div className="row"><div className="seg">{(Object.keys(ASR_API_KINDS) as (keyof typeof ASR_API_KINDS)[]).map((k) =>
+          <div className="row wrap"><div className="seg">{(Object.keys(ASR_API_KINDS) as (keyof typeof ASR_API_KINDS)[]).map((k) =>
             <button key={k} className={kind === k ? "on" : ""} onClick={() => setKind(k)}>{ASR_API_KINDS[k].label}</button>)}</div><Tip text={ASR_API_KINDS[kind].desc} />
-            {asrKind === "agy" && kind === "transcribe" && <span className="hint" style={{ color: "var(--warn)" }}>Antigravity CLI 仅支持「多模态大模型」模式，请切到右侧</span>}
+            {asrKind === "agy" && kind !== "gemini" && <span className="hint" style={{ color: "var(--warn)" }}>Antigravity CLI 仅支持「多模态大模型」模式，请切到「多模态大模型」</span>}
           </div>
           <Lbl ctx={ctx} k="asr.api_model">模型</Lbl>
           <div className="row">
@@ -504,8 +534,55 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
               onFetch={onFetch}
               onChange={(v) => set("asr.api_model", v)}
             />
-            <Tip text="要选给时间戳的模型。OpenRouter 可以填 mistralai/voxtral-mini-transcribe-3-0；用 Antigravity CLI 可选 gemini-4-argon-medium / gemini-4-hydrogen-medium 等 Gemini 模型" />
+            <Tip text={kind === "elevenlabs"
+              ? "ElevenLabs 推荐填 scribe_v2（默认）或 scribe_v3（支持 1000 条 keyterms 术语表偏置）。接口配置里填 ElevenLabs API Key，Base URL 留空或填 https://api.elevenlabs.io/v1。"
+              : kind === "moss"
+                ? "填写 MOSS Pro 服务端提供的模型名（默认 moss-transcribe-diarize），接口使用 OpenAI 兼容 Base URL + Bearer Key。"
+                : kind === "transcribe"
+                  ? "要选给时间戳的模型。OpenRouter 推荐填 microsoft/mai-transcribe-2.5（自动启用说话人分离、术语表 phraseList 偏置与 -40ms 开口补偿），也支持 mistralai/voxtral-mini-transcribe-3-0、whisper-1 等。"
+                  : "选支持音频输入的多模态模型（如 google/gemini-2.5-flash）；用 Antigravity CLI 可选 gemini-4-argon-medium / gemini-4-hydrogen-medium 等。"} />
           </div>
+          {(kind === "transcribe" || kind === "elevenlabs") && (<>
+            <Lbl ctx={ctx} k="asr.api_diarize">说话人分离</Lbl>
+            <div className="row wrap">
+              <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+                <input type="checkbox" checked={val("asr.api_diarize") !== false} onChange={(e) => set("asr.api_diarize", e.target.checked)} />
+                <span>启用云端说话人分离（换人处强制分行，并把 S1/S2 编号带入后续整理与翻译）</span>
+              </label>
+            </div>
+            <Lbl ctx={ctx} k="asr.keep_fillers">保留语气词与事件</Lbl>
+            <div className="row wrap">
+              <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+                <input type="checkbox" checked={Boolean(val("asr.keep_fillers"))} onChange={(e) => set("asr.keep_fillers", e.target.checked)} />
+                <span>{kind === "elevenlabs"
+                  ? "保留 Scribe 标注的笑声/叹息/鼓掌等 audio_event（默认按影视字幕习惯过滤）"
+                  : "MAI-Transcribe-2.5 切换 verbatim 逐字风格（默认 clean 影视字幕风格）"}</span>
+              </label>
+            </div>
+          </>)}
+          {kind === "moss" && (<>
+            <Lbl ctx={ctx} k="asr.moss_align_long">长段局部对齐</Lbl>
+            <div className="row wrap">
+              <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+                <input type="checkbox" checked={val("asr.moss_align_long") !== false} onChange={(e) => set("asr.moss_align_long", e.target.checked)} />
+                <span>短段保留 MOSS 原生段级时间，仅对超长段（&gt;7 秒）按需用本机强制对齐细拆</span>
+              </label>
+              {val("asr.moss_align_long") !== false && (
+                <select className="inp" style={{ maxWidth: 260 }} value={String(val("asr.align_engine") ?? "auto")} onChange={(e) => set("asr.align_engine", e.target.value)}>
+                  {Object.entries(ALIGN_ENGINE_LBL).map(([k, lbl]) => <option key={k} value={k}>{lbl}</option>)}
+                </select>
+              )}
+            </div>
+          </>)}
+          {kind !== "gemini" && (<>
+            <Lbl ctx={ctx} k="asr.segment_mode">智能断句</Lbl>
+            <div className="row">
+              <select className="inp" style={{ maxWidth: 360 }} value={String(val("asr.segment_mode") ?? "auto")} onChange={(e) => set("asr.segment_mode", e.target.value)}>
+                {Object.entries(SEGMENT_MODE_LBL).map(([k, lbl]) => <option key={k} value={k}>{lbl}</option>)}
+              </select>
+              <Tip text="把转写接口返回的长逐词段（常见 30~80 秒一整块）经说话人/长停顿硬边界 + ONNX SaT-3L-SM（85+ 语种神经断句）+ 日/中文节保护 DP 切出自然影视字幕行，不在助词（は/が/を/に/の 等）前生硬腰斩。" />
+            </div>
+          </>)}
           {kind === "gemini" && (<>
             <Lbl ctx={ctx} k="asr.api_effort">思考程度</Lbl>
             <EffortField
@@ -548,10 +625,19 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
                 <option value="local">{localTimingOption}</option>
                 {allProviders.filter((p) => !p.kind || p.kind === "openai").map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
               </select>
-              <Tip text="大模型听得准（人名、方言、整句意思），但时间是估的，常差几秒。推荐选「本机强制对齐（ONNX）」：免费、轻量（约 300MB）、支持 1100+ 语种，直接拿大模型写对的文字去卡音频音素，精度 ±0.03 秒，不依赖重新听写；也可选本机 Whisper 或云端转写接口。" />
+              <Tip text="大模型听得准（人名、方言、整句意思），但时间是估的，常差几秒。推荐选「本机强制对齐（ONNX）」：免费、无需重新听写，支持 Qwen3-ForcedAligner-0.6B（直接吃原文字并输出逐词时间）与 MMS-300M 切换对照；也可选本机 Whisper 或云端转写接口（如 MAI-Transcribe）。" />
             </div>
             {timingForcedAlign ? (<>
-              <span /><div className="hint">使用本机轻量 MMS-300M ONNX 声学模型直接将大模型文字卡准到人声音素（免费，首次自动下载约 300MB），并结合人声包络保留唱歌长音、截断尾噪。</div>
+              <Lbl ctx={ctx} k="asr.align_engine">对齐引擎</Lbl>
+              <div className="row">
+                <select className="inp" style={{ maxWidth: 360 }} value={String(val("asr.align_engine") ?? "auto")} onChange={(e) => set("asr.align_engine", e.target.value)}>
+                  {Object.entries(ALIGN_ENGINE_LBL).map(([k, lbl]) => <option key={k} value={k}>{lbl}</option>)}
+                </select>
+                <Tip text="Qwen3-ForcedAligner-0.6B 直接吃日/中/英等 11 语种原文，单调有序 DP 解码且输出逐词时间，不再依赖汉字→罗马字转换；切回 MMS-300M 可在同一集上零成本对照（复用大模型听写缓存）。" />
+              </div>
+              <span /><div className="hint">{String(val("asr.align_engine") ?? "auto") === "mms"
+                ? "使用本机 MMS-300M CTC 声学模型将文字转音素卡拍（约 300 MB，支持 1130 语种），适合与 Qwen3 同片对照。"
+                : "使用本机 Qwen3-ForcedAligner-0.6B ONNX 直接将原文卡准到物理发声并生成逐词时间（约 913 MB，支持日/中/粤/英/韩/欧等 11 语种；小语种自动回退 MMS-300M）。"}</div>
             </>) : timingLocal ? (<>
               {isMac && hasMlx && (<>
                 <Lbl ctx={ctx} k="asr.local_engine">本机引擎</Lbl>
@@ -560,13 +646,25 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
                   <span className="hint">MLX 走 Apple Silicon GPU，faster-whisper 走 CPU</span>
                 </div>
               </>)}
+              <Lbl ctx={ctx} k="asr.align_fallback">漏句补对齐</Lbl>
+              <div className="row wrap">
+                <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+                  <input type="checkbox" checked={Boolean(val("asr.align_fallback"))} onChange={(e) => set("asr.align_fallback", e.target.checked)} />
+                  <span>本机 Whisper 漏听的哭喊/歌词/专名句，自动用本机强制对齐局部补卡</span>
+                </label>
+                {Boolean(val("asr.align_fallback")) && (
+                  <select className="inp" style={{ maxWidth: 260 }} value={String(val("asr.align_engine") ?? "auto")} onChange={(e) => set("asr.align_engine", e.target.value)}>
+                    {Object.entries(ALIGN_ENGINE_LBL).map(([k, lbl]) => <option key={k} value={k}>{lbl}</option>)}
+                  </select>
+                )}
+              </div>
               <span /><div className="hint">使用本机 {localEngineLabel}（{String(val("asr.model") || "large-v3")}）提取逐字时间，对齐上面多模态大模型识别出的精准文字。</div>
             </>) : (<>
               <Lbl ctx={ctx} k="asr.api_timing_model">对时用</Lbl>
               <div className="row">
                 <ModelPicker
                   value={String(val("asr.api_timing_model") ?? "")}
-                  placeholder="可选：转写模型，比如 microsoft/mai-transcribe-2"
+                  placeholder="可选：转写模型，比如 microsoft/mai-transcribe-2.5"
                   filterModality="audio"
                   allowClear
                   models={timingFetched?.models}
@@ -577,8 +675,22 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
                   onChange={(v) => set("asr.api_timing_model", v.trim())}
                 />
                 <Tip text="填一个转写模型时，会再用它识别一遍：字用大模型的，句子的起止对到转写模型的逐字时间上，大模型漏掉的短感叹（「え？」「うわあ！」）也补上。八犬伝第 1 集对字幕组的人工时间轴：开头差半秒以上的从 48% 降到 18%。多花一次转写模型的钱（mai-transcribe 很便宜）。" />
-                {timingKind === "agy" && <span className="hint" style={{ color: "var(--warn)" }}>Antigravity CLI 不支持转写对时接口（可上方改选「本机 faster-whisper」或 OpenAI 兼容接口）</span>}
+                {timingKind === "agy" && <span className="hint" style={{ color: "var(--warn)" }}>Antigravity CLI 不支持转写对时接口（可上方改选「本机强制对齐」/「本机 faster-whisper」或 OpenAI 兼容接口）</span>}
               </div>
+              {Boolean(String(val("asr.api_timing_model") ?? "").trim()) && (<>
+                <Lbl ctx={ctx} k="asr.align_fallback">漏句补对齐</Lbl>
+                <div className="row wrap">
+                  <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+                    <input type="checkbox" checked={Boolean(val("asr.align_fallback"))} onChange={(e) => set("asr.align_fallback", e.target.checked)} />
+                    <span>转写模型漏听的哭喊/歌词/专名句，自动用本机强制对齐局部补卡</span>
+                  </label>
+                  {Boolean(val("asr.align_fallback")) && (
+                    <select className="inp" style={{ maxWidth: 260 }} value={String(val("asr.align_engine") ?? "auto")} onChange={(e) => set("asr.align_engine", e.target.value)}>
+                      {Object.entries(ALIGN_ENGINE_LBL).map(([k, lbl]) => <option key={k} value={k}>{lbl}</option>)}
+                    </select>
+                  )}
+                </div>
+              </>)}
             </>)}
           </>)}
         </>) : (<>
@@ -601,6 +713,85 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
         <Lbl ctx={ctx} k="asr.separate">人声分离</Lbl>
         <div className="row"><Seg value={String(val("asr.separate") ?? "auto")} options={Object.entries(SEP_LBL)} onChange={(v) => set("asr.separate", v)} />
           <span className="hint">先去掉背景音乐再识别；自动 = 没有字幕时才做</span></div>
+        {String(val("asr.separate") ?? "auto") !== "off" && (<>
+          <Lbl ctx={ctx} k="asr.separate_model">分离模型</Lbl>
+          <div className="row">
+            <select className="inp" style={{ maxWidth: 360 }} value={String(val("asr.separate_model") ?? "kim_vocal_2")} onChange={(e) => set("asr.separate_model", e.target.value)}>
+              {Object.entries(SEP_MODEL_LBL).map(([k, lbl]) => <option key={k} value={k}>{lbl}</option>)}
+            </select>
+            <Tip text="Kim_Vocal_2 轻量极快；Mel-Band RoFormer 对重背景音乐、OP/ED 歌曲与哭喊剥离极干净（Apple Silicon 自动走 MLX Metal 约 456 MB，Windows 走 ONNX CUDA 约 909 MB），可随时切换对照。" />
+          </div>
+        </>)}
+        {(backend === "local" || kind !== "gemini") && (<>
+          <Lbl ctx={ctx} k="asr.api_refine">多模态精校</Lbl>
+          <div className="row wrap">
+            <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+              <input type="checkbox" checked={Boolean(val("asr.api_refine"))} onChange={(e) => set("asr.api_refine", e.target.checked)} />
+              <span>转写后用 Gemini 等多模态模型对照原声锚点精校（修专名/错字/幻觉、补漏句，保留原毫秒级时间轴）</span>
+            </label>
+          </div>
+        </>)}
+        <Lbl ctx={ctx} k="asr.gap_recall">漏句空窗召回</Lbl>
+        <div className="row wrap">
+          <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+            <input type="checkbox" checked={Boolean(val("asr.gap_recall"))} onChange={(e) => set("asr.gap_recall", e.target.checked)} />
+            <span>频谱扫描人声轨未覆盖的哭喊/低语/歌曲能量区，送多模态复听召回并本机强制对齐卡拍</span>
+          </label>
+        </div>
+        <Lbl ctx={ctx} k="asr.diarize">声纹说话人分离</Lbl>
+        <div className="row wrap">
+          <Seg value={String(val("asr.diarize") ?? "off")} options={[["off", "关"], ["auto", "开（CAM++ 声纹）"]]} onChange={(v) => set("asr.diarize", v)} />
+          <Tip text="本机 ONNX WeSpeaker CAM++ LM（约 29 MB，Apache 2.0，零 PyTorch）：为本机 Whisper / Gemini 补全全集说话人编号 S1/S2，并对 MAI-2.5 / Scribe / MOSS 等切片云端转写做跨块全局声纹统一，防止每 3~10 分钟重置说话人编号。" />
+          <label className="row" style={{ gap: 6, cursor: "pointer", marginLeft: 8 }}>
+            <input type="checkbox" checked={Boolean(val("asr.speaker_names"))} onChange={(e) => set("asr.speaker_names", e.target.checked)} />
+            <span>纯文本 AI 推断角色名</span>
+          </label>
+          <Tip text="识别完成后额外花一次轻量纯文本 LLM 请求，结合节目资料、角色表与互相呼称，将高置信度的 S1/S2 编号映射为具体角色名（如「犬塚信乃」），供翻译阶段准确把握称呼与语气；拿不准的保留原编号。" />
+        </div>
+        {refineEnabled && (<>
+          <Lbl ctx={ctx} k="asr.refine_provider">精校/召回接口</Lbl>
+          <div className="row">
+            <select className="inp" style={{ maxWidth: 360 }} value={refineProviderName} onChange={(e) => set("asr.refine_provider", e.target.value)}>
+              <option value="">自动{effectiveRefineProviderName ? `（${effectiveRefineProviderName}）` : "（跟随听音/识别接口）"}</option>
+              {providers.map((p) => <option key={p.name} value={p.name}>{p.kind === "agy" ? `${p.name} [agy]` : p.name}</option>)}
+            </select>
+            <Tip text="用于多模态锚点精校和人声空窗召回的接口，需支持音频输入（如 OpenRouter、Google AI Studio 或 Antigravity CLI）。" />
+          </div>
+          <Lbl ctx={ctx} k="asr.refine_model">精校/召回模型</Lbl>
+          <div className="row">
+            <ModelPicker
+              value={String(val("asr.refine_model") ?? "")}
+              placeholder="留空自动（如 google/gemini-2.5-flash）"
+              filterModality="audio"
+              allowClear
+              models={refineFetched?.models}
+              loading={refineFetched?.loading}
+              error={refineFetched?.error}
+              loaded={refineFetched?.loaded}
+              onFetch={onFetchRefine}
+              onChange={(v) => set("asr.refine_model", v.trim())}
+            />
+            <Tip text="推荐填能精准听日/中/英语音且自带角色资料理解的多模态模型（如 google/gemini-2.5-flash、gemini-2.5-pro 或 Antigravity CLI 模型）。留空时自动沿用所选接口的听音模型/默认模型。" />
+          </div>
+          {(backend === "local" || kind !== "gemini") && (<>
+            <Lbl ctx={ctx} k="asr.api_visual">参考画面</Lbl>
+            <div className="row wrap">
+              <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+                <input type="checkbox" checked={Boolean(val("asr.api_visual"))} onChange={(e) => set("asr.api_visual", e.target.checked)} />
+                <span>精校/召回时附带低帧率画面拼图（辅助辨别称呼、说话人与 OP/ED）</span>
+              </label>
+              {Boolean(val("asr.api_visual")) && (
+                <label className="row" style={{ gap: 6 }}>
+                  <span className="muted">间隔</span>
+                  <input className="inp" type="number" min={2} max={30} step={1} style={{ width: 68 }}
+                         value={Number(val("asr.api_visual_interval") ?? 5)}
+                         onChange={(e) => set("asr.api_visual_interval", Math.max(2, Number(e.target.value) || 5))} />
+                  <span className="muted">秒/帧</span>
+                </label>
+              )}
+            </div>
+          </>)}
+        </>)}
       </div>
       <Adv>
         <div className="kv">
@@ -608,8 +799,8 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
             <Lbl ctx={ctx} k="asr.api_chunk_seconds">每块时长</Lbl>
             <div className="row">
               <select className="inp" value={String(Number(val("asr.api_chunk_seconds") ?? 0))} onChange={(e) => set("asr.api_chunk_seconds", Number(e.target.value))}>
-                <option value="0">自动（OpenRouter / agy 3 分钟，其它 10 分钟）</option>
-                {[1, 2, 3, 5, 10, 20].map((m) => <option key={m} value={String(m * 60)}>{m} 分钟</option>)}
+                <option value="0">自动（OpenRouter / agy 3 分钟，ElevenLabs 7 分钟，其它 10 分钟）</option>
+                {[1, 2, 3, 5, 7, 10, 20].map((m) => <option key={m} value={String(m * 60)}>{m} 分钟</option>)}
               </select>
               <Tip text="音频切成多长一块上传。太长可能超过接口的处理时间上限（OpenRouter 是 60 秒）而失败；太短切点多，句子被切断的机会多一点" />
             </div>
@@ -618,6 +809,16 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
             <div className="row"><input type="range" min={0.1} max={0.6} step={0.05} value={Number(val("asr.vad_threshold"))} onChange={(e) => set("asr.vad_threshold", Number(e.target.value))} />
               <span className="dim">{String(val("asr.vad_threshold"))}</span>
               <Tip text="多大的声音算有人说话。调低：小声、远处的话不容易漏，但杂音也可能被当成台词；调高则相反。" /></div>
+            <Lbl ctx={ctx} k="asr.segment_mode">智能断句</Lbl>
+            <div className="row">
+              <select className="inp" style={{ maxWidth: 360 }} value={String(val("asr.segment_mode") ?? "auto")} onChange={(e) => set("asr.segment_mode", e.target.value)}>
+                <option value="auto">默认（保留 Whisper 原始分段）</option>
+                <option value="sbd">SaT-3L-SM + 文节 DP 重切（143 MB ONNX）</option>
+                <option value="rules">仅规则 + 文节 DP 重切（离线轻量）</option>
+                <option value="off">关闭</option>
+              </select>
+              <Tip text="本机 Whisper 默认沿用自身解码分段；选择 SaT-3L-SM 或规则 DP 后，会对逐词结果按文节保护重新切出更整齐的字幕行。" />
+            </div>
           </>)}
         </div>
       </Adv>

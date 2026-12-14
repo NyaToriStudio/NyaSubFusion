@@ -53,6 +53,7 @@ export interface Candidate {
   ruby_of?: string;   // 振假名：标在这条画面字上的注音
   avoiding?: boolean;       // 当前是否作为避让障碍物生效
   avoid_override?: boolean; // 人工覆写：true = 强制避让，false = 强制不避让，undefined = 自动
+  speaker?: string;         // 说话人编号或推断出的角色名
 }
 
 export interface FusedItem extends Candidate { src: "subs" | "telop" | "info" | "asr"; asr_hint?: string; ocr_score?: number }
@@ -89,6 +90,7 @@ export interface Cue {
   parts_type?: (string | null)[] | null;        // 每段单独的类型（null = 跟随整条）
   parts_show?: ("on" | "off" | null)[] | null;  // 每段单独指定原文显示 / 不显示
   parts_layout?: (string | null)[] | null;      // 每段单独指定的版式（null = 跟随整条）
+  speaker?: string;                             // 说话人编号或角色名
 }
 
 export type Seg = [string] | [string, string] | [string, string, string];

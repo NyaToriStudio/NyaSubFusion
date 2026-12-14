@@ -1,12 +1,14 @@
-"""本机轻量 ONNX 强制对齐引擎（MMS-300M 1130 语种 CTC Forced Aligner）。
+"""本机强制对齐引擎统一入口（支持 Qwen3-ForcedAligner-0.6B 与 MMS-300M 1130 语种 CTC）。
 
 定位：
-- 解决多模态大模型（如 Gemini）听字极准、但时间轴是估算（常整体漂移或差 0.5~5 秒）的问题；
-- 直接拿大模型转写出的精准文字（或官方歌曲歌词）转为音素/拉丁字母序列，在 16kHz 人声轨上做
-  CTC Viterbi 强制对齐，给出 ±30ms 级别的真实物理开口时间；
-- 结合人声 50ms 音量包络修正 CTC 的两类物理特性：
-  1) 句尾长音/拖音（如唱歌长音）：CTC 倾向只在元音开头打峰值导致收尾过早 → 沿连续人声能量延伸到真正唱完；
-  2) 句首串尾 / 句尾吸噪（如窗口末尾吸到 1 秒后的底噪）：切掉跨越长静音的孤立杂音峰。
+- 解决多模态大模型（如 Gemini）听字极准、但时间轴是估算（常整体漂移或差 0.5~5 秒）的问题，
+  以及云端转写漏句/官方歌曲歌词二次卡拍的问题；
+- 默认（auto）对 Qwen3 原生支持的 11 种主流语言（日/中/粤/英/韩/法/德/西/意/葡/俄）优先使用
+  Qwen3-ForcedAligner-0.6B ONNX（直接吃原文字、无需汉字→罗马字转换，单调有序 DP 解码，同时产出逐词时间）；
+- 其余小语种或显式选 mms 时使用 MMS-300M 1130 语种 CTC Forced Aligner（拉丁音素 Viterbi 对齐）；
+- 结合人声 50ms 音量包络修正两类物理边界特性：
+  1) 句尾长音/拖音（如唱歌长音）：沿连续人声能量延伸到真正唱完；
+  2) 句首串尾 / 句尾吸噪：切掉跨越长静音的孤立杂音峰。
 - 严格只输出真实物理发声起止时间，不在此层人为加阅读缓冲（阅读缓冲统一由 render/layout.py 负责）。
 """
 import json
@@ -25,7 +27,25 @@ MODEL_FILE = "onnx/model_int8.onnx"
 VOCAB_FILE = "vocab.json"
 TARGET_SR = 16000
 CHUNK_SECONDS = 30
-FORCED_ALIGN_V = 5  # v5：人声静音门控 + 宽软时间带先验 + 异常压扁检测（杜绝跨段瞬移进底噪/纯音乐）
+FORCED_ALIGN_V = 6  # v6：新增 Qwen3-ForcedAligner-0.6B ONNX（有序 DP + 紧窗二修 + 逐词时间），保留 MMS-300M（含静音门控/软时间带/未对齐人声孤岛吸附）可切换对照
+
+ALIGN_ENGINES = {
+    "auto": {"label": "自动（Qwen3 为主，低置信/小语种回退 MMS）", "desc": "中日英韩欧等 11 语种优先 Qwen3-ForcedAligner-0.6B（含紧窗二修与歌曲/哭喊局部 MMS-CTC 兜底），其余语种回退 MMS-300M"},
+    "qwen3": {"label": "Qwen3-ForcedAligner 0.6B（纯 Qwen3）", "desc": "新一代非自回归对齐（约 913 MB），直接吃原文不转罗马字，支持 11 语种并输出逐词时间"},
+    "mms": {"label": "MMS-300M CTC（轻量旧版）", "desc": "轻量拉丁音素 CTC 对齐（约 300 MB），支持 1130 语种，便于与 Qwen3 同片对照"},
+}
+
+
+def resolve_engine(c: dict | None = None, language: str = "") -> str:
+    """根据配置与语言确定实际使用的强制对齐引擎：'qwen3' 或 'mms'。"""
+    from . import qwen3_align
+
+    req = ((c or {}).get("align_engine") or "auto").strip().lower()
+    if req == "mms":
+        return "mms"
+    if req == "qwen3":
+        return "qwen3"
+    return "qwen3" if qwen3_align.supports_language(language) else "mms"
 
 _SESSION_CACHE: dict[tuple[str, str], tuple] = {}
 _MUSIC_RE = re.compile(r"^[♪♬♫♩\s]+|[♪♬♫♩\s]+$")
@@ -58,13 +78,24 @@ def _load_model(c: dict | None = None):
     vocab = json.loads(Path(vocab_path).read_text(encoding="utf-8"))
     blank_id = int(vocab.get("<blank>", vocab.get("<pad>", 0)))
 
+    from .. import gpu as gpu_mod
+
+    # 动态长度 INT8 wav2vec2：Windows/Linux NVIDIA 走 CUDA；macOS 上 CoreML 对变长短切片每变一次长度都会
+    # 重编译整张计算图（单次卡 10~60 秒），而 Apple Silicon CPU 实测 22x~30x 实时（2s 切片 0.07s），直接走 CPU。
     avail = set(ort.get_available_providers())
-    providers = [p for p in ("CUDAExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider") if p in avail]
-    if not providers:
+    if gpu_mod.ocr_ready() and "CUDAExecutionProvider" in avail:
+        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    else:
         providers = ["CPUExecutionProvider"]
     opts = ort.SessionOptions()
     opts.log_severity_level = 3  # 仅输出错误，避免无 CUDA DLL 时刷屏警告
-    sess = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
+    try:
+        sess = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
+    except Exception as e:
+        if providers[0] == "CPUExecutionProvider":
+            raise
+        log(f"强制对齐：GPU 加载失败（{e}），改用 CPU")
+        sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
     used = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"
     log(f"强制对齐：模型就绪（{used}）")
     _SESSION_CACHE[key] = (sess, vocab, blank_id)
@@ -259,7 +290,6 @@ def _read_wav_slice(wav_path: str | Path, start_s: float = 0.0, end_s: float | N
         sr = w.getframerate()
         n_channels = w.getnchannels()
         n_frames = w.getnframes()
-        total_s = n_frames / max(1, sr)
         f0 = max(0, min(n_frames, int(round(start_s * sr))))
         f1 = n_frames if end_s is None else max(f0, min(n_frames, int(round(end_s * sr))))
         w.setpos(f0)
@@ -759,10 +789,37 @@ def align_segments(
     offset: float = 0.0,
     chunk_spans: list[tuple[float, float]] | None = None,
 ) -> list[dict]:
-    """对整集 ASR 段落做本机 ONNX CTC 强制对齐 + 离群音素剔除 + 人声能量包络精修。
-    - 若传入 chunk_spans（每块上传给大模型的真实物理区间 [(a, b), ...]），直接按物理块做整块联合 CTC 对齐，
-      彻底不依赖大模型自身可能漂移 10~30 秒的估时；
-    - 未传 chunk_spans 时，按自然停顿分组并允许在相邻组可用空档内对齐。"""
+    """对整集 ASR 段落做本机 ONNX 强制对齐（按 align_engine 分派 Qwen3-ForcedAligner-0.6B 或 MMS-300M）+ 人声包络精修。"""
+    if not segs:
+        return segs
+
+    req = ((c or {}).get("align_engine") or "auto").strip().lower()
+    engine = resolve_engine(c, language)
+    if engine == "qwen3":
+        from . import qwen3_align
+
+        try:
+            return qwen3_align.align_segments(
+                segs, wav_path, language=language, c=c, offset=offset,
+                chunk_spans=chunk_spans, allow_ctc_fallback=(req == "auto"),
+            )
+        except Exception as e:
+            if req == "qwen3":
+                raise
+            log(f"强制对齐（Qwen3）不可用（{e}），自动回退到 MMS-300M CTC 对齐")
+
+    return _align_segments_mms(segs, wav_path, language=language, c=c, offset=offset, chunk_spans=chunk_spans)
+
+
+def _align_segments_mms(
+    segs: list[dict],
+    wav_path: str | Path,
+    language: str = "",
+    c: dict | None = None,
+    offset: float = 0.0,
+    chunk_spans: list[tuple[float, float]] | None = None,
+) -> list[dict]:
+    """MMS-300M ONNX CTC 强制对齐 + 离群音素剔除 + 人声能量包络精修。"""
     if not segs:
         return segs
 
@@ -888,21 +945,64 @@ def align_subset(
     offset: float = 0.0,
     min_start_s: float | None = None,
     max_end_s: float | None = None,
+    strict_bounds: bool = False,
 ) -> int:
-    """对一小段（如一首歌的官方标准歌词 cues）就地做二次声学强制对齐。
-    只切取该段前后安全区间跑推理（约 1~2 秒），不跑整集。
-    min_start_s / max_end_s（可选）：音频绝对时间上下界（前后相邻非歌曲句边界），防止侵入前后对话。"""
+    """对一小段（如歌曲官方歌词、转写漏句）就地做二次声学强制对齐（自动分派 Qwen3 或 MMS）。"""
+    if not items or not wav_path or not Path(wav_path).exists():
+        return 0
+
+    req = ((c or {}).get("align_engine") or "auto").strip().lower()
+    engine = resolve_engine(c, language)
+    if engine == "qwen3":
+        from . import qwen3_align
+
+        try:
+            return qwen3_align.align_subset(
+                items, wav_path, language=language, c=c, offset=offset,
+                min_start_s=min_start_s, max_end_s=max_end_s, strict_bounds=strict_bounds,
+                allow_ctc_fallback=(req == "auto"),
+            )
+        except Exception as e:
+            if req == "qwen3":
+                raise
+            log(f"局部强制对齐（Qwen3）不可用（{e}），自动回退到 MMS-300M CTC")
+
+    return _align_subset_mms(
+        items, wav_path, language=language, c=c, offset=offset,
+        min_start_s=min_start_s, max_end_s=max_end_s, strict_bounds=strict_bounds,
+    )
+
+
+def _align_subset_mms(
+    items: list[dict],
+    wav_path: str | Path,
+    language: str = "",
+    c: dict | None = None,
+    offset: float = 0.0,
+    min_start_s: float | None = None,
+    max_end_s: float | None = None,
+    strict_bounds: bool = False,
+    refine: bool = True,
+) -> int:
+    """MMS-300M CTC 局部二次声学强制对齐。"""
     if not items or not wav_path or not Path(wav_path).exists():
         return 0
 
     from .asr_api import Wav
 
-    min_s = max(0.0, min(it["start"] for it in items) - offset - 4.0)
-    if min_start_s is not None:
-        min_s = max(min_s, min_start_s - offset)
-    max_e = max(it["end"] for it in items) - offset + 4.0
-    if max_end_s is not None:
-        max_e = min(max_e, max(min_s + 0.5, max_end_s - offset))
+    if strict_bounds and min_start_s is not None and max_end_s is not None:
+        min_s = max(0.0, min_start_s - offset)
+        max_e = max(min_s + 0.5, max_end_s - offset)
+    else:
+        min_s = max(0.0, min(it["start"] for it in items) - offset - 4.0)
+        if min_start_s is not None:
+            min_s = max(min_s, min_start_s - offset)
+        max_e = max(it["end"] for it in items) - offset + 4.0
+        if max_end_s is not None:
+            hi_lim = max_end_s - offset
+            if min_s > hi_lim - 0.5:
+                min_s = max(0.0, (min_start_s - offset) if min_start_s is not None else (hi_lim - 4.0))
+            max_e = min(max_e, max(min_s + 0.5, hi_lim))
     log_probs, frame_dur, actual_start, total_dur, vocab, blank_id = compute_emissions(
         wav_path, c=c, start_s=min_s, end_s=max_e, report_progress=False
     )
@@ -924,23 +1024,24 @@ def align_subset(
     if not spans:
         return 0
 
+    trimmed_list, _ = _refine_anomalous_runs(
+        log_probs, 0, len(log_probs), flat_tokens, ranges, spans, blank_id, frame_dur
+    )
+
     aligned_n = 0
-    for idx, a_i, b_i in ranges:
-        if b_i <= a_i:
+    for (idx, a_i, b_i), valid in zip(ranges, trimmed_list):
+        if b_i <= a_i or not valid:
             continue
-        valid = [sp for sp in spans[a_i:b_i] if sp[0] >= 0]
-        if not valid:
-            continue
-        valid = _trim_outlier_spans(valid, frame_dur)
         ns = actual_start + valid[0][0] * frame_dur + offset
         ne = actual_start + valid[-1][1] * frame_dur + offset
-        if ne > ns + 0.05:
+        min_dur = 0.015 if len(valid) <= 2 else 0.05
+        if ne > ns + min_dur:
             items[idx]["start"] = round(ns, 3)
-            items[idx]["end"] = round(ne, 3)
+            items[idx]["end"] = round(max(ne, ns + 0.08), 3)
             items[idx]["timing"] = "aligned"
             aligned_n += 1
 
-    if aligned_n:
+    if aligned_n and refine:
         w = Wav(wav_path)
         refined = refine_with_vocal_envelope(items, w, offset=offset)
         for it, ref in zip(items, refined):

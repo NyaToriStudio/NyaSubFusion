@@ -33,18 +33,30 @@ import numpy as np
 from .. import env
 from ..env import Cancelled, check_cancel, log, progress
 
-CHUNK = 600.0       # 每块大约这么长（接口有文件大小上限：OpenAI 25 MB，10 分钟 64 kbps 的 mp3 不到 5 MB）
-CHUNK_SHORT = 180.0  # 处理时间有上限的接口（OpenRouter：上游 60 秒超时）默认切短一些
+CHUNK = 600.0            # 每块大约这么长（接口有文件大小上限：OpenAI 25 MB，10 分钟 64 kbps 的 mp3 不到 5 MB）
+CHUNK_SHORT = 180.0      # 处理时间有上限的接口（OpenRouter：上游 60 秒超时）默认切短一些
+CHUNK_ELEVENLABS = 420.0  # ElevenLabs Scribe 超过 8 分钟会在服务端切分并偶发接缝坍缩，默认 7 分钟一块避开接缝
 CHUNK_RANGE = (30.0, 1500.0)
-OVERLAP = 2.0       # 相邻两块重叠这么长
-SEARCH = 30.0       # 切点在 [目标 - SEARCH, 目标] 里找最安静的地方，免得切在一个字中间
-CLIP = 25.0         # 只给文字的接口：切成不超过这么长的小段
-PARALLEL = 3        # 同时上传几块
+OVERLAP = 2.0            # 相邻两块重叠这么长
+SEARCH = 30.0            # 切点在 [目标 - SEARCH, 目标] 里找最安静的地方，免得切在一个字中间
+CLIP = 25.0              # 只给文字的接口：切成不超过这么长的小段
+PARALLEL = 3             # 同时上传几块
 RETRIES = 4
 TIMEOUT = 600.0
-HOP = 0.05          # 音量按 50 毫秒一帧算
-PAUSE = 0.8         # 只有逐词时间时：字和字之间停顿超过这么久就断句
-DEFAULT_MODEL = {"transcribe": "gpt-transcribe", "gemini": "gemini-2.5-flash"}
+HOP = 0.05               # 音量按 50 毫秒一帧算
+PAUSE = 0.8              # 只有逐词时间时：字和字之间停顿超过这么久就断句
+DEFAULT_MODEL = {
+    "transcribe": "gpt-transcribe",
+    "gemini": "gemini-2.5-flash",
+    "elevenlabs": "scribe_v2",
+    "moss": "moss-transcribe-diarize",
+}
+KIND_LABELS = {
+    "transcribe": "转写接口",
+    "gemini": "多模态大模型",
+    "elevenlabs": "ElevenLabs Scribe",
+    "moss": "MOSS 一体转写",
+}
 # 多模态接口：每秒音频至少该计这么多输入 token（Gemini 32 / GPT 约 10）。输入 token 只比提示词本身（按每字 1.5 token 估）
 # 多出这么一点，说明音频被中转丢了（实测：40 秒音频 + 350 字提示只计了 409 个）。太短的块不查，免得误报
 MIN_AUDIO_TOKENS = 2.0
@@ -200,6 +212,150 @@ def _with_retry(fn):
             for _ in range(int(min(60, 3 * 2 ** attempt) * 4)):  # 等的时候也能取消
                 check_cancel()
                 time.sleep(0.25)
+
+
+def _norm_speaker(raw) -> str:
+    """将各家引擎返回的说话人编号归一化（speaker_0 / S01 / 0 → S1；具名角色原样保留）。"""
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if not s:
+        return ""
+    s = re.sub(r"^\[|\]$|^<\||\|>$", "", s).strip()
+    m = re.match(r"^(?:speaker|spk|说话人)[_\s-]*(\d+)$", s, re.I)
+    if m:
+        num = int(m.group(1))
+        # speaker_0 为 0-based → S1；S01 在下面 1-based 处理
+        return f"S{num + 1}" if s.lower().startswith(("speaker", "spk")) else f"S{max(1, num)}"
+    m2 = re.match(r"^S0*(\d+)$", s, re.I)
+    if m2:
+        n = int(m2.group(1))
+        return f"S{n if n > 0 else 1}"
+    if s.isdigit():
+        return f"S{int(s) + 1}"
+    return s
+
+
+def _glossary_phrases(names, limit: int = 1000) -> list[str]:
+    """从人工/导入术语表提取去重后的词表列表，供 MAI-Transcribe-2.5 phraseList / ElevenLabs Scribe keyterms 偏置用。"""
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in names or []:
+        src = (t.get("src") or "").strip() if isinstance(t, dict) else str(t).strip()
+        if src and src not in seen:
+            seen.add(src)
+            out.append(src)
+            if len(out) >= limit:
+                break
+    return out
+
+
+def _is_openrouter_mai(ep: dict) -> bool:
+    url = (ep.get("base_url") or "").lower()
+    model = (ep.get("model") or "").lower()
+    return "openrouter.ai" in url and "mai-transcribe" in model
+
+
+def _transcribe_openrouter_mai(ep, path, fmt, language, timed, diarize=True, phrases=(), keep_fillers=False):
+    """OpenRouter 上的 Microsoft MAI-Transcribe-2 / 2.5：走 JSON + input_audio，启用 Azure diarization / phraseList / style。"""
+    audio_b64 = base64.b64encode(Path(path).read_bytes()).decode("ascii")
+    body: dict = {
+        "model": ep["model"],
+        "input_audio": {"data": audio_b64, "format": fmt},
+        "response_format": "verbose_json" if timed else "json",
+    }
+    if timed:
+        body["timestamp_granularities"] = ["word"]
+    if language:
+        body["language"] = language
+    azure_opts: dict = {}
+    if diarize:
+        azure_opts["diarization"] = {"enabled": True}
+    if phrases:
+        azure_opts["phraseList"] = {"phrases": list(phrases)[:10000]}
+    if "2.5" in (ep.get("model") or ""):
+        azure_opts["enhancedMode"] = {"modelOptions": {"transcribeStyle": "verbatim" if keep_fillers else "clean"}}
+    if azure_opts:
+        body["provider"] = {"options": {"azure": azure_opts}}
+
+    def call():
+        with _client() as c:
+            r = c.post(
+                _url(ep, "/audio/transcriptions"),
+                headers={"Authorization": f"Bearer {ep['key']}", "Content-Type": "application/json"},
+                json=body,
+            )
+        _check(r)
+        return r.json() if r.content.strip()[:1] in (b"{", b"[") else {"text": r.text}
+
+    return _with_retry(call)
+
+
+def _transcribe_elevenlabs(ep, path, fmt, language, diarize=True, phrases=()):
+    """ElevenLabs Speech-to-Text（Scribe v2 / v3）：POST /v1/speech-to-text，原生支持逐词时间、说话人分离与 keyterms。"""
+    mime = {"mp3": "audio/mpeg", "flac": "audio/flac", "wav": "audio/wav"}[fmt]
+    base = (ep.get("base_url") or "https://api.elevenlabs.io/v1").rstrip("/")
+    url = base if base.endswith("/speech-to-text") else (base + "/speech-to-text")
+    model_id = (ep.get("model") or "scribe_v2").strip()
+    term_limit = 1000 if "v3" in model_id.lower() else 100
+    terms = list(phrases)[:term_limit]
+
+    def call(use_terms: bool):
+        fields: dict[str, object] = {
+            "model_id": model_id,
+            "timestamps_granularity": "word",
+            "diarize": "true" if diarize else "false",
+            "tag_audio_events": "true",
+        }
+        if language:
+            fields["language_code"] = language
+        if use_terms and terms:
+            fields["keyterms"] = terms
+        with _client() as c, open(path, "rb") as f:
+            r = c.post(
+                url,
+                headers={"xi-api-key": ep["key"]},
+                data=fields,
+                files={"file": (Path(path).name, f, mime)},
+            )
+        _check(r)
+        return r.json() if r.content.strip()[:1] in (b"{", b"[") else {"text": r.text}
+
+    try:
+        return _with_retry(lambda: call(bool(terms)))
+    except (_Rejected, AsrApiError) as e:
+        if terms and (isinstance(e, _Rejected) or "422" in str(e)):
+            log(f"  {model_id} 拒绝了 keyterms 参数，改为不带术语偏置重试")
+            return _with_retry(lambda: call(False))
+        raise
+
+
+def _transcribe_moss(ep, path, fmt, language, temperature=0.0):
+    """MOSS Pro / MOSS-Transcribe-Diarize（OpenAI 兼容 /v1/audio/transcriptions，一体输出段级时间戳与 [S01] 说话人）。"""
+    mime = {"mp3": "audio/mpeg", "flac": "audio/flac", "wav": "audio/wav"}[fmt]
+
+    def call(resp_fmt: str):
+        data = {"model": ep["model"], "response_format": resp_fmt, "temperature": str(temperature)}
+        if language:
+            data["language"] = language
+        with _client() as c, open(path, "rb") as f:
+            r = c.post(
+                _url(ep, "/audio/transcriptions"),
+                headers={"Authorization": f"Bearer {ep['key']}"},
+                data=data,
+                files={"file": (Path(path).name, f, mime)},
+            )
+        _check(r)
+        return r.json() if r.content.strip()[:1] in (b"{", b"[") else {"text": r.text}
+
+    last = None
+    for rf in ("verbose_json", "json"):
+        try:
+            return _with_retry(lambda f_opt=rf: call(f_opt))
+        except (_Rejected, _NoTimestamps) as e:
+            last = e
+            continue
+    raise AsrApiError(f"MOSS 转写接口不支持 verbose_json/json：{last}")
 
 
 def _transcribe_file(ep, path, fmt, language, timed):
@@ -416,24 +572,97 @@ def _lang_code(name):
     return LANG_NAMES.get(name, name if len(name) <= 3 else None)
 
 
-def _from_verbose(resp, t0):
-    """verbose_json：逐句时间 + （有的话）逐词时间。词按中点分到句子里。"""
+def _apply_onset_shift(words: list[dict], shift_s: float, floor_t: float) -> None:
+    """对存在系统性开口滞后的云端转写模型做温和边沿前移补偿（绝不越过前词结尾或倒置起止）。"""
+    if not words or abs(shift_s) < 1e-4:
+        return
+    prev_e = floor_t
+    for w in words:
+        ns = max(prev_e, float(w["s"]) + shift_s)
+        if ns < float(w["e"]) - 0.015:
+            w["s"] = round(ns, 3)
+        prev_e = float(w["e"])
+
+
+def _repair_collapsed_words_local(words: list[dict]) -> bool:
+    """检测并修补单段内的词级时间戳坍缩（连续 >=4 词起止相同或时长近 0，常见于云端切片接缝）。
+    若发现严重坍缩且可按两端锚点线性插值则就地修补，返回是否存在坍缩。"""
+    n = len(words)
+    if n < 4:
+        return False
+    collapsed_any = False
+    i = 0
+    while i < n:
+        if float(words[i]["e"]) - float(words[i]["s"]) > 0.005:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and (
+            float(words[j + 1]["e"]) - float(words[j + 1]["s"]) <= 0.005
+            or abs(float(words[j + 1]["s"]) - float(words[i]["s"])) <= 0.005
+        ):
+            j += 1
+        if j - i + 1 >= 4:
+            collapsed_any = True
+            lo_t = float(words[i - 1]["e"]) if i > 0 else float(words[i]["s"])
+            hi_t = float(words[j + 1]["s"]) if (j + 1) < n else max(lo_t + 0.12 * (j - i + 1), float(words[j]["e"]))
+            if hi_t > lo_t + 0.05:
+                weights = [max(1, len(str(words[k].get("w") or "").strip())) for k in range(i, j + 1)]
+                tot = sum(weights)
+                cur = lo_t
+                for k, wt in zip(range(i, j + 1), weights):
+                    nxt = cur + (hi_t - lo_t) * (wt / tot)
+                    words[k]["s"] = round(cur, 3)
+                    words[k]["e"] = round(nxt, 3)
+                    cur = nxt
+        i = j + 1
+    return collapsed_any
+
+
+def _from_verbose(resp, t0, onset_shift: float = 0.0):
+    """verbose_json：逐句时间 + （有的话）逐词时间与说话人。词按中点分到句子里。"""
     segs = []
     for s in resp.get("segments") or []:
         text = (s.get("text") or "").strip()
         if text:
-            segs.append({"start": round(float(s["start"]) + t0, 3), "end": round(float(s["end"]) + t0, 3),
-                         "text": text, "words": [], "timing": "segment"})
-    words = [{"w": w.get("word", ""), "s": round(float(w["start"]) + t0, 3), "e": round(float(w["end"]) + t0, 3)}
-             for w in resp.get("words") or [] if w.get("word", "").strip()]
-    if not segs and words:  # 只有逐词时间：在字和字之间的停顿处（或句末标点后）断句
+            seg = {"start": round(float(s["start"]) + t0, 3), "end": round(float(s["end"]) + t0, 3),
+                   "text": text, "words": [], "timing": "segment"}
+            spk = _norm_speaker(s.get("speaker") if s.get("speaker") is not None else (s.get("speaker_id") or s.get("speakerId")))
+            if spk:
+                seg["speaker"] = spk
+            segs.append(seg)
+    words = []
+    for w in resp.get("words") or []:
+        wt = w.get("word") if w.get("word") is not None else w.get("text", "")
+        if not str(wt).strip():
+            continue
+        item = {"w": str(wt), "s": round(float(w["start"]) + t0, 3), "e": round(float(w["end"]) + t0, 3)}
+        spk = _norm_speaker(w.get("speaker") if w.get("speaker") is not None else (w.get("speaker_id") or w.get("speakerId")))
+        if spk:
+            item["speaker"] = spk
+        words.append(item)
+    if onset_shift and words:
+        _apply_onset_shift(words, onset_shift, t0)
+    if words:
+        _repair_collapsed_words_local(words)
+    if not segs and words:  # 只有逐词时间：在说话人切换、停顿或句末标点处断句
         groups = [[words[0]]]
         for prev, w in zip(words, words[1:]):
-            if w["s"] - prev["e"] > PAUSE or prev["w"].strip()[-1:] in "。！？!?.":
+            p_spk, c_spk = prev.get("speaker", ""), w.get("speaker", "")
+            spk_change = bool(p_spk and c_spk and p_spk != c_spk)
+            if spk_change or w["s"] - prev["e"] > PAUSE or prev["w"].strip()[-1:] in "。！？!?.":
                 groups.append([])
             groups[-1].append(w)
-        return [{"start": g[0]["s"], "end": g[-1]["e"], "text": _join([x["w"] for x in g]), "words": g, "timing": "word"}
-                for g in groups]
+        out_segs = []
+        for g in groups:
+            spk = next((x.get("speaker", "") for x in g if x.get("speaker")), "")
+            clean_g = [{"w": x["w"], "s": x["s"], "e": x["e"]} for x in g]
+            seg = {"start": clean_g[0]["s"], "end": clean_g[-1]["e"],
+                   "text": _join([x["w"] for x in clean_g]), "words": clean_g, "timing": "word"}
+            if spk:
+                seg["speaker"] = spk
+            out_segs.append(seg)
+        return out_segs
     for w in words:
         m = (w["s"] + w["e"]) / 2
         best = min(segs, key=lambda s: 0 if s["start"] <= m <= s["end"] else min(abs(m - s["start"]), abs(m - s["end"])))
@@ -441,9 +670,340 @@ def _from_verbose(resp, t0):
     for s in segs:
         if s["words"]:
             s["timing"] = "word"
+            if not s.get("speaker"):
+                spk = next((w.get("speaker", "") for w in s["words"] if w.get("speaker")), "")
+                if spk:
+                    s["speaker"] = spk
+            s["words"] = [{"w": w["w"], "s": w["s"], "e": w["e"]} for w in s["words"]]
             if not s["text"]:
                 s["text"] = _join([w["w"] for w in s["words"]])
     return segs
+
+
+def _from_elevenlabs(resp, t0, keep_fillers: bool = False):
+    """解析 ElevenLabs Scribe v2/v3 返回的 words[]（含 type: word/spacing/audio_event 与 speaker_id）。"""
+    raw_words = resp.get("words") or []
+    words: list[dict] = []
+    pending_space = False
+    for item in raw_words:
+        wtype = (item.get("type") or "word").strip().lower()
+        txt = str(item.get("text") if item.get("text") is not None else item.get("word", ""))
+        if wtype == "spacing":
+            pending_space = True
+            continue
+        if wtype == "audio_event":
+            if not keep_fillers:
+                continue
+        txt_s = txt.strip()
+        if not txt_s:
+            continue
+        s_t = round(float(item.get("start", 0.0)) + t0, 3)
+        e_t = round(float(item.get("end", s_t)) + t0, 3)
+        spk = _norm_speaker(item.get("speaker_id") or item.get("speaker"))
+        # 孤立标点粘回前一个词
+        if words and re.fullmatch(r"[。、！？!?….,;:」』）\])]+", txt_s) and s_t - words[-1]["e"] < PUNCT_GAP:
+            words[-1]["w"] += txt_s
+            words[-1]["e"] = max(words[-1]["e"], e_t)
+            pending_space = False
+            continue
+        w_text = (" " + txt_s) if (pending_space and words and re.match(r"[A-Za-z0-9]", txt_s[:1])) else txt_s
+        pending_space = False
+        w_obj = {"w": w_text, "s": s_t, "e": max(s_t, e_t)}
+        if spk:
+            w_obj["speaker"] = spk
+        words.append(w_obj)
+
+    if not words:
+        txt_all = (resp.get("text") or "").strip()
+        return [{"start": round(t0, 3), "end": round(t0 + 1.0, 3), "text": txt_all, "words": [], "timing": "segment"}] if txt_all else []
+
+    _apply_onset_shift(words, -0.02, t0)
+    collapsed = _repair_collapsed_words_local(words)
+
+    groups = [[words[0]]]
+    for prev, w in zip(words, words[1:]):
+        p_spk, c_spk = prev.get("speaker", ""), w.get("speaker", "")
+        spk_change = bool(p_spk and c_spk and p_spk != c_spk)
+        if spk_change or w["s"] - prev["e"] > PAUSE or prev["w"].strip()[-1:] in "。！？!?.":
+            groups.append([])
+        groups[-1].append(w)
+
+    segs = []
+    for g in groups:
+        spk = next((x.get("speaker", "") for x in g if x.get("speaker")), "")
+        clean_g = [{"w": x["w"], "s": x["s"], "e": x["e"]} for x in g]
+        seg = {
+            "start": clean_g[0]["s"],
+            "end": clean_g[-1]["e"],
+            "text": _join([x["w"] for x in clean_g]),
+            "words": clean_g,
+            "timing": "word",
+        }
+        if spk:
+            seg["speaker"] = spk
+        if collapsed:
+            seg["_collapsed"] = True
+        segs.append(seg)
+    return segs
+
+
+_MOSS_SPK_PREFIX_RE = re.compile(
+    r"^\s*(?:\[\s*(S\d+|SPEAKER[_\s-]*\d+)\s*\]|<\|(S\d+)\|>|(?:Speaker|说话人)\s*(\d+)\s*[:：])\s*",
+    re.I,
+)
+_MOSS_LINE_RE = re.compile(
+    r"^\s*\[\s*(\d+(?::\d{2})*(?:\.\d+)?)\s*[-–~]\s*(\d+(?::\d{2})*(?:\.\d+)?)\s*\]\s*(.+?)\s*$"
+)
+
+
+def _strip_moss_speaker(text: str) -> tuple[str, str]:
+    """从 MOSS 文本开头剥离内联说话人标记（如 [S01] / <|S01|>），返回 (speaker, clean_text)。"""
+    m = _MOSS_SPK_PREFIX_RE.match(text or "")
+    if not m:
+        return "", (text or "").strip()
+    raw_spk = next((g for g in m.groups() if g), "")
+    return _norm_speaker(raw_spk), (text[m.end():]).strip()
+
+
+def _from_moss(resp, t0: float, chunk_dur: float):
+    """解析 MOSS Pro / MOSS-Transcribe-Diarize 的 verbose_json（segments）或内联时间戳文本。"""
+    segs = []
+    raw_segs = resp.get("segments") or []
+    if raw_segs:
+        for s in raw_segs:
+            raw_txt = (s.get("text") or "").strip()
+            spk_inline, clean_txt = _strip_moss_speaker(raw_txt)
+            if not clean_txt:
+                continue
+            spk = _norm_speaker(s.get("speaker") or s.get("speaker_id") or spk_inline)
+            a = max(0.0, float(s.get("start", 0.0)))
+            b = min(chunk_dur, max(a + 0.1, float(s.get("end", a + 1.0))))
+            seg = {"start": round(t0 + a, 3), "end": round(t0 + b, 3), "text": clean_txt, "words": [], "timing": "segment"}
+            if spk:
+                seg["speaker"] = spk
+            segs.append(seg)
+        return segs
+
+    # 仅返回 text（例如 "[0.00 - 4.25] [S01] ..."）
+    raw_text = (resp.get("text") or "").strip()
+    if not raw_text:
+        return []
+    for line in raw_text.splitlines():
+        m = _MOSS_LINE_RE.match(line)
+        if not m:
+            continue
+        a = _ts(m.group(1))
+        b = _ts(m.group(2))
+        if a is None or b is None or a > chunk_dur + 2:
+            continue
+        spk, clean_txt = _strip_moss_speaker(m.group(3))
+        if not clean_txt:
+            continue
+        b = min(chunk_dur, max(a + 0.1, b))
+        seg = {"start": round(t0 + max(0.0, a), 3), "end": round(t0 + b, 3), "text": clean_txt, "words": [], "timing": "segment"}
+        if spk:
+            seg["speaker"] = spk
+        segs.append(seg)
+    if segs:
+        return segs
+    spk, clean_txt = _strip_moss_speaker(raw_text)
+    if not clean_txt:
+        return []
+    seg = {"start": round(t0, 3), "end": round(t0 + chunk_dur, 3), "text": clean_txt, "words": [], "timing": "segment"}
+    if spk:
+        seg["speaker"] = spk
+    return [seg]
+
+
+def _script_mismatch(segs: list[dict], language: str | None) -> bool:
+    """检测 MOSS 跨语种错译幻觉（如英文素材被错转成日语假名/汉字，或日语素材被错转成纯韩文）。"""
+    code = (language or "").strip().lower().split("-")[0]
+    if not code or code == "auto":
+        return False
+    text = "".join(re.sub(r"\s+", "", s.get("text") or "") for s in segs)
+    if len(text) < 12:
+        return False
+    n = len(text)
+    cjk_kana = len(re.findall(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]", text))
+    kana = len(re.findall(r"[\u3040-\u30ff]", text))
+    hangul = len(re.findall(r"[\uac00-\ud7af]", text))
+    latin = len(re.findall(r"[A-Za-z]", text))
+    if code in ("en", "de", "fr", "es", "it", "pt"):
+        return (cjk_kana / n) > 0.45
+    if code == "ja":
+        # 目标日语但整块输出纯韩文、纯拉丁文，或超过 14 字纯汉字且完全不含任何假名（常见中译幻觉）
+        return (hangul / n) > 0.35 or (latin / n > 0.85 and cjk_kana == 0) or (n >= 14 and kana == 0 and (cjk_kana / n) > 0.7)
+    if code in ("zh", "yue"):
+        return ((kana + hangul) / n) > 0.35
+    return False
+
+
+_OPEN_PUNCT = frozenset("「『（([{\"“‘《〈【〔")
+
+
+def _reattach_punct_to_words(text: str, words: list[dict]) -> list[dict]:
+    """将原文中的标点（、。！？「」,.!? 等）无损挂回对齐/合成后的词序列上，
+    使后续 SBD + 文节 DP 既保留完整标点又能利用标点边界断句。"""
+    if not text or not words:
+        return words
+    out = [dict(w) for w in words]
+    pos = 0
+    low_text = text.lower()
+    for i, item in enumerate(out):
+        tok = str(item.get("w") or "")
+        if not tok:
+            continue
+        idx = text.find(tok, pos)
+        if idx < 0:
+            idx = low_text.find(tok.lower(), pos)
+        if idx < 0:
+            continue
+        gap = text[pos:idx]
+        if gap:
+            # 跳过纯空白，按开/闭标点分别挂到后词前缀或前词后缀
+            stripped = "".join(ch for ch in gap if not ch.isspace())
+            if stripped:
+                # 找到连续后缀闭标点与前缀开标点的分界
+                split_k = len(stripped)
+                while split_k > 0 and stripped[split_k - 1] in _OPEN_PUNCT:
+                    split_k -= 1
+                tail_p, head_p = stripped[:split_k], stripped[split_k:]
+                if tail_p:
+                    if i > 0:
+                        out[i - 1]["w"] = str(out[i - 1]["w"]) + tail_p
+                    else:
+                        item["w"] = tail_p + str(item["w"])
+                if head_p:
+                    item["w"] = head_p + str(item["w"])
+        pos = idx + len(tok)
+    tail = "".join(ch for ch in text[pos:] if not ch.isspace())
+    if tail and out:
+        out[-1]["w"] = str(out[-1]["w"]) + tail
+    return out
+
+
+def _synth_words_from_envelope(seg: dict, w: Wav, language: str, offset: float) -> list[dict]:
+    """当本机强制对齐不可用时，按人声轨 50ms 能量分布为超长 MOSS 段生成加权词级时间戳，
+    使 SBD + 文节 DP 仍能把段内停顿准确切开。"""
+    from . import qwen3_align
+
+    text = (seg.get("text") or "").strip()
+    units = qwen3_align.segment_units(text, language)
+    if not units:
+        return []
+    a_rel = max(0.0, float(seg["start"]) - offset)
+    b_rel = max(a_rel + 0.1, float(seg["end"]) - offset)
+    i0, j0 = w._range(a_rel, b_rel)
+    seg_db = w.db[i0:j0]
+    thr = max(-45.0, w.floor + 12.0)
+    active_f = [i0 + k for k in range(len(seg_db)) if seg_db[k] > thr]
+    weights = [max(1, len(u)) for u in units]
+    tot_w = sum(weights)
+    words = []
+    if len(active_f) >= len(units):
+        # 将活跃人声帧按字数比例分配给各词，静音帧自然变成词间停顿！
+        acc = 0
+        for u, wt in zip(units, weights):
+            f_a = active_f[min(len(active_f) - 1, int(acc * len(active_f) / tot_w))]
+            acc += wt
+            f_b = active_f[min(len(active_f) - 1, max(0, int(acc * len(active_f) / tot_w) - 1))] + 1
+            words.append({"w": u, "s": round(f_a * HOP + offset, 3), "e": round(f_b * HOP + offset, 3)})
+    else:
+        cur = float(seg["start"])
+        span = float(seg["end"]) - cur
+        for u, wt in zip(units, weights):
+            nxt = cur + span * (wt / tot_w)
+            words.append({"w": u, "s": round(cur, 3), "e": round(nxt, 3)})
+            cur = nxt
+    return words
+
+
+def _align_long_moss_segments(segs: list[dict], wav_path, w: Wav, language: str, c: dict, offset: float) -> list[dict]:
+    """MOSS 段级保留 + 长段按需局部对齐：
+    - 正常短段（<=7.0s 且字数合规）直接保留 MOSS 原生段级时间与说话人；
+    - 超过字幕上限的长段仅对该段局部运行本机 Qwen3 强制对齐（不可用时退回人声包络分配词时），
+      拿到逐词时间后交由后续 SBD + 文节 DP 拆成自然字幕句并继承说话人标签。"""
+    from . import forced_align
+
+    cjk = (language or "").lower().split("-")[0] in ("ja", "zh", "yue", "ko") or bool(_JA_KANA_RE.search("".join(s["text"] for s in segs[:20])))
+    lim_dur = 7.0
+    lim_chars = 32 if cjk else 85
+
+    out = [dict(s) for s in segs]
+    long_idxs = [
+        i for i, s in enumerate(out)
+        if not s.get("words") and ((s["end"] - s["start"]) > lim_dur or len(s["text"]) > lim_chars)
+    ]
+    if not long_idxs:
+        return out
+
+    qwen_ok = 0
+    env_ok = 0
+    aligner_dead = False
+    for idx in long_idxs:
+        s = out[idx]
+        lo = max(offset, s["start"] - 0.3)
+        hi = min(offset + w.duration, s["end"] + 0.3)
+        got_words = False
+        if not aligner_dead:
+            sub = [dict(s)]
+            try:
+                n_al = forced_align.align_subset(
+                    sub, wav_path, language=language, c=c, offset=offset,
+                    min_start_s=lo, max_end_s=hi, strict_bounds=True,
+                )
+                if n_al and sub[0].get("words"):
+                    out[idx]["start"] = sub[0]["start"]
+                    out[idx]["end"] = sub[0]["end"]
+                    out[idx]["words"] = _reattach_punct_to_words(s["text"], sub[0]["words"])
+                    out[idx]["timing"] = "word"
+                    qwen_ok += 1
+                    got_words = True
+            except Exception as e:
+                aligner_dead = True
+                log(f"MOSS 长段本机对齐不可用（{e}），改用人声能量包络切词")
+        if not got_words:
+            ws = _synth_words_from_envelope(s, w, language, offset)
+            if ws:
+                out[idx]["words"] = _reattach_punct_to_words(s["text"], ws)
+                out[idx]["timing"] = "word"
+                env_ok += 1
+    if qwen_ok or env_ok:
+        log(f"MOSS 长段按需拆解：保留 {len(out) - len(long_idxs)} 段原生段级，长段补逐词 {len(long_idxs)} 段"
+            f"（本机强制对齐 {qwen_ok}，包络估算 {env_ok}）")
+    return out
+
+
+def _repair_collapsed_spans(segs: list[dict], wav_path, language: str, c: dict, offset: float) -> list[dict]:
+    """若云端转写（如 ElevenLabs Scribe 接缝处）出现被标记 _collapsed 的词级时间戳坍缩段，
+    用本机强制对齐就地修复该段逐词时间。"""
+    out = [dict(s) for s in segs]
+    bad_idxs = [i for i, s in enumerate(out) if s.pop("_collapsed", False)]
+    if not bad_idxs:
+        return out
+    from . import forced_align
+
+    fixed = 0
+    for idx in bad_idxs:
+        s = out[idx]
+        lo = max(offset, (out[idx - 1]["end"] if idx > 0 else s["start"] - 2.0))
+        hi = (out[idx + 1]["start"] if idx + 1 < len(out) else s["end"] + 2.0)
+        if hi - lo < 0.35:
+            continue
+        sub = [dict(s)]
+        try:
+            if forced_align.align_subset(sub, wav_path, language=language, c=c, offset=offset,
+                                         min_start_s=lo, max_end_s=hi, strict_bounds=True) and sub[0].get("words"):
+                out[idx]["start"] = sub[0]["start"]
+                out[idx]["end"] = sub[0]["end"]
+                out[idx]["words"] = _reattach_punct_to_words(s["text"], sub[0]["words"])
+                out[idx]["timing"] = "word"
+                fixed += 1
+        except Exception:
+            break
+    if fixed:
+        log(f"接缝坍缩修补：用本机强制对齐修复 {fixed}/{len(bad_idxs)} 段云端词级时间")
+    return out
 
 
 def _join(ws):
@@ -498,24 +1058,36 @@ def stitch(parts):
     from ..textutil import norm
 
     cuts = [lo for lo, _, _ in parts[1:]]
-    out = []
+    out = []  # [(part_idx, seg)]
     for k, (lo, hi, segs) in enumerate(parts):
         lo = -1e9 if k == 0 else lo
         hi = 1e9 if k == len(parts) - 1 else hi
-        out += [s for s in (_clip_to(s, lo, hi) for s in segs) if s]
-    out.sort(key=lambda s: (s["start"], s["end"]))
-    kept = []
-    for s in out:
-        p = kept[-1] if kept else None
+        out += [(k, s) for s in (_clip_to(s, lo, hi) for s in segs) if s]
+    out.sort(key=lambda item: (item[1]["start"], item[1]["end"]))
+    kept = []  # [(part_idx, seg)]
+    for k, s in out:
+        pk, p = kept[-1] if kept else (-1, None)
         near = any(abs(s["start"] - c) < OVERLAP + 3 for c in cuts)
         a, b = norm(p["text"]) if p else "", norm(s["text"])
         same = a and b and (fuzz.ratio(a, b) >= 80 or (min(len(a), len(b)) >= 2 and fuzz.partial_ratio(a, b) >= 90))
+        if not same and p and near and pk != k and a and b:
+            # 跨切口重叠区的异写重复（如一块听成「そっかよ。」、另一块听成「またそれかよ！」）：
+            # 仅当来自不同切片、时间显著重叠（>=50% 且 >=0.4s）且字面或日语读音较接近时去重
+            ov = min(p["end"], s["end"]) - max(p["start"], s["start"])
+            min_dur = min(p["end"] - p["start"], s["end"] - s["start"])
+            if ov >= 0.4 and min_dur > 0 and ov >= 0.5 * min_dur:
+                if fuzz.ratio(a, b) >= 55 or (min(len(a), len(b)) >= 3 and fuzz.partial_ratio(a, b) >= 75):
+                    same = True
+                elif _JA_KANA_RE.search(p["text"]) or _JA_KANA_RE.search(s["text"]):
+                    ra, rb = _ja_hira_reading(a), _ja_hira_reading(b)
+                    if ra and rb and (fuzz.ratio(ra, rb) >= 60 or (min(len(ra), len(rb)) >= 3 and fuzz.partial_ratio(ra, rb) >= 80)):
+                        same = True
         if p and near and s["start"] < p["end"] + 0.5 and same:
             if len(norm(s["text"])) > len(norm(p["text"])):
-                kept[-1] = s
+                kept[-1] = (k, s)
             continue
-        kept.append(s)
-    return kept
+        kept.append((k, s))
+    return [s for _, s in kept]
 
 
 # ---------------- 入口 ----------------
@@ -564,6 +1136,9 @@ def chunk_seconds(c: dict, ep: dict) -> float:
     v = float(c.get("api_chunk_seconds") or 0)
     if v > 0:
         return min(max(v, CHUNK_RANGE[0]), CHUNK_RANGE[1])
+    kind = (c.get("api_kind") or "transcribe").strip().lower()
+    if kind == "elevenlabs":
+        return CHUNK_ELEVENLABS
     return CHUNK_SHORT if ("openrouter.ai" in (ep.get("base_url") or "") or ep.get("kind") == "agy") else CHUNK
 
 
@@ -592,16 +1167,19 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
     duration 只为和本地后端同样的签名（进度按 wav 实际长度算）。
     video_path：开启 api_visual 时用于抽取低帧率画面拼图；orig_wav：hybrid 模式下用于按块自适应选择原声或人声轨。"""
     kind = c.get("api_kind", "transcribe")
-    context = (c.get("context") or "").strip() if kind == "gemini" else ""  # 节目说明 + 术语表里的名字：只给多模态大模型
+    context = (c.get("context") or "").strip() if kind == "gemini" else ""  # 节目说明 + 术语表里的名字：多模态大模型用
     names = names_text(c.get("names")) if kind == "gemini" else ""
     if names:
         context = (context + "\n\n" if context else "") + "人名、地名、专有名词（原文（读音））：\n" + names
+    phrases = _glossary_phrases(c.get("names"), limit=10000) if kind in ("transcribe", "elevenlabs") else []
+    diarize = bool(c.get("api_diarize", True))
+    keep_fillers = bool(c.get("keep_fillers", False))
     ep_kind = ep.get("kind", "openai")
     if ep_kind not in ("openai", "agy"):
         raise AsrApiError(f"云端语音识别不支持本机 CLI（{ep_kind}），请选择 OpenAI 兼容接口或 Antigravity CLI")
     if ep_kind == "agy":
         if kind != "gemini":
-            raise AsrApiError("Antigravity CLI 仅支持「多模态大模型」模式的语音识别，不支持「转写接口」；请切换为多模态大模型，或选择 OpenAI 兼容接口")
+            raise AsrApiError("Antigravity CLI 仅支持「多模态大模型」模式的语音识别，不支持其它转写接口；请切换为多模态大模型，或选择 OpenAI 兼容接口")
         if not ep.get("model"):
             raise AsrApiError("云端语音识别缺少模型名：请填写可用的 Gemini 模型")
     else:
@@ -620,8 +1198,14 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
         mode_notes.append(f"附画面参考/{vis_interval:g}s")
     if orig_w is not None:
         mode_notes.append("原声+人声自适应双轨")
+    if kind in ("elevenlabs", "moss") or (kind == "transcribe" and _is_openrouter_mai(ep)):
+        if diarize:
+            mode_notes.append("说话人分离")
+        if phrases and kind in ("transcribe", "elevenlabs"):
+            mode_notes.append(f"术语偏置/{len(phrases)}词")
     note_s = f"，{'，'.join(mode_notes)}" if mode_notes else ""
-    log(f"云端语音识别：{ep.get('name') or ep.get('base_url') or ep_kind} · {ep['model']}（{'转写接口' if kind == 'transcribe' else '多模态大模型'}{note_s}），"
+    kind_lbl = KIND_LABELS.get(kind, kind)
+    log(f"云端语音识别：{ep.get('name') or ep.get('base_url') or ep_kind} · {ep['model']}（{kind_lbl}{note_s}），"
         f"{total / 60:.1f} 分钟切成 {len(chunks)} 块{'识别' if ep_kind == 'agy' else '上传'}（每块约 {size / 60:g} 分钟）")
     # 取消时还在上传的工作线程可能开着块文件（Windows 删不掉）：清理失败不报错，留给系统临时目录
     tmp = tempfile.TemporaryDirectory(prefix="nyasub-asr-", ignore_cleanup_errors=True)
@@ -653,7 +1237,6 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
                                                    Path(tmp.name) / f"vis_{a:09.3f}", interval=vis_interval)
         try:
             if kind == "gemini":
-                keep_fillers = bool(c.get("keep_fillers", False))
                 extra = ["chat", "fillers:1" if keep_fillers else "fillers:0v2"]
                 if context:
                     extra.append(hashlib.sha1(context.encode()).hexdigest())
@@ -675,10 +1258,60 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
                     s2, l2 = one(m, b, timed)
                     return s1 + s2, l1 or l2
                 segs, lang = _from_chat(resp, a, b - a), resp.get("language")
+            elif kind == "elevenlabs":
+                extra = ["elevenlabs", f"d:{int(diarize)}"]
+                if phrases:
+                    extra.append("p:" + hashlib.sha1("\n".join(phrases).encode()).hexdigest()[:12])
+                resp, hit = _cached(
+                    cache_dir, key_of(path, extra),
+                    lambda: _transcribe_elevenlabs(ep, path, f, language, diarize=diarize, phrases=phrases),
+                )
+                segs = _from_elevenlabs(resp, a, keep_fillers=keep_fillers)
+                lang = resp.get("language_code") or resp.get("language")
+            elif kind == "moss":
+                extra = ["moss", "v1"]
+                resp, hit = _cached(
+                    cache_dir, key_of(path, extra),
+                    lambda: _transcribe_moss(ep, path, f, language, temperature=0.0),
+                )
+                segs = _from_moss(resp, a, b - a)
+                if language and _script_mismatch(segs, language):
+                    log(f"{a:.0f}–{b:.0f} 秒：MOSS 输出文字与目标语言「{language}」不符，自动重转一次…")
+                    resp2, hit2 = _cached(
+                        cache_dir, key_of(path, extra + ["retry1"]),
+                        lambda: _transcribe_moss(ep, path, f, language, temperature=0.2),
+                    )
+                    segs2 = _from_moss(resp2, a, b - a)
+                    if not _script_mismatch(segs2, language):
+                        segs, resp, hit = segs2, resp2, hit2
+                    else:
+                        log(f"{a:.0f}–{b:.0f} 秒：MOSS 重转后文字仍偏离目标语言「{language}」，已保留较完整结果")
+                lang = resp.get("language") or language
             else:
-                resp, hit = _cached(cache_dir, key_of(path, timed),
-                                    lambda: _transcribe_file(ep, path, f, language, timed))
-                segs, lang = (_from_verbose(resp, a) if timed else []), resp.get("language")
+                use_or_mai = _is_openrouter_mai(ep)
+                if use_or_mai:
+                    extra = ["or_mai", int(timed), f"d:{int(diarize)}", f"f:{int(keep_fillers)}"]
+                    if phrases:
+                        extra.append("p:" + hashlib.sha1("\n".join(phrases).encode()).hexdigest()[:12])
+                    try:
+                        resp, hit = _cached(
+                            cache_dir, key_of(path, extra),
+                            lambda: _transcribe_openrouter_mai(
+                                ep, path, f, language, timed, diarize=diarize,
+                                phrases=phrases, keep_fillers=keep_fillers,
+                            ),
+                        )
+                    except (_Rejected, AsrApiError) as e:
+                        # 旧网关或非 JSON 转发路径自动回退标准 multipart
+                        if not isinstance(e, _Rejected) and "415" not in str(e) and "422" not in str(e):
+                            raise
+                        resp, hit = _cached(cache_dir, key_of(path, timed),
+                                            lambda: _transcribe_file(ep, path, f, language, timed))
+                else:
+                    resp, hit = _cached(cache_dir, key_of(path, timed),
+                                        lambda: _transcribe_file(ep, path, f, language, timed))
+                onset = -0.04 if "mai-transcribe" in (ep.get("model") or "").lower() else 0.0
+                segs, lang = (_from_verbose(resp, a, onset_shift=onset) if timed else []), resp.get("language")
                 if not timed and (resp.get("text") or "").strip():
                     segs = [{"start": a, "end": b, "text": resp["text"].strip(), "words": [], "timing": "clip"}]
         finally:
@@ -745,16 +1378,33 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
                 "words": s["words"], "timing": s["timing"]}
         if "_chunk" in s:
             item["_chunk"] = s["_chunk"]
+        if s.get("_collapsed"):
+            item["_collapsed"] = True
         if s.get("speaker"):
             item["speaker"] = s["speaker"]
         out.append(item)
+    eff_lang = language or state["lang"] or ""
+    if kind == "moss" and c.get("moss_align_long", True):
+        out = _align_long_moss_segments(out, wav, w, eff_lang, c, offset)
+    if kind in ("elevenlabs", "transcribe"):
+        out = _repair_collapsed_spans(out, wav, eff_lang, c, offset)
+    seg_mode = (c.get("segment_mode") or "off").strip().lower()
+    if kind in ("transcribe", "elevenlabs", "moss") and seg_mode != "off" and any(s.get("timing") == "word" and s.get("words") for s in out):
+        from . import segment
+
+        before_n = len(out)
+        out = segment.resegment_segments(out, language=eff_lang, mode=seg_mode, c=c)
+        if len(out) != before_n:
+            log(f"智能断句（{'SaT-3L-SM + 文节 DP' if seg_mode in ('auto', 'sbd') else '规则 + 文节 DP'}）：{before_n} 段 → {len(out)} 段")
     timing_provider = (c.get("api_timing_provider") or "").strip() if kind == "gemini" else ""
     timing_model = (c.get("api_timing_model") or "").strip() if kind == "gemini" else ""
     if timing_provider == "forced_align":
         from . import forced_align
 
-        log("对时：使用本机轻量 ONNX 强制对齐（MMS-300M）按上传音频块整块联合卡准音素")
-        out = forced_align.align_segments(out, wav, language=language or state["lang"] or "", c=c, offset=offset,
+        eff_lang = language or state["lang"] or ""
+        eng_name = "Qwen3-ForcedAligner-0.6B" if forced_align.resolve_engine(c, eff_lang) == "qwen3" else "MMS-300M"
+        log(f"对时：使用本机 ONNX 强制对齐（{eng_name}）按上传音频块整块联合卡准物理发声时间")
+        out = forced_align.align_segments(out, wav, language=eff_lang, c=c, offset=offset,
                                           chunk_spans=chunk_spans)
     elif timing_provider == "local":
         for s in out:
@@ -762,6 +1412,8 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
         if local_ref:
             log(f"对时：再用本机 faster-whisper（{c.get('model') or 'default'}）跑逐字时间，对齐大模型文字")
             out = align_to_reference(out, local_ref())
+            if c.get("align_fallback"):
+                out = fallback_align_unaligned(out, wav, language or state["lang"] or "", c=c, offset=offset, total_dur=total)
         else:
             log("对时：指定了本机 faster-whisper 对时，但未传入本地识别回调，已跳过")
     elif timing_model:
@@ -770,9 +1422,11 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
             log(f"对时：接口「{tep.get('name') or tep.get('kind')}」不支持转写对时，已跳过（可将「对时接口」选为「本机强制对齐」或 OpenAI 兼容接口）")
         else:
             log(f"对时：再用 {tep.get('name') or tep['base_url']} · {timing_model} 识别一遍，句子的起止对到它的时间上")
-            ref, _ = transcribe(wav, dict(c, api_kind="transcribe", api_model=timing_model, api_timing_model="", api_timing_provider="", context="", names=[]),
+            ref, _ = transcribe(wav, dict(c, api_kind="transcribe", api_model=timing_model, api_timing_model="", api_timing_provider="", context="", names=c.get("names") or [], segment_mode="off"),
                                 dict(tep, model=timing_model), language, offset, duration, junk, cache_dir)
             out = align_to_reference(out, ref)
+            if c.get("align_fallback"):
+                out = fallback_align_unaligned(out, wav, language or state["lang"] or "", c=c, offset=offset, total_dur=total)
     # 清理内部块标记；若未走 forced_align（它已自带精细人声包络精修），再做 50ms 音量包络收紧静音边界
     for s in out:
         s.pop("_chunk", None)
@@ -788,7 +1442,8 @@ def transcribe(wav, c: dict, ep: dict, language=None, offset=0.0, duration=0.0, 
     return out, language or state["lang"]
 
 
-ALIGN_V = 3          # 对时的做法改了就加一（记进语音识别的指纹，填了“对时用”的工程重新对；两个模型的结果都有缓存）
+ALIGN_V = 4          # 对时的做法改了就加一（v4：日语未匹配段增加 Sudachi 假名读音回退匹配，避免同音人名漏配与重复召回）
+_JA_KANA_RE = re.compile(r"[\u3040-\u30ff]")
 DRIFT = 3.0         # 局部对齐允许的偏差：在一个锚点附近，对上的字在这个范围外当成对错了位置
 MAX_DRIFT = 20.0    # 长句锚点允许的整块时间漂移上限（多模态长切片经常整段偏几秒到十几秒）
 ANCHOR_CHARS = 5    # 漂移超过 DRIFT 时，至少连续对上这么多字才认作高可信锚点（避免短词跨 10 秒误吸）
@@ -933,6 +1588,13 @@ def align_to_reference(segs, ref):
 
     out = aligned
     used = set(hit.values())
+
+    # 第 2b 遍（日语假名读音回退）：修复汉字/片假名同音异写（如 信乃↔シノ/志ノ、健太↔ケンタ、浜路↔ハマジ）
+    # 导致既没对上时间、又被下方短句召回误当成漏句重复插入的问题。
+    unaligned_idxs = [i for i, s in enumerate(out) if s.get("timing") != "aligned" and texts[i]]
+    if unaligned_idxs and any(_JA_KANA_RE.search(s["text"]) for s in segs + ref):
+        _align_ja_phonetic_fallback(segs, out, ref, chars, spans, texts, used)
+
     near = [(s["start"], s["end"]) for s in segs] + [(s["start"], s["end"]) for s in out]
     for r, span in zip(ref, spans):
         # 大模型漏掉的短话：字一个也没对上，附近大模型也什么都没写（「ケンタ」旁边有「健太！」、「ソニー」是听错的「荘兄」，不补）
@@ -943,6 +1605,260 @@ def align_to_reference(segs, ref):
             out.append(dict(r, timing="word"))
     out.sort(key=lambda s: s["start"])
     return [dict(s, id=f"a{k + 1}") for k, s in enumerate(out)]
+
+
+def _ja_hira_reading(text: str) -> str:
+    """将日语文本转为归一化平假名读音串（依赖 Sudachi，不可用时退回直接片假名→平假名）。"""
+    from ..lang import ruby
+    from ..textutil import norm
+
+    clean = norm(text)
+    if not clean:
+        return ""
+    try:
+        from sudachipy import SplitMode
+
+        from ..lang import ja as ja_mod
+
+        parts = []
+        for m in ja_mod._tok().tokenize(clean, SplitMode.C):
+            r = m.reading_form()
+            parts.append(ruby.to_hira(r) if r and r != "*" else ruby.to_hira(m.surface()))
+        return norm("".join(parts))
+    except Exception:
+        return norm(ruby.to_hira(clean))
+
+
+def _ja_slice_reading_chars(chars: list[tuple], m_lo: int, m_hi: int) -> tuple[str, list[tuple[float, float, int]]]:
+    """把 chars[m_lo:m_hi] 的字面序列按 Sudachi 词素映射为平假名读音字符及其对应物理时间 [(s, e, surface_idx)]。"""
+    from ..lang import ruby
+    from ..textutil import norm
+
+    surf = "".join(chars[m][0] for m in range(m_lo, m_hi))
+    if not surf:
+        return "", []
+    rd_chars: list[str] = []
+    rd_meta: list[tuple[float, float, int]] = []
+    try:
+        from sudachipy import SplitMode
+
+        from ..lang import ja as ja_mod
+
+        for m in ja_mod._tok().tokenize(surf, SplitMode.C):
+            mb, me = m.begin(), m.end()
+            if me <= mb or m_lo + me > m_hi:
+                continue
+            r = m.reading_form()
+            rd = norm(ruby.to_hira(r) if r and r != "*" else ruby.to_hira(m.surface()))
+            if not rd:
+                continue
+            s_t = chars[m_lo + mb][1]
+            e_t = chars[m_lo + me - 1][2]
+            step = (e_t - s_t) / len(rd)
+            for k, ch in enumerate(rd):
+                src_m = m_lo + mb + min(me - mb - 1, int(k * (me - mb) / len(rd)))
+                rd_chars.append(ch)
+                rd_meta.append((s_t + k * step, s_t + (k + 1) * step, src_m))
+        if rd_chars:
+            return "".join(rd_chars), rd_meta
+    except Exception:
+        pass
+    for idx in range(m_lo, m_hi):
+        ch = norm(ruby.to_hira(chars[idx][0]))
+        if ch:
+            rd_chars.append(ch)
+            rd_meta.append((chars[idx][1], chars[idx][2], idx))
+    return "".join(rd_chars), rd_meta
+
+
+def _align_ja_phonetic_fallback(segs, out, ref, chars, spans, texts, used):
+    """在 Pass 1/2 字面对齐之后，仅针对未对齐的日语段，在相邻已对齐锚点区间内用平假名读音匹配未使用的 ref 片段，
+    命中后更新 out[i] 并标记对应表面字符索引进入 used（避免下方短句召回产生重复台词）。"""
+    import math
+    from difflib import SequenceMatcher
+
+    from ..textutil import norm
+
+    # 收集所有尚未使用到的连续 ref 表面片段 [(r_idx, m_lo, m_hi, seg_start, seg_end, rd_str, rd_meta)]
+    unused_slices: list[tuple[int, int, int, float, float, str, list[tuple[float, float, int]]]] = []
+    for r_idx, (r, sp) in enumerate(zip(ref, spans)):
+        cur_lo = None
+        for m in sp:
+            if m not in used:
+                if cur_lo is None:
+                    cur_lo = m
+            elif cur_lo is not None:
+                rd_str, rd_meta = _ja_slice_reading_chars(chars, cur_lo, m)
+                if len(rd_str) >= 2:
+                    unused_slices.append((r_idx, cur_lo, m, chars[cur_lo][1], chars[m - 1][2], rd_str, rd_meta))
+                cur_lo = None
+        if cur_lo is not None:
+            m_end = sp.stop
+            rd_str, rd_meta = _ja_slice_reading_chars(chars, cur_lo, m_end)
+            if len(rd_str) >= 2:
+                unused_slices.append((r_idx, cur_lo, m_end, chars[cur_lo][1], chars[m_end - 1][2], rd_str, rd_meta))
+
+    if not unused_slices:
+        return
+
+    # 收集全部已对齐锚点（Pass 1 + Pass 2）以收紧局部边界与漂移估计
+    all_anchors: dict[int, tuple[float, float, float, float]] = {}
+    for i, s in enumerate(out):
+        if s.get("timing") == "aligned":
+            g_mid = (segs[i]["start"] + segs[i]["end"]) / 2.0
+            a_mid = (s["start"] + s["end"]) / 2.0
+            all_anchors[i] = (g_mid, a_mid - g_mid, s["start"], s["end"])
+    anchor_idxs = sorted(all_anchors)
+
+    for i, s in enumerate(segs):
+        if out[i].get("timing") == "aligned" or not texts[i]:
+            continue
+        q_rd = _ja_hira_reading(texts[i])
+        if len(q_rd) < 2:
+            continue
+
+        t_mid = (s["start"] + s["end"]) / 2.0
+        pos_a = bisect.bisect_left(anchor_idxs, i)
+        pa = all_anchors[anchor_idxs[pos_a - 1]] if pos_a > 0 else None
+        na = all_anchors[anchor_idxs[pos_a]] if pos_a < len(anchor_idxs) else None
+        if pa and t_mid - pa[0] > ANCHOR_SPAN:
+            pa = None
+        if na and na[0] - t_mid > ANCHOR_SPAN:
+            na = None
+
+        cands_d = []
+        if pa and na:
+            if abs(pa[1] - na[1]) <= 4.0:
+                w = (t_mid - pa[0]) / max(1e-6, na[0] - pa[0])
+                cands_d.append(pa[1] + w * (na[1] - pa[1]))
+            else:
+                cands_d.extend([pa[1], na[1]])
+        elif pa:
+            cands_d.append(pa[1])
+        elif na:
+            cands_d.append(na[1])
+        else:
+            cands_d.append(0.0)
+
+        lo_t = pa[3] - 0.05 if pa else -1e9
+        hi_t = na[2] + 0.05 if na else 1e9
+        tight_bracket = (pa is not None and na is not None and (hi_t - lo_t) <= 15.0)
+
+        best_choice = None  # (score, ab, cover_surface_indices)
+        min_match = max(2, math.ceil(0.5 * len(q_rd)))
+        for sl in unused_slices:
+            r_idx, m_lo, m_hi, sl_s, sl_e, rd_str, rd_meta = sl
+            if any(m in used for m in range(m_lo, m_hi)):
+                continue
+            if sl_e < lo_t or sl_s > hi_t:
+                continue
+            exp_dists = [abs(sl_s - (s["start"] + d)) for d in cands_d]
+            min_dist = min(exp_dists)
+            in_drift = any(s["start"] + d - DRIFT <= sl_s <= s["end"] + d + DRIFT for d in cands_d)
+            if not in_drift and not tight_bracket:
+                continue
+
+            blocks = SequenceMatcher(None, q_rd, rd_str, autojunk=False).get_matching_blocks()
+            matched = [(a + k, b + k) for a, b, n in blocks for k in range(n)]
+            if len(matched) < min_match:
+                continue
+            cov_cand = len(matched) / max(1, len(rd_str))
+            if len(matched) < 3 and cov_cand < 0.30:
+                continue
+
+            # 若整段短 ref 几乎就是这句的同音异写（如 信乃？↔シノ。/志ノ！、健太！↔ケンタ。），直接用整段边界
+            ref_len = len(norm(ref[r_idx]["text"]))
+            full_short_ref = (
+                m_lo == spans[r_idx].start
+                and m_hi == spans[r_idx].stop
+                and ref_len <= len(texts[i]) + 2
+                and len(matched) >= math.ceil(0.75 * len(q_rd))
+            )
+            if full_short_ref:
+                a_t = round(sl_s, 3)
+                b_t = round(sl_e, 3)
+                cover = range(m_lo, m_hi)
+            else:
+                (k0, b0), (k1, b1) = matched[0], matched[-1]
+                a_t = round(rd_meta[b0][0] - k0 * (CHAR_SEC * 0.7), 3)
+                b_t = round(rd_meta[b1][1] + (len(q_rd) - 1 - k1) * (CHAR_SEC * 0.7), 3)
+                c_lo = rd_meta[b0][2]
+                c_hi = rd_meta[b1][2] + 1
+                cover = range(c_lo, c_hi)
+
+            if b_t <= a_t:
+                continue
+            score = (1 if in_drift else 0, round(len(matched) / len(q_rd), 3), -min_dist, cov_cand)
+            if best_choice is None or score > best_choice[0]:
+                best_choice = (score, (a_t, b_t), cover)
+
+        if best_choice is not None:
+            _, ab, cover = best_choice
+            out[i] = dict(s, start=ab[0], end=ab[1], timing="aligned")
+            used.update(cover)
+            # 更新锚点表，帮助紧随其后的未对齐段收紧边界
+            all_anchors[i] = (t_mid, (ab[0] + ab[1]) / 2.0 - t_mid, ab[0], ab[1])
+            anchor_idxs = sorted(all_anchors)
+
+
+def fallback_align_unaligned(
+    segs: list[dict],
+    wav_path: str | Path,
+    language: str = "",
+    c: dict | None = None,
+    offset: float = 0.0,
+    total_dur: float | None = None,
+) -> list[dict]:
+    """混合对时补漏：在借转写模型对时（align_to_reference）后，对未能匹配上转写词轴的连续漏句/哭喊/歌词段
+    （timing == 'segment'），夹在前后已对齐锚点之间用本机强制对齐（Qwen3 / MMS）做局部精准卡拍。"""
+    if not segs or not wav_path or not Path(wav_path).exists():
+        return segs
+    unaligned_idxs = [i for i, s in enumerate(segs) if s.get("timing") == "segment"]
+    if not unaligned_idxs:
+        return segs
+
+    from . import forced_align
+
+    out = [dict(s) for s in segs]
+    # 将连续未对齐段合并成局部组，每组用前后紧邻的已对齐锚点定出精确物理边界
+    runs: list[tuple[int, int]] = []
+    i = 0
+    n = len(out)
+    while i < n:
+        if out[i].get("timing") != "segment":
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and out[j + 1].get("timing") == "segment":
+            j += 1
+        runs.append((i, j))
+        i = j + 1
+
+    dur_hi = (offset + total_dur) if total_dur is not None else None
+    fixed_total = 0
+    for a, b in runs:
+        has_prev = a > 0 and out[a - 1].get("timing") in ("aligned", "word")
+        has_next = (b + 1) < n and out[b + 1].get("timing") in ("aligned", "word")
+        lo = out[a - 1]["end"] if has_prev else max(offset, out[a]["start"] - 12.0)
+        hi = out[b + 1]["start"] if has_next else (out[b]["end"] + 12.0)
+        if dur_hi is not None:
+            hi = min(hi, dur_hi)
+        if hi - lo < 0.35 or hi - lo > 180.0:
+            continue
+        sub = out[a:b + 1]
+        try:
+            got = forced_align.align_subset(
+                sub, wav_path, language=language, c=c, offset=offset,
+                min_start_s=lo, max_end_s=hi, strict_bounds=(has_prev and has_next),
+            )
+            fixed_total += got
+        except Exception as e:
+            log(f"混合对时补漏跳过（{e}）")
+            break
+    if fixed_total:
+        eng_name = "Qwen3-ForcedAligner-0.6B" if forced_align.resolve_engine(c, language) == "qwen3" else "MMS-300M"
+        log(f"混合对时补漏（{eng_name}）：为 {fixed_total}/{len(unaligned_idxs)} 段转写未命中的句子补齐了物理声学时间")
+    return out
 
 
 def snap_to_vocal_envelope(segs: list[dict], w: Wav, offset: float = 0.0) -> list[dict]:

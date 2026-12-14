@@ -127,7 +127,7 @@ def progress(done, total, label="", stage=None, every=1.0):
     stage = stage or current_stage()
     key = (stage, label)
     now = time.time()
-    if total and done < total and now - _last_progress.get(key, 0) < every:
+    if total and 0 < done < total and now - _last_progress.get(key, 0) < every:
         return
     _last_progress[key] = now
     emit({"type": "progress", "stage": stage, "label": label, "done": round(float(done), 1), "total": round(float(total), 1)})

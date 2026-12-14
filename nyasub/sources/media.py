@@ -478,13 +478,61 @@ def waveform_peaks(wav_path, per_second=50):
     import wave
 
     with wave.open(str(wav_path), "rb") as w:
-        rate, n = w.getframerate(), w.getnframes()
+        rate, ch, n = w.getframerate(), w.getnchannels(), w.getnframes()
         data = np.frombuffer(w.readframes(n), dtype=np.int16)
+    if ch > 1 and len(data) >= ch:
+        data = data[: len(data) // ch * ch].reshape(-1, ch).mean(axis=1).astype(np.int16)
     step = max(1, rate // per_second)
     usable = len(data) // step * step
     peaks = np.abs(data[:usable].astype(np.int32)).reshape(-1, step).max(axis=1)
     top = max(1, int(np.percentile(peaks, 99.5)) if len(peaks) else 1)
     return {"per_second": rate / step, "peaks": np.clip(peaks * 255 // top, 0, 255).astype(int).tolist()}
+
+
+def mel_spectrogram(wav_path, per_second=20, bins=36):
+    """纯 NumPy 计算轻量对数梅尔频谱（80–7600 Hz，uint8 base64），供编辑器时间轴可视化对齐。"""
+    import base64
+    import wave
+
+    with wave.open(str(wav_path), "rb") as w:
+        rate, ch, n = w.getframerate(), w.getnchannels(), w.getnframes()
+        raw = w.readframes(n)
+    if not raw or w.getsampwidth() != 2:
+        return {"per_second": per_second, "bins": bins, "frames": 0, "data": ""}
+    x = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if ch > 1 and len(x) >= ch:
+        x = x[: len(x) // ch * ch].reshape(-1, ch).mean(axis=1)
+    hop = max(1, int(round(rate / per_second)))
+    win_len = max(hop, min(1024, int(round(rate * 0.05))))
+    n_fft = 1
+    while n_fft < win_len:
+        n_fft <<= 1
+    if len(x) < win_len:
+        return {"per_second": rate / hop, "bins": bins, "frames": 0, "data": ""}
+    n_frames = 1 + (len(x) - win_len) // hop
+    idx = np.arange(win_len)[None, :] + (np.arange(n_frames) * hop)[:, None]
+    frames = x[idx]
+    win = np.hanning(win_len).astype(np.float32)
+    spec = np.abs(np.fft.rfft(frames * win, n=n_fft, axis=1)) ** 2
+    hi_hz = min(7600.0, rate * 0.48)
+    m_pts = np.linspace(1127.0 * np.log(1.0 + 80.0 / 700.0), 1127.0 * np.log(1.0 + hi_hz / 700.0), bins + 2)
+    f_pts = 700.0 * (np.exp(m_pts / 1127.0) - 1.0)
+    ff = np.linspace(0.0, rate / 2.0, n_fft // 2 + 1)
+    fb = np.zeros((bins, n_fft // 2 + 1), dtype=np.float32)
+    for i in range(bins):
+        lo, mid, hi = f_pts[i], f_pts[i + 1], f_pts[i + 2]
+        fb[i] = np.maximum(0.0, np.minimum((ff - lo) / max(mid - lo, 1e-6), (hi - ff) / max(hi - mid, 1e-6)))
+    mel = np.maximum(spec @ fb.T, 1e-12)
+    db = 10.0 * np.log10(mel)
+    top = float(np.percentile(db, 99.5)) if db.size else 0.0
+    norm = np.clip((db - (top - 55.0)) / 55.0, 0.0, 1.0)
+    u8 = (norm * 255.0).astype(np.uint8)
+    return {
+        "per_second": rate / hop,
+        "bins": bins,
+        "frames": int(n_frames),
+        "data": base64.b64encode(u8.tobytes()).decode("ascii"),
+    }
 
 
 SEEK_PRE = 1.5  # 截某一刻的画面：先跳到这么多秒之前，再往后解码到那一刻

@@ -333,6 +333,10 @@ body.rowresize, body.rowresize * { cursor: row-resize !important; user-select: n
 .tl-labels .rl { padding: 0 2px }
 .tl-ref { font-size: 10.5px; color: var(--tx3); background: none; border: none; padding: 0 4px; cursor: pointer; white-space: nowrap }
 .tl-ref:hover { color: var(--tx) }
+.tl-wvbtn { display: inline-flex; align-items: center; gap: 5px; background: none; border: none; color: var(--tx2); font-size: 11.5px; padding: 2px 3px; cursor: pointer; border-radius: 4px; width: 100% }
+.tl-wvbtn:hover { color: var(--tx); background: #ffffff10 }
+.tl-wvbtn small { margin-left: auto; font-size: 10px; opacity: .65 }
+.spk-tag { display: inline-block; margin-right: 4px; padding: 0 4px; border-radius: 3px; font-size: 9.5px; font-weight: 600; color: #f5f7ff; line-height: 15px; vertical-align: 1px }
 /* 参考轨：收起时叠在一起的只显示一块，其余在底下一道细线；「+N」点开列表；展开时分行，太多就在轨里滚动 */
 .lbl-lane { position: relative }
 .tl-open { position: absolute; right: 2px; top: 4px; font-size: 10px; color: var(--tx3); background: none; border: none; padding: 0 3px; cursor: pointer }

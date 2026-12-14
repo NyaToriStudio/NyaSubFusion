@@ -16,9 +16,36 @@
 //   限制                     每段至少 0.2 秒，起止在视频时长范围 [0, duration] 内（允许自由拖到相邻条前后或重叠）
 // 其余照旧：点一下选中；在刻度 / 波形上拖 = 拖播放头；在空白处（包括参考轨）拖 = 左右平移。
 import { useEffect, useRef, useState } from "react";
+import { api } from "../api";
 import type { Candidate, Cue, FusedItem } from "../types";
 import { useStore } from "../store";
 import { fmt, fmtHms } from "../util";
+
+type WaveMode = "wave" | "vocal" | "spec";
+const WV_KEY = "nyasub.tl.wv";
+const SPK_COLORS = ["#1e4f7a", "#6e2c6b", "#1e664b", "#8a4b14", "#5c337a", "#1f5f6b", "#7a2c3b", "#4e5d1f"];
+function spkColor(name: string): string {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return SPK_COLORS[h % SPK_COLORS.length];
+}
+// 256 级频谱热力图色表：深蓝底 → 青蓝 → 琥珀金 → 暖白（语音基频与泛音一目了然）
+const SPEC_LUT = (() => {
+  const stops: [number, number, number, number][] = [
+    [0, 18, 20, 28], [64, 20, 52, 86], [140, 32, 162, 198], [208, 242, 182, 62], [255, 255, 245, 214],
+  ];
+  const lut = new Uint8Array(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    let k = 0;
+    while (k + 1 < stops.length - 1 && i > stops[k + 1][0]) k++;
+    const [x0, r0, g0, b0] = stops[k], [x1, r1, g1, b1] = stops[k + 1];
+    const t = x1 > x0 ? (i - x0) / (x1 - x0) : 0;
+    lut[i * 3] = Math.round(r0 + (r1 - r0) * t);
+    lut[i * 3 + 1] = Math.round(g0 + (g1 - g0) * t);
+    lut[i * 3 + 2] = Math.round(b0 + (b1 - b0) * t);
+  }
+  return lut;
+})();
 
 const ROW_H = 22;      // 展开的参考轨每行的高度
 const OPEN_ROWS = 8;   // 展开的抽屉最多这么高，再多的在抽屉里上下滚动
@@ -43,7 +70,7 @@ const near = (a: number, b: number) => Math.abs(a - b) < 0.0005;
 interface Props {
   duration: number; time: number; pps: number;
   subs: Candidate[]; ocr: Candidate[]; asr: Candidate[]; fused: FusedItem[]; cues: Cue[]; target: string;
-  peaks: { per_second: number; peaks: number[] } | null;
+  peaks: { per_second: number; peaks: number[]; vocal_peaks?: number[] } | null;
   selected: string | null;
   hint?: string | null;   // 将被合并进来的那一条（高亮）
   onSeek: (t: number) => void; onSelect: (cueId: string, at?: number) => void; onDropped: (c: Candidate) => void;
@@ -70,8 +97,35 @@ export function Timeline(p: Props) {
   const cueOf = useRef<Record<string, string>>({});
   cueOf.current = Object.fromEntries(p.cues.flatMap((c) => c.sources.map((s) => [s, c.id])));
 
-  // 看得见的那一段（横向位置、宽度）：波形只画这一段
+  // 看得见的那一段（横向位置、宽度）：波形 / 频谱只画这一段
   const [view, setView] = useState({ left: 0, width: 0 });
+  const hasVocals = Boolean(p.peaks?.vocal_peaks?.length);
+  const [wvMode, setWvMode] = useState<WaveMode>(() => {
+    const saved = localStorage.getItem(WV_KEY);
+    return saved === "vocal" || saved === "spec" ? saved : "wave";
+  });
+  const effWvMode: WaveMode = wvMode === "vocal" && !hasVocals ? "wave" : wvMode;
+  const wvH = effWvMode === "spec" ? 54 : 36;
+  const [spec, setSpec] = useState<{ pid: string; per_second: number; bins: number; frames: number; source: string; bytes: Uint8Array } | null>(null);
+  useEffect(() => {
+    if (effWvMode !== "spec" || !s.pid) return;
+    if (spec && spec.pid === s.pid && !s.running) return;
+    let dead = false;
+    api.spectrogram(s.pid).then((r) => {
+      if (dead || !r.data || !r.frames) return;
+      const bin = atob(r.data);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      setSpec({ pid: s.pid!, per_second: r.per_second, bins: r.bins, frames: r.frames, source: r.source, bytes });
+    }).catch(() => {});
+    return () => { dead = true; };
+  }, [effWvMode, s.pid, s.running]);
+  const cycleWvMode = () => {
+    const order: WaveMode[] = hasVocals ? ["wave", "vocal", "spec"] : ["wave", "spec"];
+    const next = order[(order.indexOf(effWvMode) + 1) % order.length];
+    setWvMode(next);
+    try { localStorage.setItem(WV_KEY, next); } catch {}
+  };
   useEffect(() => {
     const sc = scroll.current;
     if (!sc) return;
@@ -83,29 +137,68 @@ export function Timeline(p: Props) {
     return () => { sc.removeEventListener("scroll", upd); ro.disconnect(); };
   }, []);
 
-  // 波形：画布只和可见区域一样宽，滚动时重画。
+  // 波形 / 人声叠加 / Mel 频谱热力图：画布只和可见区域一样宽，滚动时重画。
   // 整条时间轴一样宽的画布，一小时的节目要六七万像素，超过浏览器的上限，什么也画不出来
   useEffect(() => {
     const cv = canvas.current;
     if (!cv || !view.width) return;
     const dpr = window.devicePixelRatio || 1;
-    cv.width = Math.round(view.width * dpr);
-    cv.height = Math.round(36 * dpr);
+    const cw = Math.max(1, Math.round(view.width * dpr));
+    const ch = Math.max(1, Math.round(wvH * dpr));
+    cv.width = cw;
+    cv.height = ch;
     const g = cv.getContext("2d")!;
+    if (effWvMode === "spec") {
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      if (!spec || !spec.frames || spec.pid !== s.pid) {
+        g.fillStyle = "#12141c";
+        g.fillRect(0, 0, cw, ch);
+        return;
+      }
+      const img = g.createImageData(cw, ch);
+      const px = img.data;
+      const { frames, bins, per_second, bytes } = spec;
+      for (let x = 0; x < cw; x++) {
+        const t = (view.left + x / dpr) / p.pps;
+        const fi = Math.floor(t * per_second);
+        const valid = fi >= 0 && fi < frames;
+        const base = fi * bins;
+        for (let y = 0; y < ch; y++) {
+          const b = valid ? Math.min(bins - 1, Math.floor(((ch - 1 - y) / ch) * bins)) : 0;
+          const v = valid ? bytes[base + b] : 0;
+          const o = (y * cw + x) * 4;
+          px[o] = SPEC_LUT[v * 3];
+          px[o + 1] = SPEC_LUT[v * 3 + 1];
+          px[o + 2] = SPEC_LUT[v * 3 + 2];
+          px[o + 3] = 255;
+        }
+      }
+      g.putImageData(img, 0, 0);
+      return;
+    }
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.clearRect(0, 0, view.width, 36);
-    g.fillStyle = "#6d6d80";
+    g.clearRect(0, 0, view.width, wvH);
     const pk = p.peaks;
     if (!pk || !pk.peaks.length) return;
-    for (let x = 0; x < view.width; x += 2) {
-      const gx = view.left + x;
-      const i0 = Math.floor((gx / p.pps) * pk.per_second), i1 = Math.max(i0 + 1, Math.floor(((gx + 2) / p.pps) * pk.per_second));
-      let m = 0;
-      for (let i = i0; i < i1 && i < pk.peaks.length; i++) m = Math.max(m, pk.peaks[i]);
-      const h = Math.max(1, (m / 255) * 32);
-      g.fillRect(x, 18 - h / 2, 1.5, h);
+    const drawBars = (arr: number[], color: string) => {
+      g.fillStyle = color;
+      for (let x = 0; x < view.width; x += 2) {
+        const gx = view.left + x;
+        const i0 = Math.floor((gx / p.pps) * pk.per_second);
+        const i1 = Math.max(i0 + 1, Math.floor(((gx + 2) / p.pps) * pk.per_second));
+        let m = 0;
+        for (let i = i0; i < i1 && i < arr.length; i++) m = Math.max(m, arr[i]);
+        const h = Math.max(1, (m / 255) * (wvH - 4));
+        g.fillRect(x, wvH / 2 - h / 2, 1.5, h);
+      }
+    };
+    if (effWvMode === "vocal" && pk.vocal_peaks?.length) {
+      drawBars(pk.vocal_peaks, "#4ec9f5");
+    } else {
+      drawBars(pk.peaks, pk.vocal_peaks?.length ? "#55566a" : "#6d6d80");
+      if (pk.vocal_peaks?.length) drawBars(pk.vocal_peaks, "#4ec9f5");
     }
-  }, [p.peaks, p.pps, view]);
+  }, [p.peaks, p.pps, view, effWvMode, wvH, spec, s.pid]);
 
   // 拖动：在刻度 / 波形上拖 = 拖播放头；在其他地方拖 = 左右平移时间轴（不会选中文字）
   const drag = useRef<{ kind: "seek" | "pan" | "cue"; x: number; left: number; moved: boolean } | null>(null);
@@ -426,7 +519,7 @@ export function Timeline(p: Props) {
   const candDiv = (cls: RefLane, c: Candidate, kind: string, style: React.CSSProperties, extra = "", pileOf?: Candidate[]) => (
     <div key={c.id} className={`blk2 ${cls} ${c.dropped ? "drop" : ""} ${sel(c.id)} ${menu?.src?.id === c.id ? "menuon" : ""} ${extra}`}
          style={style}
-         title={`${c.id} · ${c.text}${c.dropped ? ` · 丢弃：${c.dropped}` : ""}${c.ruby_of ? `（${c.ruby_of} 的注音）` : ""}${c.dup_of ? " · 与字幕重复" : ""}`
+         title={`${c.id}${c.speaker ? ` [${c.speaker}]` : ""} · ${c.text}${c.dropped ? ` · 丢弃：${c.dropped}` : ""}${c.ruby_of ? `（${c.ruby_of} 的注音）` : ""}${c.dup_of ? " · 与字幕重复" : ""}`
            + (pileOf ? `\n（这里还叠着 ${pileOf.length - 1} 块，点左边的 +${pileOf.length - 1} 看全部）` : "")}
          onClick={() => clickCand(c)}
          onContextMenu={(e) => {
@@ -437,6 +530,7 @@ export function Timeline(p: Props) {
       {pileOf && <b className="pilen" title={`这里叠着 ${pileOf.length} 块：点开看全部`}
                     onMouseDown={(e) => e.stopPropagation()}
                     onClick={(e) => { e.stopPropagation(); setPile({ x: e.clientX, y: e.clientY, kind, items: pileOf }); }}>+{pileOf.length - 1}</b>}
+      {c.speaker && <b className="spk-tag" style={{ background: spkColor(c.speaker) }}>{c.speaker}</b>}
       {c.text.replace(/\n/g, " ")}
     </div>
   );
@@ -555,7 +649,18 @@ export function Timeline(p: Props) {
           {p.onToggleRef && <button className="tl-ref" title={showRef ? "收起参考轨（字幕 / 画面字 / 语音 / 原文），只留波形和译文" : "展开参考轨"}
                                     onClick={p.onToggleRef}>{showRef ? "▾ 参考轨" : "▸ 参考轨"}</button>}
         </div>
-        <div className="wv"><i style={{ background: "#666" }} />波形</div>
+        <div className="wv" style={{ height: wvH }}>
+          <button className="tl-wvbtn" onClick={cycleWvMode}
+                  title={effWvMode === "spec"
+                    ? `当前：${spec?.source === "vocals" ? "人声" : "原声"} Mel 频谱热力图（点此切回波形）`
+                    : effWvMode === "vocal"
+                      ? "当前：纯人声轨波形（点此切换频谱热力图）"
+                      : hasVocals ? "当前：原声 + 蓝色人声轨叠加波形（点此切换纯人声 / 频谱热力图）" : "当前：原声波形（点此切换 Mel 频谱热力图）"}>
+            <i style={{ background: effWvMode === "spec" ? "#f2b63e" : effWvMode === "vocal" || hasVocals ? "#4ec9f5" : "#666" }} />
+            <span>{effWvMode === "spec" ? "频谱" : effWvMode === "vocal" ? "人声" : "波形"}</span>
+            <small>⇄</small>
+          </button>
+        </div>
         {showRef && <>
           {LANES.map(([k, name, color]) => (
             <div key={k} className={`lbl-lane ${open === k ? "on" : ""}`}>
@@ -574,15 +679,16 @@ export function Timeline(p: Props) {
           <div className="lane rl" style={{ width: W }} onMouseDown={(e) => onDown(e, "seek")}>
             {ticks.map((s) => <span key={s} style={{ left: s * p.pps }}>{fmt(s).slice(0, 5)}</span>)}
           </div>
-          <div className="lane wv" style={{ width: W }} onMouseDown={(e) => onDown(e, "seek")}>
-            <canvas ref={canvas} style={{ position: "absolute", top: 0, left: view.left, width: view.width, height: 36 }} />
+          <div className="lane wv" style={{ width: W, height: wvH }} onMouseDown={(e) => onDown(e, "seek")}>
+            <canvas ref={canvas} style={{ position: "absolute", top: 0, left: view.left, width: view.width, height: wvH }} />
           </div>
           {showRef && <>
             {lane("sc", p.subs, "字幕")}
             {lane("so", p.ocr, "画面字")}
             {lane("sa", p.asr, "语音")}
             <div className="lane" style={{ width: W }}>
-              {p.cues.map((c) => <div key={c.id} className={`blk2 sf ${c.id === p.selected ? "sel" : ""} ${c.id === p.hint ? "hint" : ""} ${c.review === "todo" ? "flag" : c.review === "flag" ? "marked" : ""}`} style={{ ...blk(c), ...cueBox(c.id) }} onClick={() => { if (!dragged()) p.onSelect(c.id); }}>
+              {p.cues.map((c) => <div key={c.id} className={`blk2 sf ${c.id === p.selected ? "sel" : ""} ${c.id === p.hint ? "hint" : ""} ${c.review === "todo" ? "flag" : c.review === "flag" ? "marked" : ""}`} style={{ ...blk(c), ...cueBox(c.id) }} title={c.speaker ? `[${c.speaker}] ${c.orig.text}` : c.orig.text} onClick={() => { if (!dragged()) p.onSelect(c.id); }}>
+                {c.speaker && <b className="spk-tag" style={{ background: spkColor(c.speaker) }}>{c.speaker}</b>}
                 {segsOf(c, partsOf(c), c.orig.text, c) ?? c.orig.text}
               </div>)}
             </div>

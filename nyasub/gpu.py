@@ -86,9 +86,16 @@ def ort_coreml_ready() -> bool:
         return False
 
 
+@lru_cache(maxsize=1)
+def mlx_ready() -> bool:
+    if not is_apple_silicon():
+        return False
+    return importlib.util.find_spec("mlx") is not None
+
+
 def vocals_ready() -> bool:
-    """人声分离能否用硬件加速（Windows/Linux CUDA，或 macOS CoreML）。"""
-    return ocr_ready() or ort_coreml_ready()
+    """人声分离能否用硬件加速（Windows/Linux CUDA，或 macOS CoreML / MLX）。"""
+    return ocr_ready() or ort_coreml_ready() or mlx_ready()
 
 
 def ort_providers(use_gpu: bool) -> list[str]:

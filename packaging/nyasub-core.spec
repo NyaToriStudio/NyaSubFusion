@@ -25,6 +25,7 @@ datas += copy_metadata("keyring")
 binaries = collect_dynamic_libs("ctranslate2") + collect_dynamic_libs("av")
 
 hiddenimports = (collect_submodules("uvicorn") + collect_submodules("nyasub") + collect_submodules("keyring")
+                 + collect_submodules("tokenizers")
                  + ["sudachipy", "sudachidict_core", "pypinyin", "jieba", "tomli_w", "websockets", "httptools", "watchfiles"])
 
 # Apple Silicon macOS：若安装了 mlx-whisper，一并打包 Metal 库与词表资产（剔除头文件）

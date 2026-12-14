@@ -2585,12 +2585,34 @@ def create_app(token: str | None = None) -> FastAPI:
         from ..sources import media
 
         _, proj = project_paths(pid)
-        cache, wav = proj.media("peaks.json"), proj.media("audio.wav")
+        cache, wav, voc = proj.media("peaks.json"), proj.media("audio.wav"), proj.media("vocals.wav")
         if not wav.exists():
             return {"per_second": 50, "peaks": []}
+        wav_sz = wav.stat().st_size
+        voc_sz = voc.stat().st_size if voc.exists() else 0
         data = load_json(cache)
-        if not data or data.get("size") != wav.stat().st_size:
-            data = dict(media.waveform_peaks(wav), size=wav.stat().st_size)
+        if not data or data.get("size") != wav_sz or data.get("vocal_size", 0) != voc_sz:
+            data = dict(media.waveform_peaks(wav), size=wav_sz, vocal_size=voc_sz)
+            if voc_sz:
+                data["vocal_peaks"] = media.waveform_peaks(voc, per_second=round(data["per_second"]))["peaks"]
+            save_json(cache, data)
+        return data
+
+    @app.get("/api/projects/{pid}/media/spectrogram")
+    def spectrogram(pid: str):
+        from ..sources import media
+
+        _, proj = project_paths(pid)
+        voc, wav = proj.media("vocals.wav"), proj.media("audio.wav")
+        src_path = voc if voc.exists() else wav
+        if not src_path.exists():
+            return {"per_second": 20, "bins": 36, "frames": 0, "source": "", "data": ""}
+        src_kind = "vocals" if src_path == voc else "audio"
+        src_sz = src_path.stat().st_size
+        cache = proj.media("spec.json")
+        data = load_json(cache)
+        if not data or data.get("size") != src_sz or data.get("source") != src_kind:
+            data = dict(media.mel_spectrogram(src_path), source=src_kind, size=src_sz)
             save_json(cache, data)
         return data
 

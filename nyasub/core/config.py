@@ -56,22 +56,34 @@ class AsrCfg(_M):
     vad: bool = True
     vad_threshold: float = 0.25              # 默认 0.5 会漏掉小声说话（采访里很常见）
     separate: Literal["auto", "on", "off", "hybrid"] = "auto"  # 人声分离：auto = 无字幕时启用；hybrid = 按块 BGM 干扰度自适应选原声或人声轨
+    separate_model: Literal["kim_vocal_2", "mel_band_roformer"] = "kim_vocal_2"  # 人声分离模型：kim_vocal_2 轻量快速 / mel_band_roformer 高精去伴奏
     download_root: str = ""
     hf_endpoint: str = ""                    # 模型下载镜像，例如 https://hf-mirror.com
     backend: Literal["local", "api"] = "local"  # local：本机 Whisper（macOS 优先 MLX-Whisper，其余 faster-whisper）；api：云端接口
     local_engine: Literal["auto", "mlx", "faster-whisper"] = "auto"  # 本机语音引擎：auto（macOS 优先 MLX）/ mlx / faster-whisper
-    api_kind: Literal["transcribe", "gemini"] = "transcribe"  # transcribe：/v1/audio/transcriptions；gemini：多模态大模型听音频
+    api_kind: Literal["transcribe", "gemini", "elevenlabs", "moss"] = "transcribe"  # transcribe：OpenAI/OpenRouter 转写（含 MAI-Transcribe-2.5）；gemini：多模态大模型听音频；elevenlabs：ElevenLabs Scribe v2/v3；moss：MOSS Pro 转写+说话人分离
     api_provider: str = ""                   # 用哪个接口（llm.providers 里的 name）；空 = 和翻译用同一个
     api_model: str = "gpt-transcribe"        # 空 = 按 api_kind 的默认模型
-    api_chunk_seconds: float = 0             # 每块上传多长（秒）；0 = 自动：OpenRouter 3 分钟（它上游 60 秒超时），其它 10 分钟
+    api_chunk_seconds: float = 0             # 每块上传多长（秒）；0 = 自动：OpenRouter 3 分钟，ElevenLabs 7 分钟，其它 10 分钟
+    api_diarize: bool = True                 # 云端转写接口支持时启用说话人分离（MAI-Transcribe-2.5 / ElevenLabs Scribe / MOSS）
+    segment_mode: Literal["auto", "sbd", "rules", "off"] = "auto"  # 逐词流智能断句：auto（ONNX SaT-3L-SM + 文节 DP，缺失时回退规则）/ sbd / rules（仅文节+标点+停顿 DP）/ off
+    moss_align_long: bool = True             # MOSS Pro 保留短段段级原样，仅对超长段（>7s）按需用本机强制对齐细拆字幕行
     # 多模态大模型识别时，再用这个转写模型（同一个接口，比如 microsoft/mai-transcribe-2）识别一遍，借它的时间：
     # 大模型的字准、时间是估的（常差半秒以上），转写模型有逐字时间；句子起止对到转写模型的时间上，大模型漏掉的短感叹也补上。空 = 不用
     api_timing_provider: str = ""            # 对时用哪个接口（空 = 和识别同一个；"forced_align" = 本机 ONNX 强制对齐；"local" = 本机 Whisper；或 providers 里的 name）
     api_timing_model: str = ""
+    align_engine: Literal["auto", "qwen3", "mms"] = "auto"  # 本机强制对齐引擎：auto（11 主流语种优先 Qwen3-0.6B，小语种回退 MMS-300M）/ qwen3 / mms
+    align_fallback: bool = False             # 借转写模型（云端或本机 Whisper）对时后，对未匹配到的漏句/哭喊/歌词自动用本机强制对齐局部补卡
     api_effort: str = ""                     # 多模态大模型识别时的思考程度；空 = 不设（使用模型默认）
     api_visual: bool = False                 # 多模态云端语音识别附带画面网格拼图参考（辅助分辨称呼、说话人、人名条与 OP/ED）
     api_visual_interval: float = 5.0         # 画面参考抽帧间隔（秒）
     keep_fillers: bool = False               # 是否逐字保留无语义语气词/尖叫/句首惊呼（默认关：按影视字幕习惯省略，强制对齐直接卡正文开口）
+    api_refine: bool = False                 # 转写完成后用多模态大模型（如 Gemini）对照原声做锚点精校（修错字/专名/幻觉并补窗口漏句）
+    gap_recall: bool = False                 # 扫描人声轨未被字幕覆盖的能量空窗（哭喊/低语/歌曲/漏句），送多模态补听并本机卡拍
+    refine_provider: str = ""                # 多模态精校 / 漏句召回接口（空 = 自动按 听音接口 → 识别接口 → 翻译接口）
+    refine_model: str = ""                   # 多模态精校 / 漏句召回模型（空 = 自动按 接口听音模型 / 默认模型）
+    diarize: Literal["off", "auto", "on"] = "off"  # 离线 ONNX 声纹说话人分离（WeSpeaker CAM++ LM，约 29 MB）：补全全集说话人编号，或将云端切片说话人跨块统一
+    speaker_names: bool = False              # 纯文本大模型说话人角色归属：结合节目资料与对话呼称把 S1/S2 映射为具体角色名（仅高置信度才替换）
 
 
 class Region(_M):
@@ -433,6 +445,8 @@ class Config(_M):
             name = self.asr.api_timing_provider or self.asr.api_provider or c.asr or c.translate
             if name == "local":
                 return {"name": "local", "kind": "local", "base_url": "", "model": self.asr.model, "key": ""}
+        if purpose == "asr_refine":
+            name = self.asr.refine_provider or c.listen or self.asr.api_provider or c.asr or c.translate
         p = next((x for x in c.providers if x.name == name), None) if name else None
         if p:
             model = c.translate_model.strip() or p.model
@@ -444,12 +458,22 @@ class Config(_M):
                 model = self.asr_api_model()
             elif purpose == "asr_timing":
                 model = self.asr.api_timing_model.strip()
+            elif purpose == "asr_refine":
+                if self.asr.refine_model.strip():
+                    model = self.asr.refine_model.strip()
+                elif not self.asr.refine_provider and not c.listen and self.asr.backend == "api" and self.asr.api_kind == "gemini":
+                    model = self.asr_api_model()
+                elif not self.asr.refine_provider and c.listen:
+                    model = c.listen_model.strip() or p.listen_model or p.model
+                else:
+                    model = p.listen_model or p.model
             elif purpose == "listen":  # 单独选了听音接口时没填听音模型就用它的模型；跟着翻译接口时要填了听音模型才算设了
                 model = c.listen_model.strip() or p.listen_model or (p.model if c.listen else "")
             if p.kind != "openai":
                 return {"name": p.name, "kind": p.kind, "command": p.command, "base_url": "", "model": model, "key": ""}
             key = secrets.get(p.name) or (os.environ.get(p.api_key_env, "") if p.api_key_env else "") or p.api_key
-            return {"name": p.name, "base_url": p.base_url, "model": model, "key": key}
+            base_url = p.base_url or ("https://api.elevenlabs.io/v1" if purpose == "asr" and self.asr.api_kind == "elevenlabs" else "")
+            return {"name": p.name, "base_url": base_url, "model": model, "key": key}
         model = c.translate_model.strip() or c.model
         if purpose == "organize":
             model = c.organize_model.strip() or c.model
@@ -459,6 +483,10 @@ class Config(_M):
             model = self.asr_api_model()
         elif purpose == "asr_timing":
             model = self.asr.api_timing_model.strip()
+        elif purpose == "asr_refine":
+            model = self.asr.refine_model.strip() or (
+                self.asr_api_model() if (self.asr.backend == "api" and self.asr.api_kind == "gemini") else (c.listen_model.strip() or c.model)
+            )
         elif purpose == "listen":
             model = c.listen_model.strip()
         key = c.api_key or (os.environ.get(c.api_key_env, "") if c.api_key_env else "")
@@ -472,6 +500,7 @@ class Config(_M):
             "vision": self.llm.vision_effort,
             "listen": self.llm.listen_effort,
             "asr": self.asr.api_effort,
+            "asr_refine": self.asr.api_effort or self.llm.listen_effort,
         }
         return (m.get(purpose, "") or "").strip()
 

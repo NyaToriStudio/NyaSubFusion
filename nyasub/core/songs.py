@@ -530,7 +530,8 @@ def _apply_song_to_block(cues: list[dict], idxs: list[int], song: dict,
     realigned = 0
     align_wav = vocals_wav if (vocals_wav and Path(vocals_wav).exists()) else orig_wav
     if (matched_cues and align_wav and Path(align_wav).exists()
-            and getattr(getattr(cfg, "asr", None), "api_timing_provider", "") == "forced_align"):
+            and (getattr(getattr(cfg, "asr", None), "api_timing_provider", "") == "forced_align"
+                 or getattr(getattr(cfg, "asr", None), "align_fallback", False))):
         try:
             from ..sources import forced_align
 
