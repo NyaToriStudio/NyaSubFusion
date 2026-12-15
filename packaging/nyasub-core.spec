@@ -19,8 +19,13 @@ datas = [(str(WEB_DIST), "web")]
 for pkg in ("sudachipy", "sudachidict_core", "pypinyin", "jieba", "faster_whisper", "rapidocr"):
     datas += collect_data_files(pkg)
 # OCR 模型：medium（有 GPU 时）和 small（只有 CPU 时）都带上，离线也能用
-# keyring 通过包元数据里的入口点找凭据库后端，元数据也要带上
+# keyring 通过包元数据里的入口点找凭据库后端；onnxruntime 元数据用于启动前校验 CUDA 插件版本，不触发提前导入
 datas += copy_metadata("keyring")
+for _ort_pkg in ("onnxruntime-gpu", "onnxruntime"):
+    try:
+        datas += copy_metadata(_ort_pkg)
+    except Exception:
+        pass
 
 binaries = collect_dynamic_libs("ctranslate2") + collect_dynamic_libs("av")
 

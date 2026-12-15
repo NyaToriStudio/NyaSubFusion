@@ -32,32 +32,46 @@ def setup():
                  if p.is_dir() and str(p) not in cur_parts]
         if extra:
             os.environ["PATH"] = os.pathsep.join(cur_parts + extra)
-    dirs = set()
+    sp_dirs = set()
+    comp_dirs = set()
+    cuda_ocr_dir = None
     if os.name == "nt":
         # pip 安装的 nvidia-* 包、以及 GPU 组件目录里的 DLL
         roots = [p for p in sys.path if p.endswith("site-packages")]
         for sp in roots:
-            dirs |= {os.path.dirname(p) for p in glob.glob(os.path.join(sp, "nvidia", "**", "*.dll"), recursive=True)}
+            sp_dirs |= {os.path.dirname(p) for p in glob.glob(os.path.join(sp, "nvidia", "**", "*.dll"), recursive=True)}
         comp = home() / "components"
         if comp.is_dir():
-            dirs |= {os.path.dirname(p) for p in glob.glob(str(comp / "**" / "*.dll"), recursive=True)}
-        for d in sorted(dirs):
+            comp_dirs |= {os.path.dirname(p) for p in glob.glob(str(comp / "**" / "*.dll"), recursive=True)}
+            cand_ocr = comp / "cuda-ocr"
+            if cand_ocr.is_dir():
+                cuda_ocr_dir = cand_ocr
+        # cuda-ocr（CUDA 13 + cuDNN 9-cu13）放到最后 prepend，使其在 PATH 中优先于 cuda-asr（CUDA 12 cuDNN 9-cu12）
+        ordered = sorted(sp_dirs | comp_dirs, key=lambda p: (1 if cuda_ocr_dir and Path(p) == cuda_ocr_dir else 0, p))
+        for d in ordered:
             try:
                 os.add_dll_directory(d)
             except OSError:
                 pass
             os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
     try:
+        ort_mismatch = False
         if os.name == "nt":
             from . import components as _comp
 
+            # 必须在 import onnxruntime 之前完成插件自愈与过期插件清理（ORT 1.32+ 导入即尝试加载 capi 插件）
             _comp.sync_ort_plugin()
+            ort_mismatch, _ = _comp.cuda_plugin_mismatch()
         import onnxruntime as ort
 
         ort.set_default_logger_severity(3)
-        # 只有找到了 CUDA 运行库才预加载，否则 onnxruntime 会刷一屏“加载失败”
-        if hasattr(ort, "preload_dlls") and os.name == "nt" and dirs:
-            ort.preload_dlls(directory="")
+        # 仅在装有版本匹配的 cuda-ocr（按绝对路径加载避免与 cuda-asr 的 CUDA 12 cudnn64_9.dll 冲突）
+        # 或开发环境 site-packages/nvidia 存在时才预加载 CUDA/cuDNN DLL
+        if hasattr(ort, "preload_dlls") and os.name == "nt" and not ort_mismatch:
+            if cuda_ocr_dir is not None:
+                ort.preload_dlls(directory=str(cuda_ocr_dir))
+            elif sp_dirs:
+                ort.preload_dlls(directory="")
     except Exception:
         pass
 

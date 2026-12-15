@@ -87,6 +87,18 @@ def asr_ready() -> bool:
     return _loadable(ASR_DLLS)
 
 
+def _frozen_cuda_mismatch(ort_ver: str | None) -> tuple[bool, str | None]:
+    """Windows 打包版下校验 cuda-ocr 组件记录的 ort_version 与当前 onnxruntime 是否一致，防旧插件跨版本闪退。"""
+    if not (_is_windows() and getattr(sys, "frozen", False)):
+        return False, None
+    try:
+        from . import components as comp_mod
+
+        return comp_mod.cuda_plugin_mismatch(ort_ver)
+    except Exception:
+        return False, None
+
+
 def ocr_diagnostic() -> str:
     """返回 ONNX CUDA 不可用的具体原因（可用时返回空字符串），用于日志排障与设置页提示。"""
     if is_macos():
@@ -97,14 +109,18 @@ def ocr_diagnostic() -> str:
         avail = onnxruntime.get_available_providers()
     except Exception as e:
         return f"onnxruntime 不可用（{e}）"
+    ort_ver = getattr(onnxruntime, "__version__", None)
     if "CUDAExecutionProvider" not in avail:
-        return f"当前 onnxruntime {getattr(onnxruntime, '__version__', '?')} 为纯 CPU 构建（不含 CUDAExecutionProvider）"
+        return f"当前 onnxruntime {ort_ver or '?'} 为纯 CPU 构建（不含 CUDAExecutionProvider）"
+    mismatch, rec_ort = _frozen_cuda_mismatch(ort_ver)
+    if mismatch:
+        return f"ONNX GPU 插件版本不匹配（已装 {rec_ort or '旧版/未知'}，当前 onnxruntime {ort_ver or '?'}），请在「设置 › GPU 加速组件」点击更新安装后重启"
     ort_file = getattr(onnxruntime, "__file__", None)
     if _is_windows() and ort_file:
         capi = Path(ort_file).parent / "capi"
         if not (capi / "onnxruntime_providers_cuda.dll").exists():
             return "缺少 onnxruntime_providers_cuda.dll（请在「设置 › GPU 加速组件」安装或更新 ONNX GPU 加速）"
-    dlls = _ort_required_dlls(getattr(onnxruntime, "__version__", None))
+    dlls = _ort_required_dlls(ort_ver)
     miss = _missing_dlls(dlls)
     if miss:
         return f"缺少 CUDA 运行库（{', '.join(miss)}；请在「设置 › GPU 加速组件」安装或更新 ONNX GPU 加速）"
@@ -118,10 +134,14 @@ def ocr_ready() -> bool:
 
         if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
             return False
+        ort_ver = getattr(onnxruntime, "__version__", None)
+        mismatch, _ = _frozen_cuda_mismatch(ort_ver)
+        if mismatch:
+            return False
         capi = Path(onnxruntime.__file__).parent / "capi"
         if _is_windows() and not (capi / "onnxruntime_providers_cuda.dll").exists():
             return False
-        dlls = _ort_required_dlls(getattr(onnxruntime, "__version__", None))
+        dlls = _ort_required_dlls(ort_ver)
     except Exception:
         return False
     return _loadable(dlls)

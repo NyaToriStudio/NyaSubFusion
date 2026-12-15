@@ -11,7 +11,10 @@ onnxruntime 的 CUDA 插件必须和 onnxruntime 本体放在一起，所以 cud
 import filecmp
 import fnmatch
 import html.parser
+import importlib.metadata
+import importlib.util
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -29,10 +32,31 @@ MIRRORS = ["https://pypi.tuna.tsinghua.edu.cn/simple", "https://mirrors.aliyun.c
 
 
 def _ort_version():
+    """读取当前 onnxruntime 版本；尽量不触发 import onnxruntime（避免 ORT 1.32+ 在导入时就加载残留旧版 CUDA 插件）。"""
+    mod = sys.modules.get("onnxruntime")
+    if mod is not None:
+        v = getattr(mod, "__version__", None)
+        if v:
+            return v
+    for pkg in ("onnxruntime-gpu", "onnxruntime"):
+        try:
+            v = importlib.metadata.version(pkg)
+            if v:
+                return v
+        except Exception:
+            pass
+    try:
+        spec = importlib.util.find_spec("onnxruntime")
+        if spec and spec.origin and Path(spec.origin).is_file():
+            m = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', Path(spec.origin).read_text(encoding="utf-8", errors="ignore"), re.M)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
     try:
         import onnxruntime
 
-        return onnxruntime.__version__
+        return getattr(onnxruntime, "__version__", None)
     except Exception:
         return None
 
@@ -48,8 +72,8 @@ def manifest():
             "packages": [("nvidia-cublas-cu12", ""), ("nvidia-cudnn-cu12", ">=9,<10")],
         },
         "cuda-ocr": {
-            "label": "ONNX GPU 加速（人声分离 / 画面字 / 对齐 / 声纹）",
-            "detail": f"onnxruntime {ort or '?'} CUDA 插件 + CUDA 13 运行库（用于 Mel-Band RoFormer / Kim_Vocal_2 / RapidOCR / Qwen3 / CAM++），约 1.2 GB",
+            "label": "ONNX GPU 加速（人声分离 / 画面字 / 声纹）",
+            "detail": f"onnxruntime {ort or '?'} CUDA 插件 + CUDA 13 运行库（用于 Mel-Band RoFormer / Kim_Vocal_2 / RapidOCR / CAM++），约 1.2 GB",
             "packages": [("nvidia-cuda-runtime", "~=13.0"), ("nvidia-cublas", ">=13,<14"), ("nvidia-cudnn-cu13", "~=9.0"),
                          ("nvidia-cufft", "~=12.0"), ("nvidia-curand", "~=10.0"), ("nvidia-nvjitlink", ">=13,<14"),
                          ("nvidia-cuda-nvrtc", "~=13.0")]
@@ -68,38 +92,81 @@ def _is_windows() -> bool:
 
 
 def _ort_capi() -> Path | None:
+    """定位 onnxruntime/capi 目录；优先不触发 import onnxruntime。"""
+    mod = sys.modules.get("onnxruntime")
+    if mod is not None and getattr(mod, "__file__", None):
+        return Path(mod.__file__).parent / "capi"
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cand = Path(meipass) / "onnxruntime" / "capi"
+            if cand.is_dir():
+                return cand
+    try:
+        spec = importlib.util.find_spec("onnxruntime")
+        if spec and spec.origin:
+            cand = Path(spec.origin).parent / "capi"
+            if cand.is_dir():
+                return cand
+    except Exception:
+        pass
     try:
         import onnxruntime
 
-        return Path(onnxruntime.__file__).parent / "capi"
+        if getattr(onnxruntime, "__file__", None):
+            return Path(onnxruntime.__file__).parent / "capi"
     except Exception:
-        return None
+        pass
+    return None
+
+
+def cuda_plugin_mismatch(ort_ver: str | None = None) -> tuple[bool, str | None]:
+    """检查已安装的 cuda-ocr 组件是否与当前 onnxruntime 版本不匹配（含旧版未记录 ort_version 的情况）。
+    返回 (是否不匹配, 已记录的 ort_version 或 None)。未安装 cuda-ocr 组件时返回 (False, None)。"""
+    rec = load_json(root() / "cuda-ocr" / "component.json")
+    if not rec:
+        return False, None
+    cur = ort_ver or _ort_version()
+    if not cur:
+        return False, rec.get("ort_version")
+    rec_ort = rec.get("ort_version")
+    return (rec_ort != cur), rec_ort
 
 
 def sync_ort_plugin() -> bool:
-    """Windows 启动自愈：桌面版覆盖升级后会重置安装目录里的 onnxruntime/capi/；
-    若用户数据目录里已装同版本的 cuda-ocr 组件，自动把 onnxruntime_providers_cuda.dll 补拷回 capi/。"""
+    """Windows 启动自愈与防跨版本崩溃护栏（须在 import onnxruntime 之前调用）：
+    1) 同版本覆盖升级后若 capi/onnxruntime_providers_cuda.dll 缺失，自动从组件目录补拷恢复；
+    2) 打包版升级到新版 onnxruntime 后，若安装目录残留旧版/未知版本的 onnxruntime_providers_cuda.dll，
+       立刻清理避免新 ORT 加载旧 ABI 插件引发 0xC0000409 原生闪退。"""
     if not _is_windows():
+        return False
+    ort_ver = _ort_version()
+    capi = _ort_capi()
+    if not ort_ver or not capi:
         return False
     comp = root() / "cuda-ocr"
     rec = load_json(comp / "component.json")
-    if not rec:
-        return False
-    ort_ver = _ort_version()
-    if not ort_ver or rec.get("ort_version") != ort_ver:
-        return False
-    capi = _ort_capi()
-    src = comp / "onnxruntime_providers_cuda.dll"
-    if not capi or not src.exists():
-        return False
     dst = capi / "onnxruntime_providers_cuda.dll"
-    if dst.exists() and dst.stat().st_size == src.stat().st_size:
-        return False
-    try:
-        shutil.copy2(src, dst)
-        return True
-    except OSError:
-        return False
+
+    if rec and rec.get("ort_version") == ort_ver:
+        src = comp / "onnxruntime_providers_cuda.dll"
+        if not src.exists():
+            return False
+        if dst.exists() and dst.stat().st_size == src.stat().st_size:
+            return False
+        try:
+            shutil.copy2(src, dst)
+            return True
+        except OSError:
+            return False
+
+    # 打包版中 onnxruntime 版本已变更（或旧组件未记 ort_version）：清理 capi/ 残留的旧 CUDA 插件防止启动崩
+    if getattr(sys, "frozen", False) and dst.exists():
+        try:
+            dst.unlink()
+        except OSError:
+            pass
+    return False
 
 
 def status():
@@ -114,7 +181,7 @@ def status():
         if installed and name == "cuda-ocr" and ort_ver:
             rec_ort = rec.get("ort_version")
             dll_missing = bool(_is_windows() and capi and not (capi / "onnxruntime_providers_cuda.dll").exists())
-            if rec_ort and rec_ort != ort_ver:
+            if rec_ort != ort_ver:
                 installed = False
                 needs_update = True
             elif dll_missing:

@@ -128,3 +128,52 @@ def test_sync_ort_plugin_autoheals_and_detects_ort_upgrade(tmp_path, monkeypatch
     assert "纯 CPU 构建" in gpu.ocr_diagnostic()
     assert gpu._ort_required_dlls("1.32.0") == gpu.OCR_DLLS
     assert gpu._ort_required_dlls("1.22.0") == gpu.OCR_DLLS_CU12
+
+
+def test_legacy_cuda_ocr_without_ort_version_quarantines_stale_dll(tmp_path, monkeypatch, isolated_home):
+    """复现并回归验证 0xC0000409 根因：
+    旧版（未记录 ort_version）安装的 cuda-ocr 在覆盖升级到新版 ORT 1.32.0 后，
+    若 capi/ 残留旧 onnxruntime_providers_cuda.dll：
+    1) sync_ort_plugin() 在打包版下自动清理残留旧 DLL，阻止跨版本 ABI 崩溃；
+    2) status() 标出 installed=False, needs_update=True（不再假报已安装）；
+    3) gpu.ocr_ready() 在打包版下即使 DLL 仍在也返回 False 并给出明确更新提示。"""
+    import sys
+    import types
+
+    from nyasub.core.store import save_json
+
+    capi = tmp_path / "ort" / "capi"
+    capi.mkdir(parents=True)
+    stale_dll = capi / "onnxruntime_providers_cuda.dll"
+    stale_dll.write_bytes(b"stale_old_ort_abi")
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.__file__ = str(tmp_path / "ort" / "__init__.py")
+    fake_ort.__version__ = "1.32.0"
+    fake_ort.get_available_providers = lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setattr(components, "_is_windows", lambda: True)
+    monkeypatch.setattr(components.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(gpu, "is_macos", lambda: False)
+    monkeypatch.setattr(gpu, "_is_windows", lambda: True)
+    monkeypatch.setattr(gpu, "_missing_dlls", lambda names: [])
+    gpu.reset_cache()
+
+    comp_dir = isolated_home / "components" / "cuda-ocr"
+    comp_dir.mkdir(parents=True)
+    (comp_dir / "onnxruntime_providers_cuda.dll").write_bytes(b"stale_old_ort_abi")
+    # 旧版 component.json：不含 ort_version 字段
+    save_json(comp_dir / "component.json", {"name": "cuda-ocr", "files": ["onnxruntime_providers_cuda.dll"], "size_mb": 1787, "installed": 1792259652})
+
+    # 即使旧 DLL 尚未删除，打包版 gpu.ocr_ready() 也必须拒用并给出明确诊断
+    assert gpu.ocr_ready() is False
+    assert "插件版本不匹配" in gpu.ocr_diagnostic()
+
+    # sync_ort_plugin() 应主动删掉 capi/ 里的残留旧 DLL
+    assert components.sync_ort_plugin() is False
+    assert not stale_dll.exists()
+
+    # status() 必须明确标出 needs_update=True
+    st = next(x for x in components.status()["components"] if x["name"] == "cuda-ocr")
+    assert st["installed"] is False and st["needs_update"] is True and st["installed_ort"] is None and st["current_ort"] == "1.32.0"
