@@ -214,7 +214,8 @@ class Run:
 
                 rep = self.cfg.endpoint("asr_refine")
                 ctx_s = "\n\n".join(x for x in (self.cfg.project.context.strip(), self.cfg.project.synopsis.strip()) if x)
-                terms_fp = digest([[t.get("src"), t.get("reading"), t.get("type")] for t in self._user_terms()]) if self._user_terms() else None
+                asr_terms = self._asr_names()
+                terms_fp = digest([[t.get("src"), t.get("reading"), t.get("type")] for t in asr_terms]) if asr_terms else None
                 base_ref = {
                     "base_url": rep["base_url"], "model": rep["model"],
                     **({"backend": rep["kind"]} if rep.get("kind", "openai") != "openai" else {}),
@@ -908,7 +909,7 @@ class Run:
                 c.model_dump(),
                 api_effort=self.cfg.effort("asr_refine"),
                 context=asr_ctx,
-                names=self._user_terms(),
+                names=self._asr_names(),
             )
             ref_kw = {
                 "c": ref_cfg,

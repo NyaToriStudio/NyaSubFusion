@@ -34,15 +34,29 @@ export function GpuComponents() {
     <div className="card">
       <h3>GPU 加速组件 <span className="dim" style={{ fontWeight: 400 }}>— 按需下载，不放进安装包</span></h3>
       <div className="dim" style={{ marginBottom: 10 }}>
-        显卡：{st.gpu.name ?? "未检测到 NVIDIA 显卡（没有显卡也能用，只是慢）"} · 语音识别 CUDA 设备 {st.gpu.cuda_devices} 个 · 画面字识别 {st.gpu.ort_cuda ? "可用 CUDA" : "只用 CPU"}
+        显卡：{st.gpu.name ?? "未检测到 NVIDIA 显卡（没有显卡也能用，只是慢）"} · 语音识别 CUDA 设备 {st.gpu.cuda_devices} 个 · ONNX（人声分离/画面字/对齐/声纹）{st.gpu.ort_cuda ? "可用 CUDA" : "只用 CPU"}
       </div>
+      {!st.gpu.ort_cuda && st.gpu.name && st.gpu.ort_reason && (
+        <div className="dim" style={{ marginBottom: 8, fontSize: 12, color: "var(--warn)" }}>ONNX CUDA 状态：{st.gpu.ort_reason}</div>
+      )}
       {st.components.map((c) => (
         <div key={c.name} className="row" style={{ padding: "6px 0", borderTop: "1px solid #2a2a35" }}>
-          <span className={`chip ${c.installed ? "ok" : ""}`}>{c.installed ? "已安装" : "未安装"}</span>
-          <div style={{ flex: 1 }}><b>{c.label}</b><div className="dim" style={{ fontSize: 12 }}>{c.installed ? `${c.files} 个文件 · ${c.size_mb} MB` : c.detail}</div></div>
+          <span className={`chip ${c.installed ? "ok" : ""}`} style={c.needs_update ? { borderColor: "var(--warn)", color: "var(--warn)" } : undefined}>
+            {c.installed ? "已安装" : c.needs_update ? "需更新" : "未安装"}
+          </span>
+          <div style={{ flex: 1 }}>
+            <b>{c.label}</b>
+            <div className="dim" style={{ fontSize: 12 }}>
+              {c.installed
+                ? `${c.files} 个文件 · ${c.size_mb} MB`
+                : c.needs_update
+                  ? `程序升级后 ONNX 插件缺失或版本变更（当前 onnxruntime ${c.current_ort ?? "?"}），请点击右侧更新安装后重启`
+                  : c.detail}
+            </div>
+          </div>
           {c.installed
             ? <button className="btn sm ghost" disabled={busy} onClick={() => api.installComponent(c.name, true).then(load)}>移除</button>
-            : <button className="btn sm" disabled={busy || !st.gpu.name} onClick={() => api.installComponent(c.name).then(load)}>下载安装</button>}
+            : <button className="btn sm" disabled={busy || !st.gpu.name} onClick={() => api.installComponent(c.name).then(load)}>{c.needs_update ? "更新安装" : "下载安装"}</button>}
         </div>
       ))}
       {prog && <div className="dim" style={{ marginTop: 8 }}>{prog.phase === "install" ? "下载完成，正在安装…"

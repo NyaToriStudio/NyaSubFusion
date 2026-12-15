@@ -255,7 +255,8 @@ def test_unmapped_arib_gaiji_embeds_into_ass_and_mkv_font_collection(tmp_path):
     # 2) 广播原样 ASS 同样用 NyaSubAribGaiji 包装未映射外字
     bc_path = tmp_path / "bc.ass"
     broadcast.ttml_to_ass(bin_path, bc_path, font="MS Gothic")
-    assert "{\\fnNyaSubAribGaiji}\ue099{\\fnMS Gothic}" in bc_path.read_text(encoding="utf-8-sig")
+    bc_font = broadcast.pick_font("MS Gothic")
+    assert f"{{\\fnNyaSubAribGaiji}}\ue099{{\\fn{bc_font}}}" in bc_path.read_text(encoding="utf-8-sig")
 
     # 3) MKV 封装 / 压制字体收集：自动带上并子集化 NyaSubAribGaiji.ttf
     files, _ = video.collect_fonts([ass_path], tmp_path / "mux_fonts", mode="subset",

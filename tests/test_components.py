@@ -76,3 +76,53 @@ def test_install_reports_file_in_use(tmp_path, monkeypatch, isolated_home):
     with pytest.raises(RuntimeError, match="重启程序后再安装"):
         components.install("o", index="x")
     assert not components.status()["components"][0]["installed"]
+
+
+def test_sync_ort_plugin_autoheals_and_detects_ort_upgrade(tmp_path, monkeypatch, isolated_home):
+    """Windows 覆盖升级自愈与 ORT 版本变更检测：
+    1) 同版本 onnxruntime 下 capi/onnxruntime_providers_cuda.dll 被覆盖清除时，sync_ort_plugin 自动补拷恢复；
+    2) 新版本 onnxruntime 升级导致不匹配时，不误拷贝且 status() 标出 needs_update=True（不再假报已安装）。"""
+    import sys
+    import types
+
+    from nyasub import gpu
+    from nyasub.core.store import save_json
+
+    capi = tmp_path / "ort" / "capi"
+    capi.mkdir(parents=True)
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.__file__ = str(tmp_path / "ort" / "__init__.py")
+    fake_ort.__version__ = "1.32.0"
+    fake_ort.get_available_providers = lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+    monkeypatch.setattr(components, "_is_windows", lambda: True)
+    monkeypatch.setattr(components.sys, "platform", "win32")
+
+    comp_dir = isolated_home / "components" / "cuda-ocr"
+    comp_dir.mkdir(parents=True)
+    (comp_dir / "onnxruntime_providers_cuda.dll").write_bytes(b"cuda132")
+    save_json(comp_dir / "component.json", {"name": "cuda-ocr", "files": ["onnxruntime_providers_cuda.dll"], "size_mb": 100, "ort_version": "1.32.0"})
+
+    # 1) 同版本升级后 capi 缺失：自动恢复
+    assert not (capi / "onnxruntime_providers_cuda.dll").exists()
+    assert components.sync_ort_plugin() is True
+    assert (capi / "onnxruntime_providers_cuda.dll").read_bytes() == b"cuda132"
+    st_ok = next(x for x in components.status()["components"] if x["name"] == "cuda-ocr")
+    assert st_ok["installed"] is True and st_ok["needs_update"] is False
+
+    # 2) ORT 升级到 1.33.0：旧 DLL 不自动拷贝，且 status 标为 needs_update
+    (capi / "onnxruntime_providers_cuda.dll").unlink()
+    fake_ort.__version__ = "1.33.0"
+    assert components.sync_ort_plugin() is False
+    assert not (capi / "onnxruntime_providers_cuda.dll").exists()
+    st_upd = next(x for x in components.status()["components"] if x["name"] == "cuda-ocr")
+    assert st_upd["installed"] is False and st_upd["needs_update"] is True and st_upd["current_ort"] == "1.33.0"
+
+    # 3) gpu.ocr_diagnostic 给出明确排障原因（纯 CPU ORT / 缺 CUDA DLL）
+    monkeypatch.setattr(gpu, "is_macos", lambda: False)
+    monkeypatch.setattr(gpu, "_is_windows", lambda: True)
+    assert "onnxruntime_providers_cuda.dll" in gpu.ocr_diagnostic()
+    fake_ort.get_available_providers = lambda: ["CPUExecutionProvider"]
+    assert "纯 CPU 构建" in gpu.ocr_diagnostic()
+    assert gpu._ort_required_dlls("1.32.0") == gpu.OCR_DLLS
+    assert gpu._ort_required_dlls("1.22.0") == gpu.OCR_DLLS_CU12

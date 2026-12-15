@@ -48,8 +48,8 @@ def manifest():
             "packages": [("nvidia-cublas-cu12", ""), ("nvidia-cudnn-cu12", ">=9,<10")],
         },
         "cuda-ocr": {
-            "label": "画面字识别 GPU 加速",
-            "detail": f"onnxruntime {ort or '?'} CUDA 插件 + CUDA 13 运行库，约 1.2 GB",
+            "label": "ONNX GPU 加速（人声分离 / 画面字 / 对齐 / 声纹）",
+            "detail": f"onnxruntime {ort or '?'} CUDA 插件 + CUDA 13 运行库（用于 Mel-Band RoFormer / Kim_Vocal_2 / RapidOCR / Qwen3 / CAM++），约 1.2 GB",
             "packages": [("nvidia-cuda-runtime", "~=13.0"), ("nvidia-cublas", ">=13,<14"), ("nvidia-cudnn-cu13", "~=9.0"),
                          ("nvidia-cufft", "~=12.0"), ("nvidia-curand", "~=10.0"), ("nvidia-nvjitlink", ">=13,<14"),
                          ("nvidia-cuda-nvrtc", "~=13.0")]
@@ -63,13 +63,71 @@ def root():
     return env.home() / "components"
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _ort_capi() -> Path | None:
+    try:
+        import onnxruntime
+
+        return Path(onnxruntime.__file__).parent / "capi"
+    except Exception:
+        return None
+
+
+def sync_ort_plugin() -> bool:
+    """Windows 启动自愈：桌面版覆盖升级后会重置安装目录里的 onnxruntime/capi/；
+    若用户数据目录里已装同版本的 cuda-ocr 组件，自动把 onnxruntime_providers_cuda.dll 补拷回 capi/。"""
+    if not _is_windows():
+        return False
+    comp = root() / "cuda-ocr"
+    rec = load_json(comp / "component.json")
+    if not rec:
+        return False
+    ort_ver = _ort_version()
+    if not ort_ver or rec.get("ort_version") != ort_ver:
+        return False
+    capi = _ort_capi()
+    src = comp / "onnxruntime_providers_cuda.dll"
+    if not capi or not src.exists():
+        return False
+    dst = capi / "onnxruntime_providers_cuda.dll"
+    if dst.exists() and dst.stat().st_size == src.stat().st_size:
+        return False
+    try:
+        shutil.copy2(src, dst)
+        return True
+    except OSError:
+        return False
+
+
 def status():
-    """[{name, label, detail, installed, version_files, size_mb}] + 显卡信息。"""
+    """[{name, label, detail, installed, needs_update, files, size_mb}] + 显卡信息。"""
+    ort_ver = _ort_version()
+    capi = _ort_capi() if _is_windows() else None
     out = []
     for name, m in manifest().items():
         rec = load_json(root() / name / "component.json")
-        out.append({"name": name, "label": m["label"], "detail": m["detail"], "installed": bool(rec),
-                    "files": len(rec["files"]) if rec else 0, "size_mb": rec.get("size_mb") if rec else None})
+        installed = bool(rec)
+        needs_update = False
+        if installed and name == "cuda-ocr" and ort_ver:
+            rec_ort = rec.get("ort_version")
+            dll_missing = bool(_is_windows() and capi and not (capi / "onnxruntime_providers_cuda.dll").exists())
+            if rec_ort and rec_ort != ort_ver:
+                installed = False
+                needs_update = True
+            elif dll_missing:
+                installed = False
+                needs_update = True
+        out.append({
+            "name": name, "label": m["label"], "detail": m["detail"],
+            "installed": installed, "needs_update": needs_update,
+            "installed_ort": rec.get("ort_version") if rec else None,
+            "current_ort": ort_ver if name == "cuda-ocr" else None,
+            "files": len(rec["files"]) if rec else 0,
+            "size_mb": rec.get("size_mb") if rec else None,
+        })
     return {"gpu": gpu_info(), "components": out}
 
 
@@ -81,6 +139,7 @@ def gpu_info():
         "cuda_devices": 0,
         "name": None,
         "ort_cuda": gpu.ocr_ready(),
+        "ort_reason": gpu.ocr_diagnostic(),
         "asr_cuda": gpu.asr_ready(),
         "ort_coreml": gpu.ort_coreml_ready(),
         "asr_mlx": gpu.mlx_whisper_ready(),
@@ -146,8 +205,10 @@ def _pick_wheel(index, package, spec):
         plats = {t.platform for t in tags}
         if not (plats & {"win_amd64", "any"}):
             continue
-        if any(t.interpreter.startswith("cp") and t.interpreter not in ("cp311", "cp3") for t in tags) and \
-                not any(t.interpreter in ("cp311", "py3") or t.abi == "abi3" for t in tags):
+        cur_cp = f"cp{sys.version_info.major}{sys.version_info.minor}"
+        ok_cp = {cur_cp, "cp312", "cp311", "cp3", "py3"}
+        if any(t.interpreter.startswith("cp") and t.interpreter not in ok_cp for t in tags) and \
+                not any(t.interpreter in ok_cp or t.abi == "abi3" for t in tags):
             continue
         if best is None or ver > best[0]:
             best = (ver, urllib.parse.urljoin(url, href.split("#")[0]))
@@ -250,8 +311,13 @@ def install(name, index=None):
                     old.unlink()
                 except OSError:
                     pass
-        save_json(dest / "component.json", {"name": name, "files": files, "size_mb": round(total_size / 2**20),
-                                            "installed": int(time.time())})
+        meta = {"name": name, "files": files, "size_mb": round(total_size / 2**20), "installed": int(time.time())}
+        if name == "cuda-ocr" and _ort_version():
+            meta["ort_version"] = _ort_version()
+        save_json(dest / "component.json", meta)
+        from . import gpu as gpu_mod
+
+        gpu_mod.reset_cache()
         env.log(f"组件「{m['label']}」已安装：{len(files)} 个文件，{total_size / 2**30:.2f} GB。重启后生效")
         return status()
     finally:
@@ -272,4 +338,7 @@ def remove(name):
         except Exception:
             pass
     shutil.rmtree(dest, ignore_errors=True)
+    from . import gpu as gpu_mod
+
+    gpu_mod.reset_cache()
     return status()

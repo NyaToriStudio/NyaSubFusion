@@ -199,12 +199,17 @@ export interface ComponentStatus {
     cuda_devices: number;
     name: string | null;
     ort_cuda: boolean;
+    ort_reason?: string;
     asr_cuda?: boolean;
     ort_coreml?: boolean;
     asr_mlx?: boolean;
     videotoolbox?: boolean;
   };
-  components: { name: string; label: string; detail: string; installed: boolean; files: number; size_mb: number | null }[];
+  components: {
+    name: string; label: string; detail: string; installed: boolean;
+    needs_update?: boolean; installed_ort?: string | null; current_ort?: string | null;
+    files: number; size_mb: number | null;
+  }[];
   job: Job | null;
 }
 

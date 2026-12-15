@@ -162,7 +162,9 @@ jobs:
         run: |
           uv sync ${{ matrix.uv_extras }}
           if [ "${RUNNER_OS}" = "Windows" ]; then
-            uv pip install --no-config --python .venv/Scripts/python.exe onnxruntime
+            uv pip uninstall --python .venv/Scripts/python.exe onnxruntime || true
+            uv pip install --no-config --python .venv/Scripts/python.exe onnxruntime-gpu
+            .venv/Scripts/python.exe -c "import onnxruntime as ort; p = ort.get_available_providers(); print('ORT:', ort.__version__, p); assert 'CUDAExecutionProvider' in p, f'missing CUDA provider: {p}'"
           fi
 
       - name: Install JS dependencies

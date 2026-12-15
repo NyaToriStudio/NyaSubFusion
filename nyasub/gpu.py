@@ -12,7 +12,8 @@ from functools import lru_cache
 from pathlib import Path
 
 ASR_DLLS = ("cublas64_12.dll", "cudnn64_9.dll")      # CTranslate2 4.x（CUDA 12）
-OCR_DLLS = ("cudart64_13.dll", "cublas64_13.dll", "cudnn64_9.dll")  # onnxruntime-gpu 1.2x+（CUDA 13）
+OCR_DLLS = ("cudart64_13.dll", "cublas64_13.dll", "cudnn64_9.dll")  # onnxruntime-gpu >=1.24（CUDA 13）
+OCR_DLLS_CU12 = ("cudart64_12.dll", "cublas64_12.dll", "cudnn64_9.dll")  # onnxruntime-gpu 1.20–1.23（CUDA 12）
 
 
 def is_macos() -> bool:
@@ -36,15 +37,42 @@ def apple_chip_name() -> str | None:
     return "Apple Silicon" if is_apple_silicon() else "macOS"
 
 
-def _loadable(names):
-    if os.name != "nt":
-        return True  # 其他平台交给库自己处理
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _missing_dlls(names) -> list[str]:
+    if not _is_windows():
+        return []
+    miss = []
     for n in names:
         try:
             ctypes.WinDLL(n)
         except OSError:
-            return False
-    return True
+            miss.append(n)
+    return miss
+
+
+def _loadable(names):
+    return not _missing_dlls(names)
+
+
+def _ort_required_dlls(ort_ver: str | None) -> tuple[str, ...]:
+    """按 onnxruntime 版本确定 CUDA 运行库主版本：1.24+ 为 CUDA 13，1.20–1.23 为 CUDA 12。"""
+    if ort_ver:
+        parts = ort_ver.split(".")
+        try:
+            if (int(parts[0]), int(parts[1])) < (1, 24):
+                return OCR_DLLS_CU12
+        except (ValueError, IndexError):
+            pass
+    return OCR_DLLS
+
+
+def reset_cache():
+    """安装或移除 GPU 组件后清空缓存，便于下次状态查询反映最新 DLL。"""
+    asr_ready.cache_clear()
+    ocr_ready.cache_clear()
 
 
 @lru_cache(maxsize=1)
@@ -59,6 +87,27 @@ def asr_ready() -> bool:
     return _loadable(ASR_DLLS)
 
 
+def ocr_diagnostic() -> str:
+    """返回 ONNX CUDA 不可用的具体原因（可用时返回空字符串），用于日志排障与设置页提示。"""
+    if is_macos():
+        return ""
+    try:
+        import onnxruntime
+    except Exception as e:
+        return f"未安装 onnxruntime（{e}）"
+    avail = onnxruntime.get_available_providers()
+    if "CUDAExecutionProvider" not in avail:
+        return f"当前 onnxruntime {getattr(onnxruntime, '__version__', '?')} 为纯 CPU 构建（不含 CUDAExecutionProvider）"
+    capi = Path(onnxruntime.__file__).parent / "capi"
+    if _is_windows() and not (capi / "onnxruntime_providers_cuda.dll").exists():
+        return "缺少 onnxruntime_providers_cuda.dll（请在「设置 › GPU 加速组件」安装或更新 ONNX GPU 加速）"
+    dlls = _ort_required_dlls(getattr(onnxruntime, "__version__", None))
+    miss = _missing_dlls(dlls)
+    if miss:
+        return f"缺少 CUDA 运行库（{', '.join(miss)}；请在「设置 › GPU 加速组件」安装或更新 ONNX GPU 加速）"
+    return ""
+
+
 @lru_cache(maxsize=1)
 def ocr_ready() -> bool:
     try:
@@ -67,11 +116,12 @@ def ocr_ready() -> bool:
         if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
             return False
         capi = Path(onnxruntime.__file__).parent / "capi"
-        if os.name == "nt" and not (capi / "onnxruntime_providers_cuda.dll").exists():
+        if _is_windows() and not (capi / "onnxruntime_providers_cuda.dll").exists():
             return False
+        dlls = _ort_required_dlls(getattr(onnxruntime, "__version__", None))
     except Exception:
         return False
-    return _loadable(OCR_DLLS)
+    return _loadable(dlls)
 
 
 @lru_cache(maxsize=1)

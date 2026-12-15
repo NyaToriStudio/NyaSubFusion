@@ -117,9 +117,11 @@ def _load_session(c: dict | None = None):
         opts.log_severity_level = 3
         ncpu = os.cpu_count() or 4
         opts.intra_op_num_threads = min(8, max(2, ncpu - 2))
+        from .. import gpu as gpu_mod
+
         avail = set(ort.get_available_providers())
         provs = []
-        if "CUDAExecutionProvider" in avail and str(c.get("device", "cuda")) != "cpu":
+        if gpu_mod.ocr_ready() and "CUDAExecutionProvider" in avail and str(c.get("device", "cuda")) != "cpu":
             provs.append("CUDAExecutionProvider")
         provs.append("CPUExecutionProvider")
         sess = ort.InferenceSession(model_path, sess_options=opts, providers=provs)

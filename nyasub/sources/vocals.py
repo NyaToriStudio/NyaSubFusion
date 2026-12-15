@@ -342,8 +342,13 @@ def separate(video, out_wav, duration=0.0, gpu=False, model_id: str | None = Non
             runner = _RoFormer(path, gpu=gpu, spec=spec)
         else:
             runner = _Mdx(path, gpu=gpu)
-    log(f"人声分离（{spec['name']}，{runner.backend}）"
-        + ("" if runner.on_gpu else "：CPU 上会慢一些"))
+    reason = ""
+    if not runner.on_gpu:
+        from .. import gpu as gpu_mod
+
+        diag = gpu_mod.ocr_diagnostic()
+        reason = f"：{diag}，CPU 上会慢一些" if diag else "：CPU 上会慢一些"
+    log(f"人声分离（{spec['name']}，{runner.backend}）{reason}")
     t0 = time.time()
     src = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(video), "-map", "0:a:0", "-vn", "-ac", "2", "-ar", str(RATE),
                             "-f", "f32le", "-"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)

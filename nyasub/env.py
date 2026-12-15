@@ -48,6 +48,10 @@ def setup():
                 pass
             os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
     try:
+        if os.name == "nt":
+            from . import components as _comp
+
+            _comp.sync_ort_plugin()
         import onnxruntime as ort
 
         ort.set_default_logger_severity(3)

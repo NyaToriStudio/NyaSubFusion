@@ -1132,6 +1132,8 @@ def align_segments(
 
     for s in out:
         s.pop("_chunk", None)
+    if hasattr(forced_align, "_repair_unaligned_segments"):
+        out = forced_align._repair_unaligned_segments(out, w, offset=offset)
     out = forced_align.refine_with_vocal_envelope(out, w, offset=offset)
     aligned_n = sum(1 for s in out if s.get("timing") == "aligned")
     notes: list[str] = []
