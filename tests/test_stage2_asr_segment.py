@@ -148,6 +148,71 @@ def test_resegment_preserves_native_segment_turns():
     assert all(s["speaker"] == "S2" and s["timing"] == "word" for s in mid)
 
 
+def test_segment_merges_short_comma_prefixes_with_hard_cap():
+    """同说话人、短换气停顿下的逗号短呼唤/短起手自动接回主句；跨换人/句末标点/超上限/孤立短残片绝不乱合。"""
+    # 1) 典型呼唤 + 0.66s 换气停顿 → 合并为自然整句
+    w_mom = _char_words("母ちゃん、", 10.0, step=0.08, speaker="S1")  # 0.40s
+    w_rest = _char_words("俺教会まで荘兄を送ってくる。", 11.06, step=0.13, speaker="S1")  # gap=0.66s
+    segs = segment.segment_word_stream(w_mom + w_rest, language="ja", mode="rules")
+    assert [s["text"] for s in segs] == ["母ちゃん、俺教会まで荘兄を送ってくる。"]
+
+    # 2) 多层短起手从右向左优先贴合主句：
+    #    「あ、」+「じいちゃん、」+「いつからそこに？」总长 16 字 <= 24 → 整句合并
+    w_a = _char_words("あ、", 0.0, step=0.08, speaker="S1")
+    w_ji = _char_words("じいちゃん、", 0.72, step=0.08, speaker="S1")
+    w_q = _char_words("いつからそこに？", 1.76, step=0.10, speaker="S1")
+    segs_chain = segment.segment_word_stream(w_a + w_ji + w_q, language="ja", mode="rules")
+    assert [s["text"] for s in segs_chain] == ["あ、じいちゃん、いつからそこに？"]
+
+    # 3) 超出 24 字硬上限时不滚雪球，且右向左确保内层短从句贴合主句而非和外层呼唤乱粘：
+    #    「信乃、」(3) +「俺が戻るまで、」(7) +「ここで大人しくしていてくださいね。」(17) = 27 > 24
+    w_shino = _char_words("信乃、", 0.0, step=0.08, speaker="S1")
+    w_until = _char_words("俺が戻るまで、", 0.90, step=0.10, speaker="S1")
+    w_stay = _char_words("ここで大人しくしていてくださいね。", 2.02, step=0.09, speaker="S1")
+    segs_cap = segment.segment_word_stream(w_shino + w_until + w_stay, language="ja", mode="rules")
+    assert [s["text"] for s in segs_cap] == [
+        "信乃、",
+        "俺が戻るまで、ここで大人しくしていてくださいね。",
+    ]
+
+    # 4) 保护边界：换人 / 长停顿(>0.80s) / 句末标点(！) / 孤立逗号残片(あ、) 均不合并
+    w_spk1 = _char_words("母ちゃん、", 0.0, step=0.08, speaker="S1")
+    w_spk2 = _char_words("行ってくるよ。", 0.60, step=0.12, speaker="S2")
+    assert [s["text"] for s in segment.segment_word_stream(w_spk1 + w_spk2, language="ja", mode="rules")] == [
+        "母ちゃん、", "行ってくるよ。"
+    ]
+
+    w_long_gap_a = _char_words("母ちゃん、", 0.0, step=0.08, speaker="S1")
+    w_long_gap_b = _char_words("行ってくるよ。", 1.35, step=0.12, speaker="S1")  # gap=0.95s > 0.80s
+    assert [s["text"] for s in segment.segment_word_stream(w_long_gap_a + w_long_gap_b, language="ja", mode="rules")] == [
+        "母ちゃん、", "行ってくるよ。"
+    ]
+
+    w_end_a = _char_words("信乃！", 0.0, step=0.10, speaker="S1")
+    w_end_b = _char_words("早く逃げて。", 0.85, step=0.12, speaker="S1")
+    assert [s["text"] for s in segment.segment_word_stream(w_end_a + w_end_b, language="ja", mode="rules")] == [
+        "信乃！", "早く逃げて。"
+    ]
+
+    w_stub_a = _char_words("信乃、", 0.0, step=0.10, speaker="S1")
+    w_stub_b = _char_words("あ、", 0.90, step=0.08, speaker="S1")  # 后无主句，孤立短残片
+    assert [s["text"] for s in segment.segment_word_stream(w_stub_a + w_stub_b, language="ja", mode="rules")] == [
+        "信乃、", "あ、"
+    ]
+
+    # 5) 英文逗号短呼唤合并后正确保留空格
+    en_w = [
+        {"w": "Mom,", "s": 0.0, "e": 0.35, "speaker": "S1"},
+        {"w": "I'm", "s": 0.90, "e": 1.15, "speaker": "S1"},
+        {"w": "heading", "s": 1.16, "e": 1.50, "speaker": "S1"},
+        {"w": "to", "s": 1.51, "e": 1.65, "speaker": "S1"},
+        {"w": "the", "s": 1.66, "e": 1.80, "speaker": "S1"},
+        {"w": "church.", "s": 1.81, "e": 2.20, "speaker": "S1"},
+    ]
+    en_segs = segment.segment_word_stream(en_w, language="en", mode="rules")
+    assert [s["text"] for s in en_segs] == ["Mom, I'm heading to the church."]
+
+
 # ─────────────────────────── 2. 云端多引擎（asr_api.py） ───────────────────────────
 
 

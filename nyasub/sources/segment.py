@@ -22,7 +22,7 @@ import numpy as np
 from .. import lang as lang_mod
 from ..env import log
 
-SEGMENT_V = 1
+SEGMENT_V = 2
 
 SBD_REPO = "strangelab/sat-3l-sm-onnx-int4-embeddings"
 SBD_MODEL_FILE = "model_optimized.onnx"
@@ -35,6 +35,7 @@ STRIDE_TOKENS = 240
 
 _SENT_END = frozenset("。！？!?…")
 _CLAUSE_PUNCT = frozenset("、，,;:")
+_COMMA_PUNCT = frozenset("、，,")
 _CJK_LANGS = frozenset({"ja", "zh", "yue", "ko"})
 _CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
 _LATIN_ALNUM_START = re.compile(r"^[A-Za-z0-9]")
@@ -380,6 +381,80 @@ def _dp_split_run(
     return [run_words[a:b] for a, b in cuts if b > a]
 
 
+def _merge_short_comma_prefixes(
+    groups: list[list[dict]],
+    language: str,
+    max_chars: int = 0,
+    max_dur: float = 0.0,
+) -> list[list[dict]]:
+    """带硬上限的窄范围收尾合并：把同说话人、短换气停顿内被误拆的逗号短起手/呼唤
+    （如「母ちゃん、」+「俺教会まで荘兄を送ってくる。」）接回紧随其后的主句。
+
+    - 从右向左扫描，让内层短起手优先贴合主句，再决定更外层语气词是否一并吸收；
+    - 绝不跨句末标点（。！？），且合并后严守硬上限（低于单句 lim_chars / lim_dur），
+      从机制上杜绝滚雪球合并出超长段落。
+    """
+    if len(groups) <= 1:
+        return groups
+
+    full_text, _ = _join_words_with_spans([w for g in groups for w in g])
+    cjk = _is_cjk_mode(language, full_text)
+    if cjk:
+        lim_chars = max_chars if max_chars > 0 else 26
+        lim_dur = max_dur if max_dur > 0 else 6.0
+        max_prefix_ch = min(8, max(4, lim_chars // 3))
+        cap_ch = min(max(lim_chars - 2, 0), 24)
+        cap_dur = min(max(lim_dur - 1.0, 0.0), 5.0)
+        stub_max_ch = 3
+    else:
+        lim_chars = max_chars if max_chars > 0 else 68
+        lim_dur = max_dur if max_dur > 0 else 6.5
+        max_prefix_ch = min(20, max(8, lim_chars // 3))
+        cap_ch = min(max(lim_chars - 8, 0), 60)
+        cap_dur = min(max(lim_dur - 1.5, 0.0), 5.0)
+        stub_max_ch = 8
+
+    max_prefix_dur = 0.95
+    max_gap = 0.80
+
+    items = [list(g) for g in groups if g]
+    i = len(items) - 2
+    while i >= 0:
+        cur = items[i]
+        nxt = items[i + 1]
+        t1, _ = _join_words_with_spans(cur)
+        t2, _ = _join_words_with_spans(nxt)
+        t1 = t1.strip()
+        t2 = t2.strip()
+        if len(t1) < 2 or not t2:
+            i -= 1
+            continue
+
+        d1 = max(0.0, float(cur[-1]["e"]) - float(cur[0]["s"]))
+        gap = max(0.0, float(nxt[0]["s"]) - float(cur[-1]["e"]))
+        merged_words = cur + nxt
+        merged_text, _ = _join_words_with_spans(merged_words)
+        merged_text = merged_text.strip()
+        merged_dur = max(0.0, float(nxt[-1]["e"]) - float(cur[0]["s"]))
+
+        # 避免把短呼唤粘到孤立的极短逗号残片上（如「信乃、」+「あ、」）
+        nxt_is_comma_stub = t2[-1] in _COMMA_PUNCT and len(t2) <= stub_max_ch
+
+        if (
+            t1[-1] in _COMMA_PUNCT
+            and len(t1) <= max_prefix_ch
+            and d1 <= max_prefix_dur
+            and gap <= max_gap
+            and not nxt_is_comma_stub
+            and len(merged_text) <= cap_ch
+            and merged_dur <= cap_dur
+        ):
+            items[i] = merged_words
+            items.pop(i + 1)
+        i -= 1
+    return items
+
+
 def segment_word_stream(
     words: list[dict],
     language: str = "",
@@ -422,6 +497,7 @@ def segment_word_stream(
                 log(f"智能断句（SaT-3L-SM）不可用（{e}），退回规则+文节 DP 断句")
 
         groups = _dp_split_run(run, language=language, sbd_probs=probs, max_chars=max_chars, max_dur=max_dur)
+        groups = _merge_short_comma_prefixes(groups, language=language, max_chars=max_chars, max_dur=max_dur)
         for g in groups:
             g_text, _ = _join_words_with_spans(g)
             g_text = g_text.strip()
