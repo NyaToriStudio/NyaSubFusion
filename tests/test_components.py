@@ -177,3 +177,26 @@ def test_legacy_cuda_ocr_without_ort_version_quarantines_stale_dll(tmp_path, mon
     # status() 必须明确标出 needs_update=True
     st = next(x for x in components.status()["components"] if x["name"] == "cuda-ocr")
     assert st["installed"] is False and st["needs_update"] is True and st["installed_ort"] is None and st["current_ort"] == "1.32.0"
+
+
+def test_pick_wheel_prefers_current_python_abi(monkeypatch):
+    """同版本同时提供 cp311 与 cp312 wheel 时，在 Python 3.12 上必须优先选 cp312（避免拉到 cp311 触发 providers_shared.dll 时间戳冲突）。"""
+    import io
+
+    html = (
+        '<a href="onnxruntime_gpu-1.32.0-cp311-cp311-win_amd64.whl">cp311</a>'
+        '<a href="onnxruntime_gpu-1.32.0-cp312-cp312-win_amd64.whl">cp312</a>'
+        '<a href="onnxruntime_gpu-1.32.0-cp313-cp313-win_amd64.whl">cp313</a>'
+    ).encode()
+
+    class FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(components.urllib.request, "urlopen", lambda req, timeout=30: FakeResp(html))
+    ver, url = components._pick_wheel("https://example.invalid/simple", "onnxruntime-gpu", "==1.32.0")
+    cur_cp = f"cp{components.sys.version_info.major}{components.sys.version_info.minor}"
+    assert ver == "1.32.0" and cur_cp in url

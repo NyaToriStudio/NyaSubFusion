@@ -277,11 +277,17 @@ def _pick_wheel(index, package, spec):
         if any(t.interpreter.startswith("cp") and t.interpreter not in ok_cp for t in tags) and \
                 not any(t.interpreter in ok_cp or t.abi == "abi3" for t in tags):
             continue
-        if best is None or ver > best[0]:
-            best = (ver, urllib.parse.urljoin(url, href.split("#")[0]))
+        # 同版本有多个 Python ABI wheel（如 cp311 与 cp312）时，必须优先选与当前 Python 完全匹配的 wheel：
+        # 否则 onnxruntime_providers_shared.dll 的 PE 编译时间戳不同，filecmp 判异后尝试覆盖正在使用的 DLL 会报 PermissionError
+        cp_rank = 2 if any(t.interpreter == cur_cp for t in tags) else (
+            1 if any(t.interpreter in ("py3", "cp3") or t.abi == "abi3" for t in tags) else 0
+        )
+        key = (ver, cp_rank)
+        if best is None or key > best[0]:
+            best = (key, urllib.parse.urljoin(url, href.split("#")[0]))
     if not best:
         raise RuntimeError(f"索引里找不到 {package}{spec} 的 Windows 版本")
-    return str(best[0]), best[1]
+    return str(best[0][0]), best[1]
 
 
 def _download(url, dest, progress):
@@ -400,8 +406,11 @@ def remove(name):
 
             capi = Path(onnxruntime.__file__).parent / "capi"
             for f in rec["files"]:
-                if f.startswith("onnxruntime_providers_") and (capi / f).exists() and getattr(sys, "frozen", False):
-                    (capi / f).unlink()  # 开发环境里的插件是 pip 装的，不删
+                if f == "onnxruntime_providers_cuda.dll" and (capi / f).exists() and getattr(sys, "frozen", False):
+                    try:
+                        (capi / f).unlink()  # 只删按需装进去的 CUDA 插件（providers_shared 属于基础包本体，不删）
+                    except OSError:
+                        pass
         except Exception:
             pass
     shutil.rmtree(dest, ignore_errors=True)
