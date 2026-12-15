@@ -93,14 +93,17 @@ def ocr_diagnostic() -> str:
         return ""
     try:
         import onnxruntime
+
+        avail = onnxruntime.get_available_providers()
     except Exception as e:
-        return f"未安装 onnxruntime（{e}）"
-    avail = onnxruntime.get_available_providers()
+        return f"onnxruntime 不可用（{e}）"
     if "CUDAExecutionProvider" not in avail:
         return f"当前 onnxruntime {getattr(onnxruntime, '__version__', '?')} 为纯 CPU 构建（不含 CUDAExecutionProvider）"
-    capi = Path(onnxruntime.__file__).parent / "capi"
-    if _is_windows() and not (capi / "onnxruntime_providers_cuda.dll").exists():
-        return "缺少 onnxruntime_providers_cuda.dll（请在「设置 › GPU 加速组件」安装或更新 ONNX GPU 加速）"
+    ort_file = getattr(onnxruntime, "__file__", None)
+    if _is_windows() and ort_file:
+        capi = Path(ort_file).parent / "capi"
+        if not (capi / "onnxruntime_providers_cuda.dll").exists():
+            return "缺少 onnxruntime_providers_cuda.dll（请在「设置 › GPU 加速组件」安装或更新 ONNX GPU 加速）"
     dlls = _ort_required_dlls(getattr(onnxruntime, "__version__", None))
     miss = _missing_dlls(dlls)
     if miss:

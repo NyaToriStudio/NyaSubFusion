@@ -2,7 +2,7 @@
 import zipfile
 from pathlib import Path
 
-from nyasub import components
+from nyasub import components, gpu
 
 
 def test_install_extracts_only_dlls(tmp_path, monkeypatch, isolated_home):
@@ -39,6 +39,7 @@ def _ort_setup(tmp_path, monkeypatch, shared_bytes):
     fake = types.ModuleType("onnxruntime")
     fake.__file__ = str(tmp_path / "ort" / "__init__.py")
     monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+    monkeypatch.setattr(gpu, "is_macos", lambda: False)
     pats = ["onnxruntime/capi/onnxruntime_providers_cuda.dll", "onnxruntime/capi/onnxruntime_providers_shared.dll"]
     monkeypatch.setattr(components, "manifest", lambda: {"o": {"label": "测试", "detail": "", "packages": [("onnxruntime-gpu", "", pats)]}})
     monkeypatch.setattr(components, "_pick_wheel", lambda idx, pkg, spec: ("1.0.0", "x"))
@@ -97,6 +98,7 @@ def test_sync_ort_plugin_autoheals_and_detects_ort_upgrade(tmp_path, monkeypatch
     monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
     monkeypatch.setattr(components, "_is_windows", lambda: True)
     monkeypatch.setattr(components.sys, "platform", "win32")
+    monkeypatch.setattr(gpu, "is_macos", lambda: False)
 
     comp_dir = isolated_home / "components" / "cuda-ocr"
     comp_dir.mkdir(parents=True)
