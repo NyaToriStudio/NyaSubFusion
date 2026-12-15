@@ -35,17 +35,44 @@ def setup():
     sp_dirs = set()
     comp_dirs = set()
     cuda_ocr_dir = None
+    ort_mismatch = False
     if os.name == "nt":
-        # pip 安装的 nvidia-* 包、以及 GPU 组件目录里的 DLL
+        from . import components as _comp
+
+        # 1) 启动前清理：无 component.json 的半移除残留目录（上次点“移除”时 DLL 被占用未删净）及 *.old.* 备份
+        comp = home() / "components"
+        if comp.is_dir():
+            for sub in list(comp.iterdir()):
+                if not sub.is_dir():
+                    continue
+                if not (sub / "component.json").is_file():
+                    import shutil
+
+                    shutil.rmtree(sub, ignore_errors=True)
+                    continue
+                for stale in sub.glob("*.old.*"):
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+
+        # 2) 必须在 import onnxruntime 之前完成插件自愈与过期插件清理（ORT 1.32+ 导入即尝试加载 capi 插件）
+        _comp.sync_ort_plugin()
+        ort_mismatch, _ = _comp.cuda_plugin_mismatch()
+
+        # 3) 仅加载有效且版本匹配的组件 DLL 目录（版本不匹配时不加载 cuda-ocr，避免锁住旧 DLL 阻碍用户点“更新安装”）
         roots = [p for p in sys.path if p.endswith("site-packages")]
         for sp in roots:
             sp_dirs |= {os.path.dirname(p) for p in glob.glob(os.path.join(sp, "nvidia", "**", "*.dll"), recursive=True)}
-        comp = home() / "components"
         if comp.is_dir():
-            comp_dirs |= {os.path.dirname(p) for p in glob.glob(str(comp / "**" / "*.dll"), recursive=True)}
-            cand_ocr = comp / "cuda-ocr"
-            if cand_ocr.is_dir():
-                cuda_ocr_dir = cand_ocr
+            for sub in comp.iterdir():
+                if not sub.is_dir() or not (sub / "component.json").is_file():
+                    continue
+                if sub.name == "cuda-ocr" and ort_mismatch:
+                    continue
+                if sub.name == "cuda-ocr":
+                    cuda_ocr_dir = sub
+                comp_dirs |= {os.path.dirname(p) for p in glob.glob(str(sub / "**" / "*.dll"), recursive=True)}
         # cuda-ocr（CUDA 13 + cuDNN 9-cu13）放到最后 prepend，使其在 PATH 中优先于 cuda-asr（CUDA 12 cuDNN 9-cu12）
         ordered = sorted(sp_dirs | comp_dirs, key=lambda p: (1 if cuda_ocr_dir and Path(p) == cuda_ocr_dir else 0, p))
         for d in ordered:
@@ -55,13 +82,6 @@ def setup():
                 pass
             os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
     try:
-        ort_mismatch = False
-        if os.name == "nt":
-            from . import components as _comp
-
-            # 必须在 import onnxruntime 之前完成插件自愈与过期插件清理（ORT 1.32+ 导入即尝试加载 capi 插件）
-            _comp.sync_ort_plugin()
-            ort_mismatch, _ = _comp.cuda_plugin_mismatch()
         import onnxruntime as ort
 
         ort.set_default_logger_severity(3)

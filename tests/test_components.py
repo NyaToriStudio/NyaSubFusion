@@ -200,3 +200,25 @@ def test_pick_wheel_prefers_current_python_abi(monkeypatch):
     ver, url = components._pick_wheel("https://example.invalid/simple", "onnxruntime-gpu", "==1.32.0")
     cur_cp = f"cp{components.sys.version_info.major}{components.sys.version_info.minor}"
     assert ver == "1.32.0" and cur_cp in url
+
+
+def test_place_renames_locked_dll_aside_and_succeeds(tmp_path, monkeypatch):
+    """Windows 上目标 DLL 被进程占用导致 os.replace 抛 PermissionError 时，
+    _place 先将旧文件重命名为 *.old.* 再放入新文件（下次启动清理），不再阻塞安装。"""
+    src = tmp_path / "new.dll"
+    dst = tmp_path / "cudart64_13.dll"
+    src.write_bytes(b"new_cuda_135")
+    dst.write_bytes(b"old_cuda_134_locked")
+
+    real_replace = components.os.replace
+
+    def locked_if_exists(a, b):
+        if Path(b) == dst and dst.exists():
+            raise PermissionError(32, "in use")
+        return real_replace(a, b)
+
+    monkeypatch.setattr(components.os, "replace", locked_if_exists)
+    assert components._place(src, dst) is True
+    assert dst.read_bytes() == b"new_cuda_135"
+    olds = list(tmp_path.glob("cudart64_13.dll.old.*"))
+    assert len(olds) == 1 and olds[0].read_bytes() == b"old_cuda_134_locked"

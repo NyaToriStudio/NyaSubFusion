@@ -311,16 +311,33 @@ IN_USE = "文件正在被程序使用（{}），请重启程序后再安装"
 
 
 def _place(src, target):
-    """把下载好的文件放到位。目标已经是同样的文件就不动（它可能正被加载着，Windows 不让覆盖）。"""
-    target = Path(target)
+    """把下载好的文件放到位。目标已经是同样的文件就不动（它可能正被加载着，Windows 不让覆盖）。
+    Windows 上若目标 DLL 正被进程占用无法覆盖，先将其原子重命名为 *.old.* 挪开再放入新文件（下次启动自动清理）。"""
+    src, target = Path(src), Path(target)
     if target.exists() and target.stat().st_size == src.stat().st_size and filecmp.cmp(src, target, shallow=False):
         return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    move_fn = os.replace if src.drive == target.drive else shutil.copy2
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(src, target) if src.drive == target.drive else shutil.copy2(src, target)
+        move_fn(src, target)
+        return True
     except PermissionError:
+        if target.exists():
+            backup = target.with_name(f"{target.name}.old.{int(time.time())}")
+            try:
+                os.rename(target, backup)
+            except OSError:
+                raise RuntimeError(IN_USE.format(target.name)) from None
+            try:
+                move_fn(src, target)
+                return True
+            except PermissionError:
+                try:
+                    os.rename(backup, target)
+                except OSError:
+                    pass
+                raise RuntimeError(IN_USE.format(target.name)) from None
         raise RuntimeError(IN_USE.format(target.name)) from None
-    return True
 
 
 def install(name, index=None):
