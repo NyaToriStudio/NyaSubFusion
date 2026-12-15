@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { api, isCancelledError } from "../api";
 import { GpuComponents } from "../components/GpuComponents";
+import { LocalModels } from "../components/LocalModels";
 import { ModelPicker } from "../components/ModelPicker";
 import { useStore } from "../store";
 import type { Cfg, EndpointSummary, ModelOption, PresetInfo, Provider, ProviderKind, Settings, Style } from "../types";
@@ -351,6 +352,8 @@ export function SettingsPage({ onEditPreset }: { onEditPreset: (id: string) => v
       <PresetsCard onEdit={onEditPreset} />
       <div className="gap" />
       <GpuComponents />
+      <div className="gap" />
+      <LocalModels />
       <div className="gap" />
       <div className="card">
         <h3>画面字识别（本机性能）</h3>

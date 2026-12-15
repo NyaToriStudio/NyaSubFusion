@@ -1,6 +1,6 @@
 // 内核接口客户端。开发时由 Vite 代理到本地服务，打包后同源访问。
 import type { MediaInfo, OpRequestOpts, Queued, UsageStats } from "./types";
-import type { Cfg, CliModel, ConfigState, ModelListResult, OverwriteDir, PresetDoc, PresetInfo, SeriesDoc, SeriesInfo, SongIdentifyResult, SongItem, SongLookupResult, TemplateInfo, ComponentStatus, EditResult, Glossary, QueueOptions, QueueState, Reading, Settings, Term, LangInfo, LiveEvent, PlanItem, Preview, ProjectData, ProjectEntry, ProjectSummary } from "./types";
+import type { Cfg, CliModel, ConfigState, LocalModelsStatus, ModelListResult, OverwriteDir, PresetDoc, PresetInfo, SeriesDoc, SeriesInfo, SongIdentifyResult, SongItem, SongLookupResult, TemplateInfo, ComponentStatus, EditResult, Glossary, QueueOptions, QueueState, Reading, Settings, Term, LangInfo, LiveEvent, PlanItem, Preview, ProjectData, ProjectEntry, ProjectSummary, VoiceSummary } from "./types";
 
 const params = new URLSearchParams(location.search);
 // 桌面壳会注入 token；浏览器里调试时可以写在地址栏 ?token=
@@ -152,7 +152,7 @@ export const api = {
   exportSeriesTo: (name: string, dir: string) =>
     call<{ path: string; files: string[] }>(`/api/series/${encodeURIComponent(name)}/export`, json("POST", { dir })),
   importSeries: (body: { data: string; name?: string; mode?: "merge" | "replace" }) =>
-    call<{ name: string; mode: string; files: string[]; terms: number; readings: number; songs: number }>("/api/series/import", json("POST", body)),
+    call<{ name: string; mode: string; files: string[]; terms: number; readings: number; songs: number; voices?: number }>("/api/series/import", json("POST", body)),
   seriesValues: (name: string, keys: string[][]) =>
     call<{ pid: string; name: string; running: boolean; values: unknown[] }[]>(`/api/series/${encodeURIComponent(name)}/values`, json("POST", { keys })),
   seriesSync: (name: string, keys: string[][], pids: string[]) =>
@@ -169,6 +169,15 @@ export const api = {
   seriesSongs: (name: string) => call<{ series: string; songs: SongItem[] }>(`/api/series/${encodeURIComponent(name)}/songs`),
   putSeriesSongs: (name: string, songs: SongItem[]) => call<{ series: string; songs: SongItem[] }>(`/api/series/${encodeURIComponent(name)}/songs`, json("PUT", { songs })),
   upsertSeriesSong: (name: string, song: SongItem) => call<{ series: string; song: SongItem; songs: SongItem[] }>(`/api/series/${encodeURIComponent(name)}/songs/upsert`, json("POST", { song })),
+  seriesVoices: (name: string) => call<{ series: string; voices: VoiceSummary[] }>(`/api/series/${encodeURIComponent(name)}/voices`),
+  renameSeriesVoice: (name: string, voiceName: string, newName: string) =>
+    call<{ series: string; voices: VoiceSummary[] }>(`/api/series/${encodeURIComponent(name)}/voices/${encodeURIComponent(voiceName)}`, json("PATCH", { new_name: newName })),
+  deleteSeriesVoice: (name: string, voiceName: string) =>
+    call<{ series: string; voices: VoiceSummary[] }>(`/api/series/${encodeURIComponent(name)}/voices/${encodeURIComponent(voiceName)}`, { method: "DELETE" }),
+  renameSpeaker: (pid: string, body: { scope: "single" | "all"; cid?: string; old_speaker?: string; new_speaker: string | null; enroll_series?: boolean }) =>
+    call<EditResult & { changed: number; enrolled?: { series: string; voice: VoiceSummary; voices: VoiceSummary[] } | null; enroll_error?: string | null }>(`/api/projects/${pid}/speakers/rename`, json("POST", body)),
+  enrollSpeaker: (pid: string, body: { speaker: string; voice_name?: string; mode?: "merge" | "replace" }) =>
+    call<{ series: string; voice: VoiceSummary; voices: VoiceSummary[] }>(`/api/projects/${pid}/speakers/enroll`, json("POST", body)),
   lookupSongs: (body: { title?: string; artist?: string; series?: string; provider?: string; custom_query?: string }, op?: OpRequestOpts) =>
     call<SongLookupResult>("/api/songs/lookup", json("POST", body), op),
   fallbackSong: (body: { mode: "online" | "structure"; title?: string; artist?: string; series?: string; provider?: string; raw_text?: string; use_llm?: boolean; lang?: string }, op?: OpRequestOpts) =>
@@ -181,6 +190,9 @@ export const api = {
   researchProject: (pid: string, body: { query?: string; episode?: string; pasted_text?: string; provider?: string; online_fallback?: boolean } = {}, op?: OpRequestOpts) => call<{ context: string; terms: Term[]; songs: { title: string; artist?: string; role?: string }[]; sources: string[] }>(`/api/projects/${pid}/research`, json("POST", body), op),
   components: () => call<ComponentStatus>("/api/components"),
   installComponent: (name: string, remove = false) => call<unknown>(`/api/components/${name}`, json("POST", { remove })),
+  localModels: () => call<LocalModelsStatus>("/api/models/local"),
+  downloadLocalModel: (id: string) => call<{ started: boolean }>(`/api/models/local/${encodeURIComponent(id)}/download`, json("POST", {})),
+  deleteLocalModel: (id: string) => call<LocalModelsStatus>(`/api/models/local/${encodeURIComponent(id)}`, { method: "DELETE" }),
   peaks: (pid: string) => call<{ per_second: number; peaks: number[]; vocal_peaks?: number[] }>(`/api/projects/${pid}/media/peaks`),
   spectrogram: (pid: string) => call<{ per_second: number; bins: number; frames: number; source: string; data: string }>(`/api/projects/${pid}/media/spectrogram`),
   videoUrl: (pid: string) => q(`/api/projects/${pid}/media/video`),

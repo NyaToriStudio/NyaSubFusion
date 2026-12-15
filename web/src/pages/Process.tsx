@@ -153,6 +153,10 @@ export function ProcessPage({ onTab }: { onTab: (t: "review" | "output" | "notes
   const rawVal = (path: string) => deepGet(draft, path);
   const val = (path: string) => deepGet(draft, path) ?? deepGet(eff, path);
   const set = (path: string, value: unknown) => { touched.current.add(path); update((d) => setIn(d, path, value)); };
+  const setMany = (entries: Record<string, unknown>) => {
+    for (const k of Object.keys(entries)) touched.current.add(k);
+    update((d) => Object.entries(entries).reduce((acc, [k, v]) => setIn(acc, k, v), d));
+  };
   const modelKey = (p?: Provider, legacyBase = "") =>
     p ? `${p.name}|${p.kind ?? "openai"}|${p.base_url}|${p.command ?? ""}` : (legacyBase ? `__legacy__|${legacyBase}` : "__none__");
   const fetchModels = async (p?: Provider, legacyBase = "", blockReason = "") => {
@@ -187,7 +191,7 @@ export function ProcessPage({ onTab }: { onTab: (t: "review" | "output" | "notes
   const stepStatus = (id: StepId): string => (id === "basic" ? "" : status[id] ?? "missing");
   const changes = doc.template?.changes ?? [];
   const diffs = (id: StepId) => changes.filter((c) => stepOf(c.keys) === id);
-  const ctx: StepCtx = { doc, val, rawVal, set, modelLists, modelKey, fetchModels, episode, onTab, status: stepStatus, note, seconds, diffs };
+  const ctx: StepCtx = { doc, val, rawVal, set, setMany, modelLists, modelKey, fetchModels, episode, onTab, status: stepStatus, note, seconds, diffs };
 
   return (
     <div className="page"><div className="wide">
@@ -229,6 +233,7 @@ interface StepCtx {
   val: (p: string) => unknown;
   rawVal: (p: string) => unknown;
   set: (p: string, v: unknown) => void;
+  setMany: (entries: Record<string, unknown>) => void;
   modelLists: ModelCache;
   modelKey: (p?: Provider, legacyBase?: string) => string;
   fetchModels: (p?: Provider, legacyBase?: string, blockReason?: string) => Promise<void>;
@@ -436,8 +441,97 @@ const providerOpt = (p: Provider, vision = false) => {
   return `${p.name}${tag}${m ? ` · ${m}` : ""}`;
 };
 
+const ASR_SCENARIO_PRESETS: {
+  id: string;
+  label: string;
+  tag: string;
+  desc: string;
+  patch: Record<string, unknown>;
+  match: (val: (p: string) => unknown) => boolean;
+}[] = [
+  {
+    id: "hq_cloud_refine",
+    label: "高精度云端精校",
+    tag: "推荐",
+    desc: "MAI-Transcribe-2.5 精准时间轴 + Mel-Band RoFormer 双轨人声分离 + SaT 神经断句 + Gemini 锚点精校 + Silero VAD 空窗召回 + CAM++ 跨块声纹与角色名推断",
+    patch: {
+      "asr.backend": "api",
+      "asr.api_kind": "transcribe",
+      "asr.api_model": "microsoft/mai-transcribe-2.5",
+      "asr.api_diarize": true,
+      "asr.segment_mode": "auto",
+      "asr.separate": "hybrid",
+      "asr.separate_model": "mel_band_roformer",
+      "asr.api_refine": true,
+      "asr.gap_recall": true,
+      "asr.gap_recall_vad": true,
+      "asr.diarize": "auto",
+      "asr.speaker_names": true,
+    },
+    match: (v) => v("asr.backend") === "api" && v("asr.api_kind") === "transcribe" && Boolean(v("asr.api_refine")) && Boolean(v("asr.gap_recall")) && v("asr.diarize") === "auto",
+  },
+  {
+    id: "gemini_qwen3",
+    label: "Gemini + Qwen3 直听",
+    tag: "多模态",
+    desc: "Gemini 直接听音（含专名/剧情上下文）+ 本机 Qwen3-ForcedAligner 0.6B 卡准时间轴 + Mel-Band RoFormer 双轨 + 空窗召回 + CAM++ 声纹与角色名",
+    patch: {
+      "asr.backend": "api",
+      "asr.api_kind": "gemini",
+      "asr.api_timing_provider": "forced_align",
+      "asr.align_engine": "auto",
+      "asr.separate": "hybrid",
+      "asr.separate_model": "mel_band_roformer",
+      "asr.api_refine": false,
+      "asr.gap_recall": true,
+      "asr.gap_recall_vad": true,
+      "asr.diarize": "auto",
+      "asr.speaker_names": true,
+    },
+    match: (v) => v("asr.backend") === "api" && v("asr.api_kind") === "gemini" && v("asr.api_timing_provider") === "forced_align" && v("asr.diarize") === "auto",
+  },
+  {
+    id: "fast_cloud",
+    label: "高速云端转写",
+    tag: "省时",
+    desc: "MAI-Transcribe-2.5 + Kim_Vocal_2 轻量人声分离 + SaT 断句 + 云端说话人分离；关闭二轮精校与空窗召回，速度最快、花费最低",
+    patch: {
+      "asr.backend": "api",
+      "asr.api_kind": "transcribe",
+      "asr.api_model": "microsoft/mai-transcribe-2.5",
+      "asr.api_diarize": true,
+      "asr.segment_mode": "auto",
+      "asr.separate": "auto",
+      "asr.separate_model": "kim_vocal_2",
+      "asr.api_refine": false,
+      "asr.gap_recall": false,
+      "asr.diarize": "off",
+      "asr.speaker_names": false,
+    },
+    match: (v) => v("asr.backend") === "api" && v("asr.api_kind") === "transcribe" && !v("asr.api_refine") && !v("asr.gap_recall") && v("asr.diarize") === "off",
+  },
+  {
+    id: "local_offline",
+    label: "本机全离线",
+    tag: "免费",
+    desc: "本机 Whisper（macOS 自动 MLX / 其余 faster-whisper）+ Kim_Vocal_2 + SaT 断句 + CAM++ 离线声纹分离，零云端 API 费用",
+    patch: {
+      "asr.backend": "local",
+      "asr.separate": "auto",
+      "asr.separate_model": "kim_vocal_2",
+      "asr.segment_mode": "sbd",
+      "asr.api_refine": false,
+      "asr.gap_recall": false,
+      "asr.diarize": "auto",
+      "asr.speaker_names": false,
+    },
+    match: (v) => v("asr.backend") === "local" && !v("asr.api_refine") && !v("asr.gap_recall") && v("asr.diarize") === "auto",
+  },
+];
+
 function AsrStep({ ctx }: { ctx: StepCtx }) {
-  const { val, set, doc, modelLists, modelKey, fetchModels } = ctx;
+  const s = useStore();
+  const { val, set, setMany, doc, modelLists, modelKey, fetchModels } = ctx;
   const [models, setModels] = useState<{ id: string; label: string; desc: string }[]>([]);
   const [gpu, setGpu] = useState<{ platform?: string; asr_mlx?: boolean; asr_cuda?: boolean } | null>(null);
   useEffect(() => {
@@ -504,8 +598,38 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
   };
   const cur = models.find((m) => m.id === val("asr.model"));
   const effectiveAsrModel = String(val("asr.api_model") || ASR_API_KINDS[kind].model);
+  const applyPreset = (p: (typeof ASR_SCENARIO_PRESETS)[number]) => {
+    const patch = { ...p.patch };
+    if (p.id === "gemini_qwen3") {
+      const curModel = String(val("asr.api_model") ?? "").trim();
+      if (!curModel || !/gemini/i.test(curModel)) {
+        if (asrKind === "agy" && (asrProvider?.listen_model || asrProvider?.model)) {
+          patch["asr.api_model"] = asrProvider.listen_model || asrProvider.model;
+        } else if ((asrProvider?.base_url ?? "").includes("openrouter")) {
+          patch["asr.api_model"] = "google/gemini-2.5-flash";
+        } else {
+          patch["asr.api_model"] = ASR_API_KINDS.gemini.model;
+        }
+      }
+    }
+    setMany(patch);
+    s.toast(`已套用「${p.label}」预设（下方所有选项仍可随时微调，Ctrl+Z 可撤销）`);
+  };
   return (
     <div className="card">
+      <div className="row wrap" style={{ gap: 6, marginBottom: 12, paddingBottom: 10, borderBottom: "1px solid var(--bd)" }}>
+        <span className="lbl" style={{ minWidth: "auto" }}>场景预设</span>
+        {ASR_SCENARIO_PRESETS.map((p) => {
+          const active = p.match(val);
+          return (
+            <button key={p.id} type="button" className={`btn sm${active ? " pri" : ""}`} title={p.desc}
+                    onClick={() => applyPreset(p)}>
+              {p.label} <span style={{ opacity: 0.72, fontSize: 10.5 }}>· {p.tag}</span>
+            </button>
+          );
+        })}
+        <Tip text="一键配齐常用转写/分离/精校/声纹组合；套用后下方每个开关仍完全开放自定义。本机 ONNX/MLX 模型可在「设置 › 本地 AI 模型」提前预下载。" />
+      </div>
       <div className="kv">
         <Lbl ctx={ctx} k="asr.backend">识别方式</Lbl>
         <div className="row"><Seg value={backend} options={[["local", "本机"], ["api", "云端接口"]]} onChange={(v) => set("asr.backend", v)} />
@@ -732,11 +856,17 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
           </div>
         </>)}
         <Lbl ctx={ctx} k="asr.gap_recall">漏句空窗召回</Lbl>
-        <div className="row wrap">
+        <div className="col" style={{ gap: 4 }}>
           <label className="row" style={{ gap: 6, cursor: "pointer" }}>
             <input type="checkbox" checked={Boolean(val("asr.gap_recall"))} onChange={(e) => set("asr.gap_recall", e.target.checked)} />
             <span>频谱扫描人声轨未覆盖的哭喊/低语/歌曲能量区，送多模态复听召回并本机强制对齐卡拍</span>
           </label>
+          {Boolean(val("asr.gap_recall")) && (
+            <label className="row" style={{ gap: 6, cursor: "pointer", paddingLeft: 20 }}>
+              <input type="checkbox" checked={val("asr.gap_recall_vad") !== false} onChange={(e) => set("asr.gap_recall_vad", e.target.checked)} />
+              <span className="dim" style={{ fontSize: 12 }}>叠加 Silero VAD 二次门控（纯 ONNX ~1.2 MB：过滤纯小提琴/吉他/萨克斯独奏误报，保留真实哭喊与歌声）</span>
+            </label>
+          )}
         </div>
         <Lbl ctx={ctx} k="asr.diarize">声纹说话人分离</Lbl>
         <div className="row wrap">

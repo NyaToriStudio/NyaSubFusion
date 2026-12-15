@@ -16,6 +16,7 @@ const LBL: Record<string, string> = {
   "asr.api_visual": "语音识别 › 附带画面参考", "asr.api_visual_interval": "语音识别 › 画面参考间隔",
   "asr.keep_fillers": "语音识别 › 保留语气词与感叹",
   "asr.api_refine": "语音识别 › 多模态锚点精校", "asr.gap_recall": "语音识别 › 人声空窗漏句召回",
+  "asr.gap_recall_vad": "语音识别 › 空窗召回 Silero VAD 门控",
   "asr.refine_provider": "语音识别 › 精校/召回接口", "asr.refine_model": "语音识别 › 精校/召回模型",
   "asr.diarize": "语音识别 › 离线声纹说话人分离", "asr.speaker_names": "语音识别 › 说话人角色名推断",
   "ocr.enabled": "画面字识别 › 开关", "ocr.fps": "画面字识别 › 每秒看几帧", "ocr.regions": "画面字识别 › 识别区域",

@@ -28,6 +28,13 @@ export const STAGE_LBL: Record<string, string> = {
   mux: "封装 MKV", burn: "压制硬字幕",
 };
 
+const SPK_COLORS = ["#1e4f7a", "#6e2c6b", "#1e664b", "#8a4b14", "#5c337a", "#1f5f6b", "#7a2c3b", "#4e5d1f"];
+export function spkColor(name: string): string {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+  return SPK_COLORS[h % SPK_COLORS.length];
+}
+
 /** 报错压成一句：我们写的中文说明 + 接口返回 JSON 里的 message（整串 JSON 放在悬停提示里） */
 export function briefError(err: string | null | undefined) {
   if (!err) return "";

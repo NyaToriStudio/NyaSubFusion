@@ -8,8 +8,8 @@ import { DROP } from "../components/SubtitleOverlay";
 import { Timeline } from "../components/Timeline";
 import { usePeaks, usePreview } from "../hooks";
 import { useStore } from "../store";
-import type { Candidate, Cue, EditResult, FusedItem, Layout as SubLayout, Profile, SongIdentifyResult, SongItem, Word } from "../types";
-import { FLAG_LBL, fmt, fmtHms, langName, SRC_LBL, TYPE_LBL } from "../util";
+import type { Candidate, Cue, EditResult, FusedItem, Layout as SubLayout, Profile, SongIdentifyResult, SongItem, VoiceSummary, Word } from "../types";
+import { FLAG_LBL, fmt, fmtHms, langName, spkColor, SRC_LBL, TYPE_LBL } from "../util";
 
 type Filter = "all" | "todo" | "flag" | "asr" | "ocr";
 const FILTERS: [Filter, string][] = [["all", "全部"], ["todo", "待审校"], ["flag", "已标记"], ["asr", "仅语音"], ["ocr", "含画面字"]];
@@ -186,6 +186,7 @@ export function EditorPage() {
   const [batchNoteOpen, setBatchNoteOpen] = useState(false);
   const [batchNote, setBatchNote] = useState("");
   const [songAlignOpen, setSongAlignOpen] = useState(false);
+  const [speakerTarget, setSpeakerTarget] = useState<Cue | null>(null);
   const [addingCount, setAddingCount] = useState(0);        // 正在通过时间轴新建/翻译中的条数（展示加载提示）
   const [hint, setHint] = useState<string | null>(null);   // 鼠标停在合并按钮上时，高亮将被合并进来的那一条
   const [filter, setFilter] = useState<Filter>("all");
@@ -854,7 +855,11 @@ export function EditorPage() {
                     <td><span className={`dot ${c.review}`} /></td><td className="dim">{cues.indexOf(c) + 1}</td>
                     <td className="t">{fmt(c.start)} → {fmt(c.end)}</td><td className="typ">{TYPE_LBL[c.type] ?? c.type}</td>
                     <td>{c.sources.map((x) => <span key={x} className={`badge b-${x[0]}`} style={{ marginRight: 3 }}>{SRC_LBL[x[0]]}</span>)}</td>
-                    <td className="ja">{c.speaker && <b className="spk-tag" style={{ background: "#2a4e6e" }}>{c.speaker}</b>}<Pieces cue={c} text={c.orig.text} /></td><td><Pieces cue={c} text={c.tr[target]?.text ?? ""} /></td>
+                    <td className="ja">{c.speaker && (
+                      <b className="spk-tag click" style={{ background: spkColor(c.speaker) }}
+                         title={`说话人「${c.speaker}」— 点击改名、批量合并或录入作品声纹库`}
+                         onClick={(e) => { e.stopPropagation(); setSpeakerTarget(c); }}>{c.speaker}</b>
+                    )}<Pieces cue={c} text={c.orig.text} /></td><td><Pieces cue={c} text={c.tr[target]?.text ?? ""} /></td>
                     <td className="fl">{c.flags.map((f) => FLAG_LBL[f] ?? f).join(" · ")}</td>
                   </tr>
                 ));
@@ -939,9 +944,25 @@ export function EditorPage() {
           </Modal>
         );
       })()}
-      {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show, selected.parts_layout])} cue={selected} index={cues.indexOf(selected)} onStep={step}
+      {speakerTarget && s.pid && (
+        <SpeakerModal
+          pid={s.pid}
+          cue={speakerTarget}
+          cues={cues}
+          seriesName={String(s.config?.effective?.project?.series ?? "")}
+          glossaryTerms={d.glossary?.terms ?? []}
+          onClose={() => setSpeakerTarget(null)}
+          onApplied={async (r, msg) => {
+            await s.applyEdit(r);
+            setSpeakerTarget(null);
+            s.toast(msg);
+          }}
+        />
+      )}
+      {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show, selected.parts_layout, selected.speaker ?? ""])} cue={selected} index={cues.indexOf(selected)} onStep={step}
                                time={time} prev={cues[cues.indexOf(selected) - 1]} next={cues[cues.indexOf(selected) + 1]} target={target} onHint={setHint}
                                panels={panels} onTogglePanel={togglePanel}
+                               onEditSpeaker={() => setSpeakerTarget(selected)}
                                alts={altsMap[selected.id] ?? null}
                                heard={heardMap[selected.id] ?? null}
                                onClearAlts={() => setAltsMap((m) => { const n = { ...m }; delete n[selected.id]; return n; })}
@@ -978,10 +999,11 @@ type PieceAction = { action: "split" | "join"; at: number | "all" } | { action: 
 
 const splitBars = (text: string) => text.split("｜").filter((p) => p.trim());
 
-function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panels, onTogglePanel, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onMergeUp, onMergeDown }: {
+function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panels, onTogglePanel, onEditSpeaker, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onMergeUp, onMergeDown }: {
   cue: Cue; index: number; onStep: (d: number) => void; time: number; prev?: Cue; next?: Cue; target: string;
   onHint: (id: string | null) => void;
   panels: InspectorPanels; onTogglePanel: (k: keyof InspectorPanels) => void;
+  onEditSpeaker: () => void;
   alts: { orig: string; tr: string }[] | "loading" | null;
   heard: { orig: string; tr: string; reason: string; lang: string } | "loading" | null;
   onClearAlts: () => void; onClearHeard: () => void;
@@ -1102,6 +1124,13 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panel
         <h3 style={{ margin: 0 }}>#{index + 1}</h3>
         <span className={`dot ${cue.review}`} />
         <span className="dim" style={{ fontSize: 12 }}>{REVIEW_LBL[cue.review]}</span>
+        {cue.speaker ? (
+          <b className="spk-tag click" style={{ background: spkColor(cue.speaker), fontSize: 11, padding: "1px 6px", lineHeight: "17px" }}
+             title="点击修改说话人、批量合并同类标签或录入作品声纹库" onClick={onEditSpeaker}>{cue.speaker}</b>
+        ) : (
+          <button type="button" className="btn sm ghost" style={{ padding: "1px 6px", fontSize: 11.5 }}
+                  title="为本条设置说话人标签" onClick={(e) => { e.currentTarget.blur(); onEditSpeaker(); }}>＋ 说话人</button>
+        )}
         {cue.flags.map((f) => <span key={f} className="chip mini warn">{FLAG_LBL[f] ?? f}</span>)}
         <span className="sp" />
         <button type="button" className={`btn sm${cue.review === "ok" ? " okb" : " pri"}`} disabled={busy}
@@ -1765,6 +1794,227 @@ function AlignSongModal({ pid, ids, seriesName, onClose, onAligned }: {
           onConfirm={applySong}
           onCancel={onClose}
         />
+      </div>
+    </Modal>
+  );
+}
+
+const ANON_SPK_RE = /^S\d+$/i;
+
+function SpeakerModal({
+  pid,
+  cue,
+  cues,
+  seriesName,
+  glossaryTerms,
+  onClose,
+  onApplied,
+}: {
+  pid: string;
+  cue: Cue;
+  cues: Cue[];
+  seriesName: string;
+  glossaryTerms: { src: string; tr?: string; type?: string }[];
+  onClose: () => void;
+  onApplied: (r: EditResult, msg: string) => Promise<void>;
+}) {
+  const s = useStore();
+  const oldSpeaker = (cue.speaker ?? "").trim();
+  const [name, setName] = useState(oldSpeaker);
+  const [enrollAfter, setEnrollAfter] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [voices, setVoices] = useState<VoiceSummary[]>([]);
+
+  useEffect(() => {
+    if (!seriesName) return;
+    api.seriesVoices(seriesName).then((r) => setVoices(r.voices ?? [])).catch(() => {});
+  }, [seriesName]);
+
+  const epSpeakers = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of cues) {
+      const spk = (c.speaker ?? "").trim();
+      if (spk) counts.set(spk, (counts.get(spk) ?? 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  }, [cues]);
+
+  const sameCount = oldSpeaker ? cues.filter((c) => (c.speaker ?? "").trim() === oldSpeaker).length : 0;
+  const trimmed = name.trim();
+  const existingTarget = trimmed && trimmed !== oldSpeaker ? epSpeakers.find(([sp]) => sp === trimmed) : undefined;
+  const voiceNames = useMemo(() => new Set(voices.map((v) => v.name)), [voices]);
+
+  const charSuggestions = useMemo(() => {
+    const seen = new Set(epSpeakers.map(([sp]) => sp));
+    const out: { label: string; tag: string }[] = [];
+    for (const v of voices) {
+      if (!seen.has(v.name)) {
+        seen.add(v.name);
+        out.push({ label: v.name, tag: "声纹库" });
+      }
+    }
+    for (const t of glossaryTerms) {
+      if (t.type === "人名") {
+        const nm = (t.tr || t.src || "").trim();
+        if (nm && !seen.has(nm)) {
+          seen.add(nm);
+          out.push({ label: nm, tag: "术语表" });
+        }
+      }
+    }
+    return out.slice(0, 16);
+  }, [epSpeakers, voices, glossaryTerms]);
+
+  const runRename = async (scope: "single" | "all", nextVal: string | null) => {
+    if (busy) return;
+    const willEnroll = Boolean(enrollAfter && seriesName && nextVal && !ANON_SPK_RE.test(nextVal));
+    setBusy(true);
+    try {
+      const r = await api.renameSpeaker(pid, {
+        scope,
+        cid: cue.id,
+        old_speaker: oldSpeaker || undefined,
+        new_speaker: nextVal,
+        enroll_series: willEnroll,
+      });
+      const parts: string[] = [];
+      if (!nextVal) {
+        parts.push(scope === "all" ? `已清除 ${r.changed} 条「${oldSpeaker}」的说话人标签` : "已清除本条说话人标签");
+      } else if (scope === "all") {
+        parts.push(existingTarget
+          ? `已合并 ${r.changed} 条「${oldSpeaker}」→「${nextVal}」`
+          : `已将全部 ${r.changed} 条「${oldSpeaker}」改名为「${nextVal}」`);
+      } else {
+        parts.push(`已将本条说话人设为「${nextVal}」`);
+      }
+      if (r.enrolled) {
+        parts.push(`声纹已录入作品「${r.enrolled.series}」（${r.enrolled.voice.samples} 句 / ${r.enrolled.voice.duration.toFixed(1)}s）`);
+      } else if (r.enroll_error) {
+        s.setError(`改名成功，但声纹录入失败：${r.enroll_error}`);
+      }
+      parts.push("Ctrl+Z 可撤销");
+      await onApplied(r, parts.join(" · "));
+    } catch (e) {
+      s.setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runEnrollOnly = async () => {
+    if (busy || !seriesName || !oldSpeaker) return;
+    setBusy(true);
+    try {
+      const voiceName = trimmed || oldSpeaker;
+      const r = await api.enrollSpeaker(pid, { speaker: oldSpeaker, voice_name: voiceName, mode: "merge" });
+      setVoices(r.voices ?? []);
+      s.toast(`已将「${voiceName}」声纹录入作品「${r.series}」（${r.voice.samples} 句 / ${r.voice.duration.toFixed(1)}s），后续剧集将自动认人`);
+      onClose();
+    } catch (e) {
+      s.setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal onClose={() => { if (!busy) onClose(); }} width={540}>
+      <div className="col" style={{ gap: 10 }}>
+        <div className="row" style={{ gap: 8 }}>
+          <h3 style={{ margin: 0 }}>编辑说话人</h3>
+          {oldSpeaker && (
+            <b className="spk-tag" style={{ background: spkColor(oldSpeaker), fontSize: 11, padding: "1px 6px", lineHeight: "17px" }}>{oldSpeaker}</b>
+          )}
+          {sameCount > 0 && <span className="dim" style={{ fontSize: 12 }}>本集共有 {sameCount} 条相同标签</span>}
+        </div>
+
+        <div className="row" style={{ gap: 8 }}>
+          <span className="lbl" style={{ minWidth: 68 }}>角色 / 标签</span>
+          <input className="inp" autoFocus style={{ flex: 1 }} placeholder="输入角色名（如：犬塚信乃）或选择下方已有标签"
+                 value={name} disabled={busy} onChange={(e) => setName(e.target.value)}
+                 onKeyDown={(e) => {
+                   if (e.key === "Enter" && trimmed) {
+                     void runRename(oldSpeaker && sameCount > 1 ? "all" : "single", trimmed);
+                   }
+                 }} />
+        </div>
+
+        {epSpeakers.length > 0 && (
+          <div className="col" style={{ gap: 4 }}>
+            <span className="dim" style={{ fontSize: 11.5 }}>本集已有说话人（点击可直接合并到此角色）：</span>
+            <div className="row wrap" style={{ gap: 5 }}>
+              {epSpeakers.map(([sp, cnt]) => (
+                <button key={sp} type="button" className="btn sm" disabled={busy}
+                        style={trimmed === sp ? { borderColor: "var(--acc)", background: "var(--bg3)" } : undefined}
+                        onClick={() => setName(sp)}>
+                  <b className="spk-tag" style={{ background: spkColor(sp), marginRight: 4 }}>{sp}</b>
+                  <span className="dim">{cnt}</span>
+                  {voiceNames.has(sp) && <span title="已在作品声纹库中" style={{ marginLeft: 3 }}>🎙</span>}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {charSuggestions.length > 0 && (
+          <div className="col" style={{ gap: 4 }}>
+            <span className="dim" style={{ fontSize: 11.5 }}>作品声纹库 / 角色表候选：</span>
+            <div className="row wrap" style={{ gap: 5 }}>
+              {charSuggestions.map((it) => (
+                <button key={it.label} type="button" className="btn sm ghost" disabled={busy}
+                        onClick={() => setName(it.label)}>
+                  {it.label} <span className="dim" style={{ fontSize: 10.5 }}>({it.tag})</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {seriesName ? (
+          <label className="row" style={{ gap: 6, cursor: "pointer", padding: "6px 8px", borderRadius: 6, background: "var(--bg2)" }}>
+            <input type="checkbox" checked={enrollAfter} disabled={busy || !trimmed || ANON_SPK_RE.test(trimmed)}
+                   onChange={(e) => setEnrollAfter(e.target.checked)} />
+            <span style={{ fontSize: 12.5 }}>
+              改名后同时提取 CAM++ 声纹并录入作品「<b>{seriesName}</b>」声纹库（供后续剧集自动认人）
+            </span>
+          </label>
+        ) : (
+          <div className="dim" style={{ fontSize: 12 }}>
+            提示：在「处理 › 语言与作品」中设置所属作品后，可将已确认角色一键录入作品声纹库，跨集自动认人。
+          </div>
+        )}
+
+        <div className="row wrap" style={{ gap: 8, marginTop: 4 }}>
+          {oldSpeaker && (
+            <button type="button" className="btn sm ghost" disabled={busy}
+                    onClick={() => void runRename("single", null)}>清除本条</button>
+          )}
+          {oldSpeaker && sameCount > 1 && (
+            <button type="button" className="btn sm ghost" disabled={busy}
+                    onClick={() => void runRename("all", null)}>清除全部 {sameCount} 条</button>
+          )}
+          {seriesName && oldSpeaker && trimmed && !ANON_SPK_RE.test(trimmed) && (trimmed === oldSpeaker) && (
+            <button type="button" className="btn sm" disabled={busy}
+                    title="不改字幕标签，直接提取本集该角色所有台词的 CAM++ 声纹存入作品声纹库"
+                    onClick={() => void runEnrollOnly()}>
+              {busy ? "提取声纹中…" : `🎙 仅录入作品声纹库（${sameCount} 句）`}
+            </button>
+          )}
+          <span className="sp" />
+          <button type="button" className="btn" disabled={busy} onClick={onClose}>取消</button>
+          <button type="button" className="btn" disabled={busy || !trimmed}
+                  onClick={() => void runRename("single", trimmed)}>
+            {busy ? "保存中…" : "仅改本条"}
+          </button>
+          {oldSpeaker && sameCount > 0 && (
+            <button type="button" className="btn pri" disabled={busy || !trimmed || trimmed === oldSpeaker}
+                    onClick={() => void runRename("all", trimmed)}>
+              {busy ? "处理中…" : existingTarget
+                ? `合并全部 ${sameCount} 条 → 「${trimmed}」`
+                : `全部「${oldSpeaker}」改为「${trimmed || "…"}」（${sameCount} 条）`}
+            </button>
+          )}
+        </div>
       </div>
     </Modal>
   );

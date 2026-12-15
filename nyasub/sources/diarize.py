@@ -308,14 +308,94 @@ def _cluster_embeddings(
     return {seg_i: cid_to_lbl[cid] for seg_i, cid in seg_cluster.items()}
 
 
+def extract_speaker_centroid(
+    wav_path: str | Path,
+    segments: list[dict],
+    speaker_label: str,
+    *,
+    c: dict | None = None,
+    offset: float = 0.0,
+    max_samples: int = 24,
+) -> tuple[np.ndarray, int, float]:
+    """从指定说话人的一批台词片段中提取 CAM++ 512 维单位化声纹质心。
+
+    自动按时间均匀抽样最长/最清晰的片段（最多 max_samples 条），按片段时长加权求平均并做一次
+    离群值剔除（余弦相似度 < 0.35 的串音/尖叫样本不污染质心）。
+    返回 (centroid_512, used_samples, total_duration_s)。"""
+    label = (speaker_label or "").strip()
+    if not label:
+        raise ValueError("说话人名称不能为空")
+    if not wav_path or not Path(wav_path).exists():
+        raise RuntimeError("找不到音频文件，无法提取声纹")
+
+    audio, sr = _read_mono_16k(wav_path)
+    if len(audio) < _WIN_LEN:
+        raise RuntimeError("音频过短，无法提取声纹")
+
+    mine: list[tuple[float, float, float]] = []
+    for s in segments:
+        if (s.get("speaker") or "").strip() != label:
+            continue
+        a_rel = max(0.0, float(s["start"]) - offset)
+        b_rel = min(len(audio) / sr, max(a_rel, float(s["end"]) - offset))
+        dur = b_rel - a_rel
+        if dur >= _EMB_MIN_DUR:
+            mine.append((a_rel, b_rel, dur))
+    if not mine:
+        raise ValueError(f"本集没有足够长（≥{_EMB_MIN_DUR:.2f}s）的「{label}」台词片段用于提取声纹")
+
+    # 优先选 >= 0.6s 的清晰段，不足时补充短段；跨全片均匀抽样避免集中在同一场戏
+    long_segs = [x for x in mine if x[2] >= _SEED_MIN_DUR]
+    pool = long_segs if len(long_segs) >= 3 else mine
+    if len(pool) > max_samples:
+        # 先按时长优先保留前 2*max_samples 条，再按时间均匀抽样
+        ranked = sorted(pool, key=lambda x: x[2], reverse=True)[: max_samples * 2]
+        ranked.sort(key=lambda x: x[0])
+        step = len(ranked) / max_samples
+        pool = [ranked[min(len(ranked) - 1, int(i * step))] for i in range(max_samples)]
+
+    sess = _load_session(c)
+    vecs: list[np.ndarray] = []
+    durs: list[float] = []
+    for a_rel, b_rel, dur in pool:
+        check_cancel()
+        ia = max(0, int(a_rel * sr))
+        ib = min(len(audio), int(b_rel * sr))
+        if ib - ia < int(_EMB_MIN_DUR * sr):
+            continue
+        emb = _extract_emb(sess, audio[ia:ib])
+        if emb is not None:
+            vecs.append(emb)
+            durs.append(min(dur, 8.0))  # 单条权重封顶 8s，避免一条超长段盖过其余段
+    if not vecs:
+        raise RuntimeError(f"未能从「{label}」的台词中提取到有效声纹")
+
+    def _weighted_centroid(vs: list[np.ndarray], ws: list[float]) -> np.ndarray:
+        w = np.asarray(ws, dtype=np.float32)[:, None]
+        mat = np.stack(vs, axis=0)
+        mean = (mat * w).sum(axis=0)
+        return (mean / (float(np.linalg.norm(mean)) + 1e-9)).astype(np.float32)
+
+    ctr = _weighted_centroid(vecs, durs)
+    if len(vecs) >= 4:
+        inliers = [(v, d) for v, d in zip(vecs, durs) if float(np.dot(v, ctr)) >= 0.35]
+        if len(inliers) >= 2:
+            vecs = [x[0] for x in inliers]
+            durs = [x[1] for x in inliers]
+            ctr = _weighted_centroid(vecs, durs)
+    return ctr, len(vecs), round(sum(durs), 2)
+
+
 def diarize_segments(
     segs: list[dict],
     wav_path: str | Path,
     *,
     c: dict | None = None,
     offset: float = 0.0,
+    known_voices: list[dict] | None = None,
 ) -> list[dict]:
     """用本机 ONNX CAM++ 提取各段声纹并做全集说话人聚类（若已有云端说话人标签，则做跨块全局统一）。
+    当传入作品声纹库 known_voices 时，将每个说话人簇质心与已知角色保守匹配，直接映射为角色真名。
     已有明确具名角色（非 S1/S2 编号，如多模态精校标出的角色名）保留原名不被覆盖。"""
     if not segs or not wav_path or not Path(wav_path).exists():
         return segs
@@ -352,15 +432,40 @@ def diarize_segments(
     if not assigned:
         return segs
 
+    # 可选：与作品级跨集声纹库保守比对，高置信度簇直接命名为角色真名
+    voice_map: dict[str, tuple[str, float]] = {}
+    if known_voices:
+        from ..core import voices as voices_mod
+
+        by_lbl: dict[str, list[tuple[np.ndarray, float]]] = {}
+        for seg_i, lbl in assigned.items():
+            if seg_i not in embs:
+                continue
+            dur = min(8.0, max(0.25, float(segs[seg_i]["end"]) - float(segs[seg_i]["start"])))
+            by_lbl.setdefault(lbl, []).append((embs[seg_i], dur))
+        centroids: dict[str, np.ndarray] = {}
+        for lbl, pairs in by_lbl.items():
+            mat = np.stack([p[0] for p in pairs], axis=0)
+            w = np.asarray([p[1] for p in pairs], dtype=np.float32)[:, None]
+            m = (mat * w).sum(axis=0)
+            centroids[lbl] = (m / (float(np.linalg.norm(m)) + 1e-9)).astype(np.float32)
+        voice_map = voices_mod.match_centroids(centroids, known_voices)
+
     out = [dict(s) for s in segs]
     named_re = lambda spk: bool(spk) and not (spk.startswith("S") and spk[1:].isdigit())
     for i, lbl in assigned.items():
         # 已经由多模态精校/人工标出的具体角色名不被匿名编号覆盖
         if named_re((out[i].get("speaker") or "").strip()):
             continue
-        out[i]["speaker"] = lbl
+        out[i]["speaker"] = voice_map[lbl][0] if lbl in voice_map else lbl
 
     n_spks = len(set(assigned.values()))
     mode_lbl = "跨块声纹统一" if had_cloud else "离线声纹分离"
     log(f"说话人{mode_lbl}（CAM++）：覆盖 {len(assigned)}/{len(out)} 段，识别出 {n_spks} 位说话人")
+    if voice_map:
+        pairs_s = "、".join(
+            f"{lbl}→{name}({sim:.2f})"
+            for lbl, (name, sim) in sorted(voice_map.items(), key=lambda kv: int(kv[0][1:]) if kv[0][1:].isdigit() else 999)
+        )
+        log(f"作品声纹库自动认人：匹配 {len(voice_map)}/{n_spks} 位角色（{pairs_s}）")
     return out

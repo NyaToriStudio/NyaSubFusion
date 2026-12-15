@@ -60,6 +60,12 @@ def _fields(cues, fields):
         for k in ("start", "end", "type", "review", "parts", "rect", "show_orig", "pos", "near", "vertical", "align", "text_align", "layout", "sources", "style_override") + tuple(SEG_KEYS):
             if k in e:
                 c[k] = e[k]
+        if "speaker" in e:
+            spk = str(e["speaker"] or "").strip()
+            if spk:
+                c["speaker"] = spk
+            else:
+                c.pop("speaker", None)
         if not e.get("_bulk_shifted"):
             ms = bool(c.get("manual_start"))
             me = bool(c.get("manual_end"))
@@ -158,6 +164,10 @@ def _merge(cues, op):
     head["sources"] = [s for c in group for s in c.get("sources", [])]
     head["flags"] = sorted({f for c in group for f in c.get("flags", [])})
     head["onscreen"] = any(c.get("onscreen") for c in group)
+    if not (head.get("speaker") or "").strip():
+        spk = next((c.get("speaker") for c in group if (c.get("speaker") or "").strip()), None)
+        if spk:
+            head["speaker"] = spk
     # 合并多条带画面框的说明字幕时，同步将 rect 合并为外接并集框，避免只保留第一条的框导致定位偏移
     rects = [c["rect"] for c in group if isinstance(c.get("rect"), (list, tuple)) and len(c["rect"]) == 4]
     if len(rects) >= 2:
@@ -356,6 +366,7 @@ def piece_isolate_ops(cue, seg):
 FIELD_LBL = {"orig": "原文", "tr": "译文", "start": "时间", "end": "时间", "parts": "分段时间", "type": "类型",
              "review": "审校状态", "delete": "删除", "rect": "位置", "near": "位置", "show_orig": "原文显示", "vertical": "排布方向",
              "align": "画面位置", "text_align": "文字对齐", "pos": "位置", "layout": "版式", "style_override": "单条样式",
+             "speaker": "说话人",
              "parts_type": "分段类型", "parts_show": "分段原文显示", "parts_layout": "分段版式", "sources": "关联的来源"}
 OP_LBL = {"split": "拆分", "merge": "合并", "insert": "插入"}
 SRC_LBL = {"o": "画面字", "c": "字幕轨", "a": "语音"}  # 来源 id 的开头

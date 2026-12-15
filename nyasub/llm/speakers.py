@@ -141,20 +141,24 @@ def attribute_speakers(
         profile_lines.append(f"- {spk}（共 {len(items)} 句，首现 {fmt_time(items[0]['start'])}）：{samples}")
     parts.append("【各说话人编号代表台词】\n" + "\n".join(profile_lines))
 
-    # 摘取一段换人最密集的连续对话（最多 40 句），最利于大模型从互相称呼判断谁是谁
-    labeled = [s for s in segs if (s.get("speaker") or "").strip() in cands]
+    # 摘取一段换人最密集的连续对话（最多 40 句），保留已具名角色（如跨集声纹已认出的主角）作为呼称锚点
+    labeled = [s for s in segs if (s.get("speaker") or "").strip()]
     if len(labeled) >= 4:
         win_n = min(40, len(labeled))
         best_i, best_switches = 0, -1
         for i in range(0, len(labeled) - win_n + 1):
-            sw = sum(1 for k in range(i + 1, i + win_n) if labeled[k]["speaker"] != labeled[k - 1]["speaker"])
+            window = labeled[i:i + win_n]
+            if not any((x.get("speaker") or "").strip() in cands for x in window):
+                continue
+            sw = sum(1 for k in range(1, win_n) if window[k]["speaker"] != window[k - 1]["speaker"])
             if sw > best_switches:
                 best_switches, best_i = sw, i
-        excerpt = "\n".join(
-            f"{fmt_time(s['start'])} [{s['speaker']}] {s['text'][:60]}"
-            for s in labeled[best_i:best_i + win_n]
-        )
-        parts.append("【连续对话摘录（用于结合呼称推断身份）】\n" + excerpt)
+        if best_switches >= 0:
+            excerpt = "\n".join(
+                f"{fmt_time(s['start'])} [{s['speaker']}] {s['text'][:60]}"
+                for s in labeled[best_i:best_i + win_n]
+            )
+            parts.append("【连续对话摘录（用于结合呼称推断身份）】\n" + excerpt)
 
     prompt = "\n\n".join(parts) + "\n\n请按要求输出 JSON。"
     try:

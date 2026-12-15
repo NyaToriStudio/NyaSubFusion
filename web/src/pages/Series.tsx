@@ -5,12 +5,12 @@ import { Modal } from "../components/Modal";
 import { SongLookupPanel } from "../components/SongLookupModal";
 import { TemplateEditor } from "../components/TemplateEditor";
 import { useStore } from "../store";
-import type { SeriesDoc, SongItem, TauriGlobal } from "../types";
+import type { SeriesDoc, SongItem, TauriGlobal, VoiceSummary } from "../types";
 import { useOpenVideo } from "./Library";
 import { SeriesNotes } from "./Notes";
-import { briefError, STAGE_LBL } from "../util";
+import { briefError, spkColor, STAGE_LBL } from "../util";
 
-export type SeriesTab = "eps" | "settings" | "notes" | "songs";
+export type SeriesTab = "eps" | "settings" | "notes" | "songs" | "voices";
 
 function SeriesSongsPanel({ name }: { name: string }) {
   const s = useStore();
@@ -108,6 +108,103 @@ function SeriesSongsPanel({ name }: { name: string }) {
   );
 }
 
+function SeriesVoicesPanel({ name }: { name: string }) {
+  const s = useStore();
+  const [voices, setVoices] = useState<VoiceSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [editingName, setEditingName] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const load = () => {
+    setLoading(true);
+    api.seriesVoices(name)
+      .then((r) => setVoices(r.voices ?? []))
+      .catch((e) => s.setError((e as Error).message))
+      .finally(() => setLoading(false));
+  };
+  useEffect(() => { load(); }, [name]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const commitRename = async (oldName: string) => {
+    const next = draftName.trim();
+    setEditingName(null);
+    if (!next || next === oldName) return;
+    setBusy(true);
+    try {
+      const existed = voices.some((v) => v.name === next);
+      const r = await api.renameSeriesVoice(name, oldName, next);
+      setVoices(r.voices ?? []);
+      s.toast(existed ? `已将「${oldName}」声纹合并至「${next}」` : `已将声纹「${oldName}」改名为「${next}」`);
+    } catch (e) {
+      s.setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (voiceName: string) => {
+    if (!confirm(`确认从作品声纹库中移除「${voiceName}」？后续剧集将不再自动匹配此角色声纹。`)) return;
+    setBusy(true);
+    try {
+      const r = await api.deleteSeriesVoice(name, voiceName);
+      setVoices(r.voices ?? []);
+      s.toast(`已移除角色声纹「${voiceName}」`);
+    } catch (e) {
+      s.setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="card">
+      <div className="row" style={{ marginBottom: 8 }}>
+        <b>角色声纹库（跨集自动认人 · CAM++ 512 维声纹）</b>
+        <span className="hint">开启声纹分离（CAM++）时，后续剧集会自动将说话人簇与此处已录入角色声纹匹配并直接标出角色名</span>
+      </div>
+      {loading ? <div className="dim">加载中…</div> : voices.length === 0 ? (
+        <div className="dim" style={{ lineHeight: 1.7 }}>
+          还没有录入角色声纹。<br />
+          打开任意一集的「审校」页，点击字幕里的说话人标签（如 <code>S1</code>），改名为角色真名并勾选「同时录入作品声纹库」即可沉淀到这里；多次从不同剧集录入同一角色会自动按时长加权融合，越用越准。
+        </div>
+      ) : (
+        <table className="tb">
+          <thead><tr><th>角色</th><th>样本数</th><th>累计有效时长</th><th>来源剧集</th><th>更新时间</th><th /></tr></thead>
+          <tbody>
+            {voices.map((v) => (
+              <tr key={v.name}>
+                <td>
+                  {editingName === v.name ? (
+                    <div className="row" style={{ gap: 6 }}>
+                      <input className="inp" autoFocus style={{ maxWidth: 180 }} value={draftName}
+                             onChange={(e) => setDraftName(e.target.value)}
+                             onKeyDown={(e) => { if (e.key === "Enter") void commitRename(v.name); if (e.key === "Escape") setEditingName(null); }} />
+                      <button className="btn sm pri" disabled={busy || !draftName.trim()} onClick={() => void commitRename(v.name)}>保存</button>
+                      <button className="btn sm ghost" onClick={() => setEditingName(null)}>取消</button>
+                    </div>
+                  ) : (
+                    <span className="row" style={{ gap: 6 }}>
+                      <b className="spk-tag" style={{ background: spkColor(v.name), fontSize: 11.5, padding: "1px 6px", lineHeight: "18px" }}>{v.name}</b>
+                    </span>
+                  )}
+                </td>
+                <td>{v.samples} 句</td>
+                <td>{v.duration.toFixed(1)}s</td>
+                <td><span className="dim">{v.source || "—"}</span></td>
+                <td><span className="dim">{v.updated ? new Date(v.updated * 1000).toLocaleString() : "—"}</span></td>
+                <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                  <button className="btn sm" disabled={busy} onClick={() => { setEditingName(v.name); setDraftName(v.name); }}>重命名 / 合并</button>{" "}
+                  <button className="btn sm ghost" disabled={busy} onClick={() => void remove(v.name)}>删除</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  );
+}
+
 export function ImportSeriesModal({ defaultName = "", onClose, onDone }: {
   defaultName?: string; onClose: () => void; onDone: (name: string) => void;
 }) {
@@ -156,8 +253,8 @@ export function ImportSeriesModal({ defaultName = "", onClose, onDone }: {
       </div>
       <div className="hint" style={{ marginBottom: 12 }}>
         {mode === "merge"
-          ? "默认设置（含版式与样式）更新为作品包里的版本（旧配置自动备份），术语表、读音词典和歌曲库与本机已有条目按词条合并。"
-          : "用作品包里的默认设置、术语表、读音词典和歌曲库完全覆盖本机同名作品（旧配置仍会自动备份）。"}
+          ? "默认设置（含版式与样式）更新为作品包里的版本（旧配置自动备份），术语表、读音词典、歌曲库和角色声纹库与本机已有条目按项合并。"
+          : "用作品包里的默认设置、术语表、读音词典、歌曲库和角色声纹库完全覆盖本机同名作品（旧配置仍会自动备份）。"}
       </div>
       <div className="row" style={{ justifyContent: "flex-end" }}>
         <button className="btn" onClick={onClose}>取消</button>
@@ -224,7 +321,7 @@ export function SeriesPage({ name, tab, setTab, onOpened, onRenamed }: {
         {doc && <span className="chip">{doc.episodes.length} 集</span>}
         {doc && (doc.has_settings ? <span className="chip tpl">有默认设置</span> : <span className="chip">还没有默认设置</span>)}
         <span className="sp" />
-        <button className="btn" title="打包导出默认设置（含样式/版式）、术语表、读音词典与歌曲库，供其他电脑导入" onClick={exportBundle}>导出作品包</button>
+        <button className="btn" title="打包导出默认设置（含样式/版式）、术语表、读音词典、歌曲库与角色声纹库，供其他电脑导入" onClick={exportBundle}>导出作品包</button>
         <button className="btn" title="从其他电脑导出的 .nyaseries.zip 合并或更新本作品" onClick={() => setImporting(true)}>导入更新…</button>
         <button className="btn" onClick={() => setRenaming(name)}>重命名</button>
         <button className="btn pri" disabled={ov.busy} onClick={() => ov.pick(name)}>＋ 加一集</button>
@@ -239,6 +336,7 @@ export function SeriesPage({ name, tab, setTab, onOpened, onRenamed }: {
         <button className={tab === "settings" ? "on" : ""} onClick={() => setTab("settings")}>默认设置</button>
         <button className={tab === "notes" ? "on" : ""} onClick={() => setTab("notes")}>节目说明与术语</button>
         <button className={tab === "songs" ? "on" : ""} onClick={() => setTab("songs")}>歌曲库</button>
+        <button className={tab === "voices" ? "on" : ""} onClick={() => setTab("voices")}>声纹库</button>
       </div>
       {tab === "eps" && (!doc ? <div className="empty">加载中…</div> : (
         <div className="card">
@@ -269,6 +367,7 @@ export function SeriesPage({ name, tab, setTab, onOpened, onRenamed }: {
       {tab === "settings" && <TemplateEditor key={name} target={{ kind: "series", id: name }} embedded />}
       {tab === "notes" && <SeriesNotes name={name} />}
       {tab === "songs" && <SeriesSongsPanel name={name} />}
+      {tab === "voices" && <SeriesVoicesPanel name={name} />}
       {ov.ui}
     </div></div>
   );

@@ -19,16 +19,10 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { Candidate, Cue, FusedItem } from "../types";
 import { useStore } from "../store";
-import { fmt, fmtHms } from "../util";
+import { fmt, fmtHms, spkColor } from "../util";
 
 type WaveMode = "wave" | "vocal" | "spec";
 const WV_KEY = "nyasub.tl.wv";
-const SPK_COLORS = ["#1e4f7a", "#6e2c6b", "#1e664b", "#8a4b14", "#5c337a", "#1f5f6b", "#7a2c3b", "#4e5d1f"];
-function spkColor(name: string): string {
-  let h = 0;
-  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
-  return SPK_COLORS[h % SPK_COLORS.length];
-}
 // 256 级频谱热力图色表：深蓝底 → 青蓝 → 琥珀金 → 暖白（语音基频与泛音一目了然）
 const SPEC_LUT = (() => {
   const stops: [number, number, number, number][] = [

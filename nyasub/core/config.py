@@ -80,6 +80,7 @@ class AsrCfg(_M):
     keep_fillers: bool = False               # 是否逐字保留无语义语气词/尖叫/句首惊呼（默认关：按影视字幕习惯省略，强制对齐直接卡正文开口）
     api_refine: bool = False                 # 转写完成后用多模态大模型（如 Gemini）对照原声做锚点精校（修错字/专名/幻觉并补窗口漏句）
     gap_recall: bool = False                 # 扫描人声轨未被字幕覆盖的能量空窗（哭喊/低语/歌曲/漏句），送多模态补听并本机卡拍
+    gap_recall_vad: bool = True              # 空窗召回叠加 Silero VAD 二次门控（过滤小提琴/吉他/萨克斯等纯器乐独奏，保留哭喊与歌声）
     refine_provider: str = ""                # 多模态精校 / 漏句召回接口（空 = 自动按 听音接口 → 识别接口 → 翻译接口）
     refine_model: str = ""                   # 多模态精校 / 漏句召回模型（空 = 自动按 接口听音模型 / 默认模型）
     diarize: Literal["off", "auto", "on"] = "off"  # 离线 ONNX 声纹说话人分离（WeSpeaker CAM++ LM，约 29 MB）：补全全集说话人编号，或将云端切片说话人跨块统一

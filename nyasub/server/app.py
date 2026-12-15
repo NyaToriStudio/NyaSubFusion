@@ -670,6 +670,43 @@ def create_app(token: str | None = None) -> FastAPI:
         hub.start("_components", lambda: components.install(name, body.get("index")))
         return {"started": True}
 
+    @app.get("/api/models/local")
+    def get_local_models():
+        """检查全部本机 ONNX / MLX AI 模型的缓存状态与磁盘占用（零网络请求）。"""
+        from .. import local_models
+
+        eff, _ = config_mod.load(None)
+        return {"models": local_models.status(download_root=eff.asr.download_root), "job": hub.status("_models")}
+
+    @app.post("/api/models/local/{model_id}/download")
+    def download_local_model(model_id: str):
+        """后台预下载指定本机 AI 模型；进度通过 /ws/projects/_models 推送。"""
+        from .. import local_models
+
+        try:
+            local_models._find_spec(model_id)
+        except ValueError as e:
+            raise HTTPException(404, str(e)) from e
+        eff, _ = config_mod.load(None)
+        hub.start(
+            "_models",
+            lambda: local_models.download_model(
+                model_id, hf_endpoint=eff.asr.hf_endpoint, download_root=eff.asr.download_root,
+            ),
+        )
+        return {"started": True}
+
+    @app.delete("/api/models/local/{model_id}")
+    def delete_local_model(model_id: str):
+        from .. import local_models
+
+        eff, _ = config_mod.load(None)
+        try:
+            models_list = local_models.remove_model(model_id, download_root=eff.asr.download_root)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return {"models": models_list, "job": hub.status("_models")}
+
     @app.get("/api/asr_models")
     def asr_models():
         from ..sources.asr_models import catalog
@@ -1186,6 +1223,36 @@ def create_app(token: str | None = None) -> FastAPI:
             raise HTTPException(400, str(e)) from e
         return {"series": name, "song": saved, "songs": songs_mod.load_songs(config_mod.series_dir(name))}
 
+    @app.get("/api/series/{name}/voices")
+    def get_series_voices(name: str):
+        from ..core import voices as voices_mod
+
+        vs = voices_mod.load_voices(config_mod.series_dir(name))
+        return {"series": name, "voices": voices_mod.summarize_voices(vs)}
+
+    @app.patch("/api/series/{name}/voices/{voice_name}")
+    def rename_series_voice(name: str, voice_name: str, body: dict = Body(...)):
+        """重命名作品声纹库里的角色（目标名已存在时自动加权合并两条声纹）。"""
+        from ..core import voices as voices_mod
+
+        new_name = str(body.get("new_name") or "").strip()
+        if not new_name:
+            raise HTTPException(400, "新角色名不能为空")
+        try:
+            vs = voices_mod.rename_voice(config_mod.series_dir(name), voice_name, new_name)
+        except KeyError as e:
+            raise HTTPException(404, str(e)) from e
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from e
+        return {"series": name, "voices": voices_mod.summarize_voices(vs)}
+
+    @app.delete("/api/series/{name}/voices/{voice_name}")
+    def delete_series_voice(name: str, voice_name: str):
+        from ..core import voices as voices_mod
+
+        vs = voices_mod.delete_voice(config_mod.series_dir(name), voice_name)
+        return {"series": name, "voices": voices_mod.summarize_voices(vs)}
+
     @app.post("/api/songs/lookup")
     def lookup_songs(body: dict = Body(default={})):
         """统一查词原语（阶段 1~3，支持 custom_query 二次全文搜）：返回候选列表供用户点选，不落盘。"""
@@ -1288,7 +1355,7 @@ def create_app(token: str | None = None) -> FastAPI:
                                           for e in body[k] if (e.get("src") or "").strip() and (e.get("reading") or "").strip()]})
         return series_readings(name)
 
-    _SERIES_BUNDLE_FILES = ("series.toml", "glossary.json", "readings.json", "songs.json")
+    _SERIES_BUNDLE_FILES = ("series.toml", "glossary.json", "readings.json", "songs.json", "voices.json")
 
     def _build_series_zip(name: str) -> tuple[bytes, str, list[str]]:
         import io
@@ -1366,7 +1433,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
             sdir = config_mod.series_dir(target)
             sdir.mkdir(parents=True, exist_ok=True)
-            stats = {"name": target, "mode": mode, "files": [], "terms": 0, "readings": 0, "songs": 0}
+            stats = {"name": target, "mode": mode, "files": [], "terms": 0, "readings": 0, "songs": 0, "voices": 0}
 
             if "series.toml" in names:
                 toml_bytes = zf.read("series.toml")
@@ -1437,6 +1504,23 @@ def create_app(token: str | None = None) -> FastAPI:
                     save_json(sf_s, inc)
                     stats["songs"] = len(inc_songs)
                 stats["files"].append("songs.json")
+
+            if "voices.json" in names:
+                from ..core import voices as voices_mod
+
+                vf = sdir / "voices.json"
+                inc = json.loads(zf.read("voices.json").decode("utf-8"))
+                inc_voices = inc.get("voices") if isinstance(inc, dict) else (inc if isinstance(inc, list) else [])
+                if mode == "merge" and vf.is_file():
+                    cur_v = {v["name"]: v for v in voices_mod.load_voices(sdir)}
+                    for item in inc_voices or []:
+                        if isinstance(item, dict) and (item.get("name") or "").strip():
+                            cur_v[str(item["name"]).strip()] = item
+                    saved_v = voices_mod.save_voices(sdir, list(cur_v.values()))
+                else:
+                    saved_v = voices_mod.save_voices(sdir, list(inc_voices or []))
+                stats["voices"] = len(saved_v)
+                stats["files"].append("voices.json")
 
         return stats
 
@@ -1703,15 +1787,101 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post("/api/projects/{pid}/cues/batch")
     def batch_edit_cues(pid: str, body: dict = Body(...)):
-        """批量修改多条字幕的排版/属性（位置对齐、排布方向、类型等），算一步撤销。"""
+        """批量修改多条字幕的排版/属性（位置对齐、排布方向、类型、说话人等），算一步撤销。"""
         ids = list(body.get("ids") or [])
         raw = body.get("fields") or {}
-        allowed = {k: v for k, v in raw.items() if k in ("align", "text_align", "pos", "vertical", "type", "show_orig", "review")}
+        allowed = {k: v for k, v in raw.items() if k in ("align", "text_align", "pos", "vertical", "type", "show_orig", "review", "speaker")}
         if not ids or not allowed:
             raise HTTPException(400, "要给 ids 和 fields")
         _, proj = project_paths(pid)
         EditStore(proj).set_many(ids, allowed)
         return _edit_result(pid)
+
+    def _enroll_speaker_from_project(run, cues, speaker_label: str, voice_name: str = "", mode: str = "merge") -> dict:
+        """从当前集台词中提取指定说话人的 CAM++ 声纹并写入所属作品声纹库。"""
+        from ..core import voices as voices_mod
+        from ..sources import diarize as diarize_mod
+
+        series_name = (run.cfg.project.series or "").strip()
+        if not series_name:
+            raise HTTPException(400, "当前剧集未归属任何作品，无法保存到作品声纹库（请先在「处理 › 语言与作品」设置所属作品）")
+        target_voice = (voice_name or speaker_label or "").strip()
+        if not target_voice:
+            raise HTTPException(400, "角色名不能为空")
+        vocals_p = run.proj.media("vocals.wav")
+        audio_p = run.proj.media("audio.wav")
+        wav_path = vocals_p if vocals_p.exists() else audio_p
+        if not wav_path.exists():
+            raise HTTPException(400, "找不到本集音频文件（media/audio.wav），请先运行音频提取")
+        info = run.results.get("probe") or load_json(run.proj.stage("probe.json"), {}) or {}
+        offset = float(info.get("audio_offset") or 0.0)
+        try:
+            ctr, samples, dur = diarize_mod.extract_speaker_centroid(
+                wav_path, cues, speaker_label, c=run.cfg.asr.model_dump(), offset=offset,
+            )
+            sdir = config_mod.series_dir(series_name)
+            saved = voices_mod.upsert_voice(
+                sdir, target_voice, ctr,
+                samples=samples, duration=dur, source=run.proj.stem, mode=mode,
+            )
+            all_vs = voices_mod.load_voices(sdir)
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(400, str(e)) from e
+        return {
+            "series": series_name,
+            "voice": voices_mod.summarize_voices([saved])[0],
+            "voices": voices_mod.summarize_voices(all_vs),
+        }
+
+    @app.post("/api/projects/{pid}/speakers/rename")
+    def rename_project_speaker(pid: str, body: dict = Body(...)):
+        """修改单条或批量重命名/合并同类说话人标签（算一步撤销），并可选同步录入所属作品声纹库。"""
+        scope = body.get("scope") if body.get("scope") in ("single", "all") else "all"
+        cid = str(body.get("cid") or "").strip()
+        old_spk = str(body.get("old_speaker") or "").strip()
+        new_raw = body.get("new_speaker")
+        new_spk = str(new_raw).strip()[:32] if new_raw is not None else ""
+        enroll = bool(body.get("enroll_series", False))
+
+        _, proj = project_paths(pid)
+        with _edit_lock(pid):
+            run, cues = _current_cues(pid)
+            if scope == "single":
+                if not cid:
+                    raise HTTPException(400, "单条修改需要提供 cid")
+                target_ids = [cid]
+            else:
+                if not old_spk:
+                    raise HTTPException(400, "批量重命名需要提供原说话人标签 old_speaker")
+                target_ids = [c["id"] for c in cues if (c.get("speaker") or "").strip() == old_spk]
+                if not target_ids:
+                    raise HTTPException(400, f"本集没有标为「{old_spk}」的字幕")
+            EditStore(proj).set_many(target_ids, {"speaker": new_spk or None})
+            res = _edit_result(pid, cid if scope == "single" else None)
+
+            enrolled = None
+            enroll_error = None
+            if enroll and new_spk:
+                try:
+                    run2, cues2 = _current_cues(pid)
+                    enrolled = _enroll_speaker_from_project(run2, cues2, new_spk, voice_name=new_spk, mode="merge")
+                except HTTPException as e:
+                    enroll_error = str(e.detail)
+                except Exception as e:
+                    enroll_error = str(e)
+            return {**res, "changed": len(target_ids), "enrolled": enrolled, "enroll_error": enroll_error}
+
+    @app.post("/api/projects/{pid}/speakers/enroll")
+    def enroll_project_speaker(pid: str, body: dict = Body(...)):
+        """将当前集某个已确认说话人的 CAM++ 声纹录入所属作品声纹库（供后续剧集自动认人）。"""
+        speaker = str(body.get("speaker") or "").strip()
+        voice_name = str(body.get("voice_name") or speaker).strip()
+        mode = body.get("mode") if body.get("mode") in ("merge", "replace") else "merge"
+        if not speaker:
+            raise HTTPException(400, "请指定要录入的说话人标签")
+        with _edit_lock(pid):
+            run, cues = _current_cues(pid)
+            return _enroll_speaker_from_project(run, cues, speaker, voice_name=voice_name, mode=mode)
 
     @app.post("/api/projects/{pid}/cues/shift")
     def shift_cues(pid: str, body: dict = Body(...)):

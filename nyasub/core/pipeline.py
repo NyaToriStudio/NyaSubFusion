@@ -228,11 +228,20 @@ class Run:
                 if self.cfg.asr.api_refine:
                     d["refine"] = {**base_ref, "v": REFINE_V, "align": [self.cfg.asr.align_engine, FORCED_ALIGN_V]}
                 if self.cfg.asr.gap_recall:
-                    d["gap_recall"] = {**base_ref, "v": RECALL_V, "align": [self.cfg.asr.align_engine, FORCED_ALIGN_V]}
+                    d["gap_recall"] = {
+                        **base_ref, "v": RECALL_V, "align": [self.cfg.asr.align_engine, FORCED_ALIGN_V],
+                        "vad": bool(self.cfg.asr.gap_recall_vad),
+                    }
             if self.cfg.asr.diarize != "off":
                 from ..sources.diarize import DIARIZE_V
 
                 d["diarize"] = [self.cfg.asr.diarize, DIARIZE_V]
+                if self.cfg.project.series:
+                    from . import voices as voices_mod
+
+                    v_dig = voices_mod.voices_digest(config_mod.series_dir(self.cfg.project.series))
+                    if v_dig:
+                        d["series_voices"] = v_dig
             if self.cfg.asr.speaker_names:
                 oep = self.cfg.endpoint("organize")
                 ctx_s = "\n\n".join(x for x in (self.cfg.project.context.strip(), self.cfg.project.synopsis.strip()) if x)
@@ -928,11 +937,19 @@ class Run:
             if len(kept) < before_f:
                 log(f"去掉 {before_f - len(kept)} 段精校/召回中不是{pack.name}的异常结果")
 
-        # 第四阶段（可选）：离线 ONNX 声纹说话人分离/跨块统一 + 纯文本 LLM 说话人角色名归属
+        # 第四阶段（可选）：离线 ONNX 声纹说话人分离/跨块统一（自动匹配作品声纹库）+ 纯文本 LLM 说话人角色名归属
         if c.diarize != "off" and kept:
             from ..sources import diarize
 
-            kept = diarize.diarize_segments(kept, str(self.proj / wav), c=c.model_dump(), offset=info.get("audio_offset", 0.0))
+            known_voices = None
+            if self.cfg.project.series:
+                from . import voices as voices_mod
+
+                known_voices = voices_mod.load_voices(config_mod.series_dir(self.cfg.project.series)) or None
+            kept = diarize.diarize_segments(
+                kept, str(self.proj / wav), c=c.model_dump(), offset=info.get("audio_offset", 0.0),
+                known_voices=known_voices,
+            )
         if c.speaker_names and kept and any((s.get("speaker") or "").strip() for s in kept):
             if self.cfg.endpoint_ready("organize"):
                 from ..llm.client import LLM

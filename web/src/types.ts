@@ -226,6 +226,34 @@ export interface Term {
 export interface Glossary { series: string; context: string; summary: string; path: string; episode: string; terms: Term[] }
 export interface Reading { lang: string; src: string; reading: string; proper?: boolean }
 
+export interface VoiceSummary {
+  name: string;
+  samples: number;
+  duration: number;
+  source: string;
+  updated: number;
+  dim: number;
+}
+
+export interface LocalModelItem {
+  id: string;
+  name: string;
+  category: string;
+  desc: string;
+  backend: string;
+  expected_mb: number;
+  installed: boolean;
+  bundled: boolean;
+  size_mb: number | null;
+  path: string;
+  removable: boolean;
+}
+
+export interface LocalModelsStatus {
+  models: LocalModelItem[];
+  job: Job | null;
+}
+
 export interface SongLine { orig: string; t?: number; tr?: Record<string, string> }
 export interface SongItem {
   id?: string; title: string; artist?: string; role?: string; source?: string;

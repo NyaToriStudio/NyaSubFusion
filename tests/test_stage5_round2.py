@@ -1,0 +1,415 @@
+"""第二轮高价值功能回归测试：
+1. 人声空窗召回叠加 Silero VAD ONNX（约 1.2 MB）二次门控（真实 ONNX 推理 + 器乐过滤 + 哭喊/歌唱兜底 + 配置指纹）；
+2. 作品级跨集声纹库（series/voices.json）：增删改并、质心提取、跨集保守自动认人、LLM 呼称锚点、管线指纹、.nyaseries.zip 打包导入导出；
+3. 审校页说话人单改/批量改名/一键合并/清除/撤销/重译 rebase + 一键录入作品声纹库；
+4. 本地 AI 模型统一状态扫描、后台预下载与缓存清理接口（纯 ONNX/MLX，零 PyTorch）。
+"""
+import base64
+import json
+import wave
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from nyasub import env, local_models, secrets
+from nyasub.core import config, edits, pipeline, rebase, voices
+from nyasub.llm import speakers as llm_speakers
+from nyasub.server.app import create_app
+from nyasub.sources import asr_api, asr_refine, diarize, vad, vocals
+
+SR = 16000
+
+
+def _write_wav(path, samples: np.ndarray, sr: int = SR):
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes((np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16).tobytes())
+    return path
+
+
+def _make_vad_test_wav(path, duration=18.0):
+    """构造含三段语音带能量的音频：
+    - [1.0, 3.0]: 已覆盖台词
+    - [5.0, 6.5]: 纯小提琴式颤音谐波（语音带能量强，但 Silero VAD 极低）
+    - [9.0, 10.5]: 声门脉冲共振峰调制（类人声）
+    - [13.0, 14.0]: 强能量长持续喊叫/歌唱
+    """
+    t = np.arange(int(SR * duration), dtype=np.float32) / SR
+    x = np.random.default_rng(7).normal(0, 0.0004, len(t)).astype(np.float32)
+
+    def add_seg(a, b, sig):
+        ia, ib = int(a * SR), int(b * SR)
+        x[ia:ib] += sig[: ib - ia]
+
+    # 已覆盖段
+    t1 = t[: int(2.0 * SR)]
+    add_seg(1.0, 3.0, 0.16 * (np.sin(2 * np.pi * 450 * t1) + np.sin(2 * np.pi * 1200 * t1)) / 2)
+
+    # 纯器乐颤音（小提琴模拟）
+    t2 = t[: int(1.5 * SR)]
+    ph = 2 * np.pi * 440 * t2 + 2.0 * np.sin(2 * np.pi * 5 * t2)
+    add_seg(5.0, 6.5, 0.18 * (np.sin(ph) + 0.5 * np.sin(2 * ph) + 0.3 * np.sin(3 * ph)))
+
+    # 类人声脉冲调制
+    t3 = t[: int(1.5 * SR)]
+    env_p = (np.sin(2 * np.pi * 3.5 * t3) > 0).astype(np.float32)
+    f0 = 180.0 + 40.0 * np.sin(2 * np.pi * 2.0 * t3)
+    p0 = np.cumsum(2 * np.pi * f0 / SR)
+    add_seg(9.0, 10.5, 0.25 * env_p * (np.sin(p0) + 0.8 * np.sin(3 * p0) + 0.6 * np.sin(5 * p0) + 0.4 * np.sin(8 * p0)))
+
+    # 强能量持续段
+    t4 = t[: int(1.0 * SR)]
+    add_seg(13.0, 14.0, 0.26 * (np.sin(2 * np.pi * 580 * t4) + np.sin(2 * np.pi * 1450 * t4)) / 2)
+    return _write_wav(path, x)
+
+
+# ─────────────────────────── 1. Silero VAD 二次门控 ───────────────────────────
+
+
+def test_silero_vad_bundled_real_inference_and_gap_gating(tmp_path, monkeypatch):
+    """验证真实内置 silero_vad_v6.onnx 推理 + 器乐过滤 + 强哭喊/歌唱兜底 + 离线容错。"""
+    info = vad.model_info()
+    assert info["installed"] is True and info["bundled"] is True and info["size_bytes"] > 500_000
+
+    wav = _make_vad_test_wav(tmp_path / "vocals.wav")
+    segs = [{"id": "a1", "start": 1.0, "end": 3.0, "text": "覆盖台词"}]
+
+    # 真实 Silero VAD 推理：小提琴颤音 [5.0, 6.5] 得分应远低于 0.20，类人声 [9.0, 10.5] 应明显更高
+    probs, hop_s = vad.speech_probs_wav(wav)
+    assert len(probs) > 400 and hop_s == pytest.approx(0.032, abs=1e-4)
+    v_violin, _ = vad.window_speech_score(probs, hop_s, 5.0, 6.5)
+    v_speech, _ = vad.window_speech_score(probs, hop_s, 9.0, 10.5)
+    assert v_violin < 0.12 and v_speech > v_violin
+
+    # 关闭 VAD 时三处未覆盖能量区均被检出
+    wins_raw = asr_refine.detect_vocal_gaps(segs, str(wav), vad_gate=False)
+    all_gaps_raw = [g for w in wins_raw for g in w["gaps"]]
+    assert len(all_gaps_raw) == 3
+
+    # 模拟明确概率分布，精确校验三类行为：
+    # [5.0, 6.5] 纯器乐 prob=0.04 -> 过滤；
+    # [9.0, 10.5] 真台词 prob=0.68 -> 保留；
+    # [13.0, 14.0] 强能量歌唱/哭喊 prob=0.14（>=0.12 且高响度+持续>=0.55s）-> 兜底保留！
+    fake_probs = np.full(int(18.0 / 0.032) + 10, 0.01, dtype=np.float32)
+    fake_probs[int(5.0 / 0.032): int(6.5 / 0.032)] = 0.04
+    fake_probs[int(9.0 / 0.032): int(10.5 / 0.032)] = 0.68
+    fake_probs[int(13.0 / 0.032): int(14.0 / 0.032)] = 0.14
+    monkeypatch.setattr(vad, "speech_probs_wav", lambda p, c=None: (fake_probs, 0.032))
+
+    wins_vad = asr_refine.detect_vocal_gaps(segs, str(wav), vad_gate=True)
+    all_gaps_vad = [g for w in wins_vad for g in w["gaps"]]
+    assert len(all_gaps_vad) == 2
+    assert all(g[0] > 8.5 for g in all_gaps_vad)  # 5.0-6.5 纯器乐被干净过滤
+    assert any(w.get("vad_max", 0) >= 0.65 for w in wins_vad)
+
+    # 容错：VAD 不可用返回空数组时，自动回退纯 STFT 不丢空窗
+    monkeypatch.setattr(vad, "speech_probs_wav", lambda p, c=None: (np.zeros(0, dtype=np.float32), 0.032))
+    wins_fb = asr_refine.detect_vocal_gaps(segs, str(wav), vad_gate=True)
+    assert len([g for w in wins_fb for g in w["gaps"]]) == 3
+
+
+def test_gap_recall_vad_config_and_fingerprint(sample, tmp_path, monkeypatch):
+    monkeypatch.setenv("NYASUB_HOME", str(tmp_path / "home"))
+    env._cache = None
+    secrets.set("or", "sk-test")
+    providers = [{"name": "or", "base_url": "https://openrouter.ai/api/v1", "model": "google/gemini-2.5-flash"}]
+
+    cfg_default = config.load(None, None, {"project": {"source": "ja"}, "asr": {"separate": "off"}})[0]
+    assert cfg_default.asr.gap_recall_vad is True
+    assert pipeline.Run(sample, cfg_default, pipeline.Options())._extra("asr") is None
+
+    cfg_on = config.load(None, None, {
+        "llm": {"providers": providers, "translate": "or"},
+        "asr": {"backend": "api", "separate": "off", "gap_recall": True, "gap_recall_vad": True},
+    })[0]
+    cfg_off = config.load(None, None, {
+        "llm": {"providers": providers, "translate": "or"},
+        "asr": {"backend": "api", "separate": "off", "gap_recall": True, "gap_recall_vad": False},
+    })[0]
+    fp_on = pipeline.Run(sample, cfg_on, pipeline.Options())._extra("asr")
+    fp_off = pipeline.Run(sample, cfg_off, pipeline.Options())._extra("asr")
+    assert fp_on["gap_recall"]["vad"] is True and fp_off["gap_recall"]["vad"] is False
+    assert fp_on != fp_off
+
+
+# ─────────────────────────── 2. 作品级跨集声纹库与自动认人 ───────────────────────────
+
+
+def _unit_vec(seed: int) -> np.ndarray:
+    v = np.random.default_rng(seed).normal(0, 1, 512).astype(np.float32)
+    return v / np.linalg.norm(v)
+
+
+def test_voices_store_upsert_merge_rename_delete_and_matching(tmp_path):
+    sdir = tmp_path / "series_demo"
+    assert voices.load_voices(sdir) == []
+    assert voices.voices_digest(sdir) is None
+
+    v_a = _unit_vec(101)
+    v_b = _unit_vec(202)
+    v_c = _unit_vec(303)
+
+    saved_a = voices.upsert_voice(sdir, "犬塚信乃", v_a, samples=8, duration=16.0, source="ep01")
+    assert saved_a["name"] == "犬塚信乃" and saved_a["samples"] == 8 and saved_a["duration"] == 16.0
+    assert voices.voices_digest(sdir) is not None
+
+    # 再次从第 2 集录入同一角色应加权融合并合并来源
+    v_a2 = v_a + 0.05 * _unit_vec(105)
+    v_a2 = v_a2 / np.linalg.norm(v_a2)
+    merged_a = voices.upsert_voice(sdir, "犬塚信乃", v_a2, samples=6, duration=12.0, source="ep02", mode="merge")
+    assert merged_a["samples"] == 14 and merged_a["duration"] == 28.0 and "ep02" in merged_a["source"]
+
+    voices.upsert_voice(sdir, "犬川荘介", v_b, samples=5, duration=10.0, source="ep01")
+    voices.upsert_voice(sdir, "旧名", v_c, samples=2, duration=4.0, source="ep01")
+
+    # 重命名并碰撞合并
+    after_ren = voices.rename_voice(sdir, "旧名", "浜路")
+    assert {v["name"] for v in after_ren} == {"犬塚信乃", "犬川荘介", "浜路"}
+    after_del = voices.delete_voice(sdir, "浜路")
+    assert {v["name"] for v in after_del} == {"犬塚信乃", "犬川荘介"}
+
+    # 保守匹配：清晰命中 A/B；含糊混合向量（A+B）因 margin 不足拒收；陌生声音 C 因低于 min_sim 拒收
+    ambiguous = (v_a + v_b) / np.linalg.norm(v_a + v_b)
+    matched = voices.match_centroids(
+        {"S1": v_a, "S2": v_b, "S3": ambiguous, "S4": v_c},
+        voices.load_voices(sdir),
+    )
+    assert matched["S1"][0] == "犬塚信乃" and matched["S1"][1] > 0.95
+    assert matched["S2"][0] == "犬川荘介" and matched["S2"][1] > 0.95
+    assert "S3" not in matched and "S4" not in matched
+
+
+def test_diarize_extract_centroid_and_cross_episode_matching(tmp_path, monkeypatch):
+    """验证：
+    1) extract_speaker_centroid 自动剔除离群错标样本，算出干净质心；
+    2) diarize_segments(..., known_voices=...) 自动将跨集命中角色替换为真名，陌生人保留 S3；
+    3) attribute_speakers 在对话摘录中保留已具名主角，协助推断剩余匿名角色。"""
+    wav = _write_wav(tmp_path / "vocals.wav", np.zeros(SR * 30, dtype=np.float32))
+    v_shino = _unit_vec(11)
+    v_sosuke = _unit_vec(22)
+    v_stranger = _unit_vec(33)
+    rng = np.random.default_rng(99)
+
+    # 1) 质心提取：4 条正常信乃 + 1 条混入的陌生人噪声（应被离群剔除）
+    segs_ep1 = [
+        {"start": 1.0, "end": 2.5, "speaker": "犬塚信乃"},
+        {"start": 3.0, "end": 4.5, "speaker": "犬塚信乃"},
+        {"start": 5.0, "end": 6.5, "speaker": "犬塚信乃"},
+        {"start": 7.0, "end": 8.5, "speaker": "犬塚信乃"},
+        {"start": 9.0, "end": 10.5, "speaker": "犬塚信乃"},
+    ]
+    seq_ep1 = [v_shino, v_shino, v_shino, v_shino, v_stranger]
+    idx1 = {"i": 0}
+    monkeypatch.setattr(diarize, "_load_session", lambda c=None: object())
+    monkeypatch.setattr(diarize, "_extract_emb", lambda _s, _x: seq_ep1[idx1["i"]] if (idx1.__setitem__("i", idx1["i"] + 1) or True) else None)
+    # 用简洁闭包避免索引偏 1
+    it1 = iter(seq_ep1)
+    monkeypatch.setattr(diarize, "_extract_emb", lambda _s, _x: next(it1))
+
+    ctr, used_n, dur = diarize.extract_speaker_centroid(wav, segs_ep1, "犬塚信乃")
+    assert used_n == 4 and dur == pytest.approx(6.0, abs=0.1)
+    assert float(np.dot(ctr, v_shino)) > 0.99
+
+    # 2) 第 2 集声纹分离自动命中「犬塚信乃」，保留陌生人 S2
+    known = [{"name": "犬塚信乃", "embedding": ctr.tolist(), "samples": 4, "duration": 6.0}]
+    segs_ep2 = [
+        {"id": "a1", "start": 1.0, "end": 2.5, "text": "荘兄！"},
+        {"id": "a2", "start": 3.0, "end": 4.5, "text": "信乃、待って。"},
+        {"id": "a3", "start": 5.0, "end": 6.5, "text": "行くぞ！"},
+        {"id": "a4", "start": 7.0, "end": 8.5, "text": "落ち着いて。"},
+    ]
+    truth2 = [v_shino, v_sosuke, v_shino, v_sosuke]
+    it2 = iter([(v + rng.normal(0, 0.02, 512).astype(np.float32)) for v in truth2])
+    monkeypatch.setattr(diarize, "_extract_emb", lambda _s, _x: (lambda x: x / np.linalg.norm(x))(next(it2)))
+
+    out2 = diarize.diarize_segments(segs_ep2, wav, known_voices=known)
+    assert [s["speaker"] for s in out2] == ["犬塚信乃", "S2", "犬塚信乃", "S2"]
+
+    # 3) attribute_speakers 对话摘录应包含已具名的 [犬塚信乃]，仅针对 S2 推断
+    seen_prompts = []
+
+    class FakeLLM:
+        def chat_json(self, sys, usr):
+            seen_prompts.append(usr)
+            return {"mapping": {"S2": {"name": "犬川荘介", "confidence": "high", "reason": "与信乃互称"}}}
+
+    mapped = llm_speakers.attribute_speakers(FakeLLM(), out2, context="犬塚信乃与犬川荘介")
+    assert len(seen_prompts) == 1 and "[犬塚信乃]" in seen_prompts[0] and "[S2]" in seen_prompts[0]
+    assert mapped == {"S2": "犬川荘介"}
+    assert [s["speaker"] for s in out2] == ["犬塚信乃", "犬川荘介", "犬塚信乃", "犬川荘介"]
+
+
+def test_pipeline_passes_series_voices_and_fingerprint(sample, tmp_path, monkeypatch):
+    monkeypatch.setenv("NYASUB_HOME", str(tmp_path / "home"))
+    env._cache = None
+    secrets.set("oai", "sk-oai")
+    providers = [{"name": "oai", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"}]
+
+    cfg = config.load(None, None, {
+        "llm": {"providers": providers, "translate": "oai"},
+        "project": {"source": "ja", "series": "八犬传"},
+        "ocr": {"enabled": False},
+        "asr": {"backend": "api", "separate": "off", "diarize": "auto"},
+    })[0]
+    # 无声纹库时不应污染指纹
+    fp_empty = pipeline.Run(sample, cfg, pipeline.Options(until="asr"))._extra("asr")
+    assert fp_empty["diarize"] == ["auto", diarize.DIARIZE_V]
+    assert "series_voices" not in fp_empty
+
+    # 录入声纹后指纹带上 series_voices，且 _run_asr 将 known_voices 传给 diarize_segments
+    voices.upsert_voice(config.series_dir("八犬传"), "犬塚信乃", _unit_vec(7), samples=5, duration=10.0, source="ep01")
+    r = pipeline.Run(sample, cfg, pipeline.Options(until="asr"))
+    fp_with = r._extra("asr")
+    assert fp_with["diarize"] == ["auto", diarize.DIARIZE_V] and fp_with["series_voices"]
+
+    got_known = []
+    monkeypatch.setattr(asr_api, "transcribe", lambda *a, **kw: ([{"id": "a1", "start": 0.5, "end": 2.0, "text": "テスト"}], "ja"))
+
+    def fake_diarize(segs, wav, **kw):
+        got_known.append(kw.get("known_voices"))
+        return [dict(segs[0], speaker="犬塚信乃")]
+
+    monkeypatch.setattr(diarize, "diarize_segments", fake_diarize)
+    r.run()
+    assert len(got_known) == 1 and got_known[0][0]["name"] == "犬塚信乃"
+
+
+# ─────────────────────────── 3. 编辑器说话人编辑/合并/声纹录入 & 作品包 ───────────────────────────
+
+
+def test_edits_and_rebase_preserve_speaker():
+    base_cues = [
+        {"id": "q1", "start": 1.0, "end": 2.5, "type": "dialogue", "sources": ["a1"], "onscreen": False,
+         "orig": {"lang": "ja", "text": "おはよう"}, "tr": {"zh-Hans": {"text": "早上好"}}, "flags": [], "review": "todo", "speaker": "S1"},
+        {"id": "q2", "start": 3.0, "end": 4.5, "type": "dialogue", "sources": ["a2"], "onscreen": False,
+         "orig": {"lang": "ja", "text": "こんにちは"}, "tr": {"zh-Hans": {"text": "你好"}}, "flags": [], "review": "todo", "speaker": "S2"},
+    ]
+    ed = {"cues": {"q1": {"speaker": "犬塚信乃"}, "q2": {"speaker": None}}, "ops": []}
+    out = edits.apply(base_cues, ed, "ja")
+    assert out[0]["speaker"] == "犬塚信乃" and "speaker" not in out[1]
+
+    # 重译后编号改变（q1 -> q9），rebase 应准确保留说话人修改
+    ed_with_anchor = {**ed, "anchors": {"q1": rebase.anchor(base_cues[0]), "q2": rebase.anchor(base_cues[1])}}
+    new_cues = [dict(base_cues[0], id="q9"), dict(base_cues[1], id="q10")]
+    rebased, moved, lost = rebase.rebase(ed_with_anchor, new_cues)
+    assert moved == 2 and not lost and rebased["cues"]["q9"]["speaker"] == "犬塚信乃"
+
+
+def test_server_speaker_rename_merge_enroll_and_series_bundle(tmp_path, monkeypatch):
+    """端到端 FastAPI 测试：
+    - 单改 / 批量改名合并 / 撤销（Ctrl+Z）；
+    - 一键录入作品声纹库 & 作品声纹列表/改名/删除；
+    - .nyaseries.zip 导出与导入（含 voices.json）。"""
+    monkeypatch.setenv("NYASUB_HOME", str(tmp_path / "home"))
+    env._cache = None
+
+    video = tmp_path / "ep01.mp4"
+    video.write_bytes(b"fake")
+    proj = tmp_path / "ep01.nyasub"
+    (proj / "stages").mkdir(parents=True)
+    (proj / "media").mkdir(parents=True)
+    (proj / "project.toml").write_text('version = 4\n[project]\nsource = "ja"\ntargets = ["zh-Hans"]\nseries = "八犬传"\n', encoding="utf-8")
+    _write_wav(proj / "media" / "vocals.wav", np.zeros(SR * 10, dtype=np.float32))
+    (proj / "stages" / "probe.json").write_text(json.dumps({"duration": 10.0, "has_audio": True, "video": {"width": 1920, "height": 1080, "aspect": 16 / 9}}), encoding="utf-8")
+    tr_cues = [
+        {"id": "q1", "start": 1.0, "end": 2.5, "type": "dialogue", "sources": ["a1"], "onscreen": False,
+         "orig": {"lang": "ja", "text": "行くぞ"}, "tr": {"zh-Hans": {"text": "走吧"}}, "flags": [], "review": "todo", "speaker": "S1"},
+        {"id": "q2", "start": 3.0, "end": 4.5, "type": "dialogue", "sources": ["a2"], "onscreen": False,
+         "orig": {"lang": "ja", "text": "待って"}, "tr": {"zh-Hans": {"text": "等等"}}, "flags": [], "review": "todo", "speaker": "S2"},
+        {"id": "q3", "start": 5.0, "end": 6.5, "type": "dialogue", "sources": ["a3"], "onscreen": False,
+         "orig": {"lang": "ja", "text": "わかった"}, "tr": {"zh-Hans": {"text": "知道了"}}, "flags": [], "review": "todo", "speaker": "S1"},
+    ]
+    (proj / "stages" / "translate.json").write_text(json.dumps({"cues": tr_cues, "glossary": {"summary": "", "terms": []}}), encoding="utf-8")
+    (proj / "stages" / "annotate.json").write_text(json.dumps({"cues": tr_cues, "tokens": {}, "rects": {}}), encoding="utf-8")
+
+    v_shino = _unit_vec(55)
+    monkeypatch.setattr(diarize, "_load_session", lambda c=None: object())
+    monkeypatch.setattr(diarize, "_extract_emb", lambda _s, _x: v_shino)
+
+    client = TestClient(create_app())
+    pid = client.post("/api/projects", json={"path": str(video)}).json()["id"]
+
+    # 1) 批量把全部 S1 改名为「犬塚信乃」并同时录入作品声纹库
+    r_ren = client.post(f"/api/projects/{pid}/speakers/rename", json={
+        "scope": "all", "old_speaker": "S1", "new_speaker": "犬塚信乃", "enroll_series": True,
+    })
+    assert r_ren.status_code == 200
+    body = r_ren.json()
+    assert body["changed"] == 2
+    assert body["enrolled"]["series"] == "八犬传" and body["enrolled"]["voice"]["name"] == "犬塚信乃"
+    assert body["enrolled"]["voice"]["samples"] == 2
+
+    # 2) 单改 q2 后合并 S2 -> 犬塚信乃
+    r_single = client.patch(f"/api/projects/{pid}/cues/q2", json={"speaker": "犬川荘介"})
+    assert r_single.status_code == 200 and r_single.json()["cue"]["speaker"] == "犬川荘介"
+
+    # 3) 撤销一步恢复 q2 为 S2
+    r_undo = client.post(f"/api/projects/{pid}/edits/undo")
+    assert r_undo.status_code == 200
+    data_after = client.get(f"/api/projects/{pid}/data").json()
+    spks = {c["id"]: c.get("speaker") for c in data_after["cues"]}
+    assert spks == {"q1": "犬塚信乃", "q2": "S2", "q3": "犬塚信乃"}
+
+    # 4) 作品声纹管理 CRUD
+    r_vs = client.get("/api/series/八犬传/voices")
+    assert r_vs.status_code == 200 and [v["name"] for v in r_vs.json()["voices"]] == ["犬塚信乃"]
+    r_vren = client.patch("/api/series/八犬传/voices/犬塚信乃", json={"new_name": "信乃"})
+    assert r_vren.status_code == 200 and [v["name"] for v in r_vren.json()["voices"]] == ["信乃"]
+
+    # 5) 作品包导出/导入应包含 voices.json
+    r_exp = client.get("/api/series/八犬传/export")
+    assert r_exp.status_code == 200
+    b64 = base64.b64encode(r_exp.content).decode("ascii")
+    r_imp = client.post("/api/series/import", json={"data": b64, "name": "八犬传_副本", "mode": "replace"})
+    assert r_imp.status_code == 200
+    imp_j = r_imp.json()
+    assert "voices.json" in imp_j["files"] and imp_j["voices"] == 1
+    assert [v["name"] for v in client.get("/api/series/八犬传_副本/voices").json()["voices"]] == ["信乃"]
+
+    # 删除声纹
+    r_vdel = client.delete("/api/series/八犬传/voices/信乃")
+    assert r_vdel.status_code == 200 and r_vdel.json()["voices"] == []
+
+
+# ─────────────────────────── 4. 本地 AI 模型统一管理 ───────────────────────────
+
+
+def test_local_models_status_and_api(tmp_path, monkeypatch):
+    monkeypatch.setenv("NYASUB_HOME", str(tmp_path / "home"))
+    env._cache = None
+
+    # 伪造已下载的 Kim_Vocal_2 文件，其余 HF 模型用独立空缓存目录（零网络）
+    empty_hf = tmp_path / "hf_cache"
+    empty_hf.mkdir()
+    kim_p = vocals.model_path("kim_vocal_2")
+    kim_p.parent.mkdir(parents=True, exist_ok=True)
+    kim_p.write_bytes(b"\x00" * 1024)
+    monkeypatch.setitem(vocals.MODELS["kim_vocal_2"], "size", 1024)
+
+    items = local_models.status(download_root=str(empty_hf))
+    by_id = {m["id"]: m for m in items}
+    assert {"qwen3_align", "mms_align", "mel_band_roformer", "kim_vocal_2", "sat_segment", "campp_diarize", "silero_vad"} <= set(by_id)
+    assert by_id["silero_vad"]["installed"] is True and by_id["silero_vad"]["bundled"] is True and by_id["silero_vad"]["removable"] is False
+    assert by_id["kim_vocal_2"]["installed"] is True and by_id["kim_vocal_2"]["removable"] is True
+    assert by_id["campp_diarize"]["installed"] is False
+
+    # FastAPI 接口测试
+    client = TestClient(create_app())
+    r_get = client.get("/api/models/local")
+    assert r_get.status_code == 200 and len(r_get.json()["models"]) >= 7
+
+    # 不可删除随包内置的 silero_vad
+    r_del_vad = client.delete("/api/models/local/silero_vad")
+    assert r_del_vad.status_code == 400
+
+    # 可清理 kim_vocal_2 缓存
+    r_del_kim = client.delete("/api/models/local/kim_vocal_2")
+    assert r_del_kim.status_code == 200
+    assert not kim_p.exists()
+
+    # 未知模型返回 404
+    r_404 = client.post("/api/models/local/nonexistent_model/download")
+    assert r_404.status_code == 404

@@ -648,9 +648,13 @@ def detect_vocal_gaps(
     duration: float = 0.0,
     max_windows: int = GAP_MAX_WINDOWS,
     max_total_ratio: float = GAP_MAX_TOTAL_RATIO,
+    vad_gate: bool = False,
+    vad_threshold: float = 0.20,
+    c: dict | None = None,
 ) -> list[dict]:
     """扫描人声轨未被现有字幕覆盖的语音能量孤岛，合并为紧凑召回窗口列表。
-    每个窗口为 {"clip_a": float, "clip_b": float, "gaps": [(ga, gb), ...], "peak_db": float, "active_s": float}（均为相对 wav 0 点秒数）。"""
+    每个窗口为 {"clip_a": float, "clip_b": float, "gaps": [(ga, gb), ...], "peak_db": float, "active_s": float}（均为相对 wav 0 点秒数）。
+    当 vad_gate=True 时，叠加纯 ONNX Silero VAD 二次门控过滤纯器乐独奏（小提琴/吉他/萨克斯），同时对强能量哭喊/歌唱保留宽容兜底。"""
     sp_db, sp_ratio, wav_dur = _speech_band_profile(wav_path)
     n_frames = len(sp_db)
     if n_frames < 10:
@@ -706,6 +710,36 @@ def detect_vocal_gaps(
     if not islands:
         return []
 
+    # 可选二次门控：Silero VAD ONNX（约 1.2 MB）过滤落入 180–4000 Hz 语音带的纯器乐独奏
+    vad_scores: dict[tuple[float, float], float] = {}
+    if vad_gate:
+        from . import vad as vad_mod
+
+        probs, hop_s = vad_mod.speech_probs_wav(wav_path, c=c)
+        if len(probs) > 0:
+            filtered: list[tuple[float, float, float, float]] = []
+            dropped_vad = 0
+            for ga, gb, act_s, pk in islands:
+                vmax, vp90 = vad_mod.window_speech_score(probs, hop_s, ga, gb)
+                # 常规对白/低语：vmax >= vad_threshold 或 p90 持续活跃；
+                # 强烈哭喊/高音歌唱兜底：能量接近或超过正常说话且持续 >=0.55s、VAD 存在明显非零响应（>=0.12）时保留，
+                # 而纯小提琴/木吉他/萨克斯独奏通常 < 0.06 会被干净过滤。
+                keep = (
+                    vmax >= vad_threshold
+                    or vp90 >= vad_threshold * 0.72
+                    or (pk >= ref_db - 4.0 and act_s >= 0.55 and vmax >= 0.12)
+                )
+                if keep:
+                    filtered.append((ga, gb, act_s, pk))
+                    vad_scores[(ga, gb)] = round(vmax, 3)
+                else:
+                    dropped_vad += 1
+            if dropped_vad:
+                log(f"人声空窗检测：Silero VAD 二次门控过滤 {dropped_vad} 处疑似纯器乐/非人声空窗（保留 {len(filtered)} 处）")
+            islands = filtered
+            if not islands:
+                return []
+
     # 将邻近孤岛合并为紧凑召回窗口（<= GAP_MAX_WIN_SEC）
     grouped: list[list[tuple[float, float, float, float]]] = [[islands[0]]]
     for isl in islands[1:]:
@@ -723,13 +757,16 @@ def detect_vocal_gaps(
         clip_b = round(min(wav_dur, gb_max + GAP_CLIP_PAD), 3)
         if clip_b - clip_a < 0.35:
             continue
-        windows.append({
+        win_item = {
             "clip_a": clip_a,
             "clip_b": clip_b,
             "gaps": [(x[0], x[1]) for x in g],
             "active_s": round(sum(x[2] for x in g), 3),
             "peak_db": round(max(x[3] for x in g), 2),
-        })
+        }
+        if vad_scores:
+            win_item["vad_max"] = round(max((vad_scores.get((x[0], x[1]), 0.0) for x in g), default=0.0), 3)
+        windows.append(win_item)
 
     # 安全预算截断：若异常底噪触发过多窗口，按人声显著度（响度 + 活跃时长）优先保留前 max_windows 个
     if max_windows > 0 and len(windows) > max_windows:
@@ -768,7 +805,8 @@ def recall_vocal_gaps(
         log("人声空窗召回：未配置支持音频的多模态接口或模型（需 OpenAI 兼容接口或 Antigravity CLI），已跳过")
         return segs
 
-    windows = detect_vocal_gaps(segs, wav_path, offset=offset, duration=duration)
+    use_vad = bool(c.get("gap_recall_vad", False))
+    windows = detect_vocal_gaps(segs, wav_path, offset=offset, duration=duration, vad_gate=use_vad, c=c)
     if not windows:
         log("人声空窗召回：全片人声能量区间均已被字幕覆盖，无需补听")
         return segs
