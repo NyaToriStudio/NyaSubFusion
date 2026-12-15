@@ -7,6 +7,7 @@
 import base64
 import json
 import wave
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -413,3 +414,49 @@ def test_local_models_status_and_api(tmp_path, monkeypatch):
     # 未知模型返回 404
     r_404 = client.post("/api/models/local/nonexistent_model/download")
     assert r_404.status_code == 404
+
+
+def test_int8_forced_aligners_always_use_cpu_provider(tmp_path, monkeypatch):
+    """Qwen3-ForcedAligner (MatMulNBits bits=8) 与 MMS-300M INT8 面向 CPU MLAS 量化，
+    即使系统存在 CUDAExecutionProvider 也必须走 CPUExecutionProvider，避免 Windows CUDA EP 原生崩溃。"""
+    import onnxruntime as ort
+    from nyasub import gpu as gpu_mod
+    from nyasub.sources import forced_align, qwen3_align
+
+    monkeypatch.setattr(gpu_mod, "ocr_ready", lambda: True)
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+
+    seen_providers: list[list[str]] = []
+
+    class FakeSession:
+        def __init__(self, path, sess_options=None, providers=None):
+            seen_providers.append(list(providers or []))
+
+        def get_providers(self):
+            return ["CPUExecutionProvider"]
+
+    monkeypatch.setattr(ort, "InferenceSession", FakeSession)
+
+    # 1) Qwen3-ForcedAligner
+    q_dir = tmp_path / "qwen3"
+    q_dir.mkdir()
+    (q_dir / "forced_aligner.onnx").write_bytes(b"fake")
+    (q_dir / "forced_aligner.onnx.data").write_bytes(b"fake")
+    (q_dir / "vocab.json").write_text("{}", encoding="utf-8")
+    (q_dir / "merges.txt").write_text("", encoding="utf-8")
+    (q_dir / "config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", lambda repo, fname, **kw: str(q_dir / Path(fname).name))
+    monkeypatch.setattr(qwen3_align, "_build_tokenizer", lambda v, m: object())
+    qwen3_align._SESSION_CACHE.clear()
+    qwen3_align._load_model({"download_root": str(q_dir)})
+    assert seen_providers[-1] == ["CPUExecutionProvider"]
+
+    # 2) MMS-300M INT8
+    m_dir = tmp_path / "mms"
+    m_dir.mkdir()
+    (m_dir / "vocab.json").write_text('{"<blank>": 0}', encoding="utf-8")
+    (m_dir / "model_int8.onnx").write_bytes(b"fake")
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", lambda repo, fname, **kw: str(m_dir / Path(fname).name))
+    forced_align._SESSION_CACHE.clear()
+    forced_align._load_model({"download_root": str(m_dir)})
+    assert seen_providers[-1] == ["CPUExecutionProvider"]

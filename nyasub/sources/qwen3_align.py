@@ -443,8 +443,6 @@ def _load_model(c: dict | None = None):
     import onnxruntime as ort
     from huggingface_hub import hf_hub_download
 
-    from .. import gpu as gpu_mod
-
     kw = {}
     if endpoint:
         kw["endpoint"] = endpoint
@@ -463,28 +461,16 @@ def _load_model(c: dict | None = None):
     slot_sec = float(cfg.get("timestamp_segment_time", 80)) / 1000.0
     tokenizer = _build_tokenizer(vocab_path, merges_path)
 
-    # 动态 shape + opset 21 W8A32：CUDA 优先；macOS 上 CoreML 对动态 shape 每变一次长度都会重编译，
-    # 因此 macOS 直接走 CPU（Apple Silicon NEON/AMX 对 W8A32 更快且稳定）；CUDA 失败自动回退 CPU。
-    avail = set(ort.get_available_providers())
-    if gpu_mod.ocr_ready() and "CUDAExecutionProvider" in avail:
-        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-    else:
-        providers = ["CPUExecutionProvider"]
-
+    # 该模型含 344 个 com.microsoft:MatMulNBits (bits=8, block_size=128) W8A32 节点，专面向 CPU MLAS 量化：
+    # 1) Windows CUDAExecutionProvider 加载 8-bit MatMulNBits 会直接在 C++ 层触发原生崩溃（绕过 Python 异常捕获）；
+    # 2) macOS CoreML 对动态 shape 每变一次长度都会重编译。
+    # 因此全平台统一使用多线程 CPUExecutionProvider（AVX2 / NEON MLAS 稳定且零显存占用）。
     opts = ort.SessionOptions()
     opts.log_severity_level = 3
-    if providers[0] == "CPUExecutionProvider":
-        # 多核 CPU 上 ORT 默认常保守只开半数线程；留 2 核给系统/界面，其余尽量吃满（M4 10 核实测 8 线程提速 ~19%）
-        ncpu = os.cpu_count() or 4
-        opts.intra_op_num_threads = min(12, max(4, ncpu - 2)) if ncpu >= 8 else ncpu
-        opts.inter_op_num_threads = 1
-    try:
-        sess = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
-    except Exception as e:
-        if providers[0] == "CPUExecutionProvider":
-            raise
-        log(f"强制对齐（Qwen3）：GPU 加载失败（{e}），改用 CPU")
-        sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+    ncpu = os.cpu_count() or 4
+    opts.intra_op_num_threads = min(12, max(4, ncpu - 2)) if ncpu >= 8 else ncpu
+    opts.inter_op_num_threads = 1
+    sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
 
     used = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"
     log(f"强制对齐（Qwen3）：模型就绪（{used}）")

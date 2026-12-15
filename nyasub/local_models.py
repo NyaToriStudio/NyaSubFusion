@@ -355,7 +355,7 @@ def _clear_runtime_cache(model_id: str) -> None:
             segment._SBD_CACHE.clear()
         elif model_id == "campp_diarize":
             from .sources import diarize
-            diarize._SESS_CACHE.clear()
+            diarize._CACHED_SESS = None
         elif model_id == "silero_vad":
             from .sources import vad
             vad._SESSION_CACHE.clear()

@@ -140,15 +140,19 @@ fn start_core(app: tauri::AppHandle) {
     let stderr = child.stderr.take().unwrap();
     *state.child.lock().unwrap() = Some(child);
 
-    // 内核日志写到应用日志目录，出问题时方便排查
+    // 内核日志写到应用日志目录，逐行实时落盘便于定位异常或原生崩溃
     let log_dir = app.path().app_log_dir().unwrap_or_else(|_| std::env::temp_dir());
     let _ = std::fs::create_dir_all(&log_dir);
     let log_path = log_dir.join("core.log");
     let err_path = log_dir.join("core.err.log");
     std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = BufReader::new(stderr).read_to_string(&mut s);
-        let _ = std::fs::write(err_path, s);
+        let mut ef = std::fs::File::create(&err_path).ok();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(f) = ef.as_mut() {
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            }
+        }
     });
 
     let token = state.token.clone();
@@ -158,6 +162,7 @@ fn start_core(app: tauri::AppHandle) {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some(f) = log.as_mut() {
                 let _ = writeln!(f, "{line}");
+                let _ = f.flush();
             }
             if !ready {
                 if let Some(json) = line.strip_prefix("NYASUB_READY ") {
@@ -174,6 +179,23 @@ fn start_core(app: tauri::AppHandle) {
                         }
                     }
                 }
+            }
+        }
+        let st = app.state::<Core>();
+        if !st.allow_exit.load(Ordering::SeqCst) {
+            let status_txt = st
+                .child
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().and_then(|c| c.wait().ok()))
+                .map(|s| match s.code() {
+                    Some(c) => format!("exit code {c} (0x{:08X})", c as u32),
+                    None => format!("{s}"),
+                })
+                .unwrap_or_else(|| "unknown status".to_string());
+            if let Some(f) = log.as_mut() {
+                let _ = writeln!(f, "[desktop] nyasub-core exited unexpectedly: {status_txt}");
+                let _ = f.flush();
             }
         }
         if !ready {

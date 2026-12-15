@@ -12,6 +12,7 @@
 - 严格只输出真实物理发声起止时间，不在此层人为加阅读缓冲（阅读缓冲统一由 render/layout.py 负责）。
 """
 import json
+import os
 import re
 import unicodedata
 import wave
@@ -78,24 +79,15 @@ def _load_model(c: dict | None = None):
     vocab = json.loads(Path(vocab_path).read_text(encoding="utf-8"))
     blank_id = int(vocab.get("<blank>", vocab.get("<pad>", 0)))
 
-    from .. import gpu as gpu_mod
-
-    # 动态长度 INT8 wav2vec2：Windows/Linux NVIDIA 走 CUDA；macOS 上 CoreML 对变长短切片每变一次长度都会
-    # 重编译整张计算图（单次卡 10~60 秒），而 Apple Silicon CPU 实测 22x~30x 实时（2s 切片 0.07s），直接走 CPU。
-    avail = set(ort.get_available_providers())
-    if gpu_mod.ocr_ready() and "CUDAExecutionProvider" in avail:
-        providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
-    else:
-        providers = ["CPUExecutionProvider"]
+    # 动态长度 INT8 量化 wav2vec2（面向 CPU MLAS）：
+    # Windows CUDA EP 上动态 INT8 算子既容易在 CPU↔GPU 间频繁拷贝降速，也可能引发原生崩溃；
+    # macOS CoreML 对变长切片会频繁重编译。全平台统一走多线程 CPUExecutionProvider（20x–30x 实时且稳定）。
     opts = ort.SessionOptions()
     opts.log_severity_level = 3  # 仅输出错误，避免无 CUDA DLL 时刷屏警告
-    try:
-        sess = ort.InferenceSession(model_path, sess_options=opts, providers=providers)
-    except Exception as e:
-        if providers[0] == "CPUExecutionProvider":
-            raise
-        log(f"强制对齐：GPU 加载失败（{e}），改用 CPU")
-        sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
+    ncpu = os.cpu_count() or 4
+    opts.intra_op_num_threads = min(8, max(2, ncpu - 2)) if ncpu >= 6 else ncpu
+    opts.inter_op_num_threads = 1
+    sess = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
     used = sess.get_providers()[0] if sess.get_providers() else "CPUExecutionProvider"
     log(f"强制对齐：模型就绪（{used}）")
     _SESSION_CACHE[key] = (sess, vocab, blank_id)
