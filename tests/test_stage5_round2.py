@@ -581,3 +581,106 @@ def test_asr_speech_primary_prompt_and_merged_speaker_preservation():
     merged = translate.merge_cues([g0, g1], "庄哥，能去教堂吗？", "zh-Hans")
     assert merged["speaker"] == "健太"
 
+
+def test_multimodal_refine_records_window_mm_speaker(tmp_path, monkeypatch):
+    """多模态精校应把 speakers 字段和 inserts 单字母 speaker 写入独立字段 mm_speaker（w1:A），不污染 speaker。"""
+    from nyasub.sources import asr_refine
+
+    wav = tmp_path / "vocals.wav"
+    _write_wav(wav, np.zeros(SR * 12, dtype=np.float32))
+    segs = [
+        {"id": "a1", "start": 1.0, "end": 2.5, "text": "おはよう", "speaker": "S1"},
+        {"id": "a2", "start": 3.0, "end": 3.4, "text": "森？", "speaker": "S2"},
+        {"id": "a3", "start": 4.0, "end": 5.5, "text": "いや、違う"},
+    ]
+    monkeypatch.setattr(
+        asr_refine,
+        "_call_multimodal_json",
+        lambda *a, **kw: {
+            "edits": [],
+            "inserts": [{"start": "00:07.00", "end": "00:08.50", "text": "待って！", "speaker": "B"}],
+            "speakers": {"a1": "A", "a2": "", "a3": "b"},
+        },
+    )
+    monkeypatch.setattr(asr_refine, "_align_recalled_items", lambda *a, **kw: 0)
+
+    ep = {"name": "openrouter", "kind": "openai", "base_url": "https://example.test/v1", "key": "k", "model": "gemini"}
+    out = asr_refine.refine_segments_multimodal(segs, wav, ep, "ja")
+    by_txt = {s["text"]: s for s in out}
+    assert by_txt["おはよう"]["mm_speaker"] == "w1:A" and by_txt["おはよう"]["speaker"] == "S1"
+    assert "mm_speaker" not in by_txt["森？"]
+    assert by_txt["いや、違う"]["mm_speaker"] == "w1:B" and "speaker" not in by_txt["いや、違う"]
+    assert by_txt["待って！"]["mm_speaker"] == "w1:B" and "speaker" not in by_txt["待って！"]
+
+
+def test_hybrid_mm_speaker_overlap_short_drift_and_lazy_guard(tmp_path, monkeypatch):
+    """混合多模态窗内标签 + CAM++ 声纹交叉校验：
+    1) 高度重叠双人叠音排除出质心，由多模态窗内标签分别还原为两位真实说话人（不产假 S3）；
+    2) <0.28s 与 <0.75s 极短段通过校验后继承同窗角色；
+    3) 情绪漂移（余弦 >=0.42）的小簇被同窗多模态标签拉回本尊；
+    4) 二次质心合并遵守同窗异标约束（即使声纹余弦 0.60 > 0.56 也不误合）；
+    5) 安全防线：大模型懒标把两位完全不同声纹的人标成同字母时，CAM++ 投票 <65% 自动拒绝该组。"""
+    wav = tmp_path / "vocals.wav"
+    _write_wav(wav, np.zeros(SR * 40, dtype=np.float32))
+
+    # 构造受控单位向量
+    e = np.eye(512, dtype=np.float32)
+    vA = e[0]
+    vB = e[1]
+    # vB_close 与 vB 余弦 0.60（正常二次合并 0.56 会合，但同窗异标应阻止合并）
+    vC_simB = 0.60 * vB + float(np.sqrt(1 - 0.60**2)) * e[2]
+    vC_simB /= np.linalg.norm(vC_simB)
+    # 混合叠音向量（既不像 vA 也不像 vB）
+    vMix = e[3]
+    # 情绪漂移向量：与 vA 余弦 0.48（高于 0.42 修复阈值，低于种子 0.43？设与 e[4] 组合，使种子阶段独立于 vA）
+    vA_shout = 0.43 * vA + float(np.sqrt(1 - 0.43**2)) * e[4]
+    vA_shout /= np.linalg.norm(vA_shout)
+    # 极短段噪声向量
+    vNoise = e[5]
+
+    segs = [
+        # 角色 A 干净种子（w1:A）
+        {"id": "a1", "start": 1.0, "end": 2.5, "text": "A句1", "mm_speaker": "w1:A"},
+        {"id": "a2", "start": 3.0, "end": 4.5, "text": "A句2", "mm_speaker": "w1:A"},
+        # 角色 B 干净种子（w1:B）
+        {"id": "a3", "start": 6.0, "end": 7.5, "text": "B句1", "mm_speaker": "w1:B"},
+        {"id": "a4", "start": 8.0, "end": 9.5, "text": "B句2", "mm_speaker": "w1:B"},
+        # 角色 C 与 B 声纹余弦 0.60，但同窗 w1 明确异标为 w1:C → 不可与 B 合并！
+        {"id": "a5", "start": 11.0, "end": 12.5, "text": "C句1", "mm_speaker": "w1:C"},
+        {"id": "a6", "start": 13.0, "end": 14.5, "text": "C句2", "mm_speaker": "w1:C"},
+        # 双人 95% 叠音（同一段混合音 vMix），多模态分辨为 A 与 B → 分别还原为 A 和 B
+        {"id": "a7", "start": 16.00, "end": 16.90, "text": "まあまあ。", "mm_speaker": "w1:A"},
+        {"id": "a8", "start": 16.02, "end": 16.92, "text": "なんだ…", "mm_speaker": "w1:B"},
+        # 极短段：0.18s（无法提声纹）与 0.40s（噪声声纹）→ 通过校验组 w1:A 补回 A
+        {"id": "a9", "start": 18.00, "end": 18.18, "text": "いや、", "mm_speaker": "w1:A"},
+        {"id": "a10", "start": 19.00, "end": 19.40, "text": "浜路、", "mm_speaker": "w1:A"},
+        # 情绪激动漂移句（两句喊叫聚成小簇，但与 A 余弦 0.43 >= 0.42 且同标 w1:A）→ 拉回 A
+        {"id": "a11", "start": 21.0, "end": 22.5, "text": "いや、俺入ってねえ！", "mm_speaker": "w1:A"},
+        {"id": "a12", "start": 23.0, "end": 24.5, "text": "マジだ！", "mm_speaker": "w1:A"},
+        # 懒标防线测试（w2:X 强行把 vA 2s 与 vB 2s 标成同一字母 X → 50%/50% < 65% 被拒绝，极短段 a15 不被错贴）
+        {"id": "a13", "start": 28.0, "end": 30.0, "text": "w2A长句", "mm_speaker": "w2:X"},
+        {"id": "a14", "start": 31.0, "end": 33.0, "text": "w2B长句", "mm_speaker": "w2:X"},
+        {"id": "a15", "start": 34.0, "end": 34.4, "text": "w2极短", "mm_speaker": "w2:X"},
+    ]
+    # 注意 a9 只有 0.18s (<0.28s)，不会调 _extract_emb
+    emb_map = {
+        "a1": vA, "a2": vA, "a3": vB, "a4": vB, "a5": vC_simB, "a6": vC_simB,
+        "a7": vMix, "a8": vMix, "a10": vNoise, "a11": vA_shout, "a12": vA_shout,
+        "a13": vA, "a14": vB, "a15": vNoise,
+    }
+    order_ids = [s["id"] for s in segs if (s["end"] - s["start"]) >= diarize._EMB_MIN_DUR]
+    it = iter([emb_map[sid] for sid in order_ids])
+    monkeypatch.setattr(diarize, "_load_session", lambda c=None: object())
+    monkeypatch.setattr(diarize, "_extract_emb", lambda _s, _x: next(it))
+
+    out = diarize.diarize_segments(segs, wav)
+    by_id = {s["id"]: s.get("speaker") for s in out}
+    spk_a, spk_b, spk_c = by_id["a1"], by_id["a3"], by_id["a5"]
+    assert len({spk_a, spk_b, spk_c}) == 3  # A, B, C 全部独立分开（含余弦 0.60 的 B/C）
+    assert by_id["a7"] == spk_a and by_id["a8"] == spk_b  # 双人叠音精准分开还原
+    assert by_id["a9"] == spk_a and by_id["a10"] == spk_a  # 0.18s 与 0.40s 极短段精准补位
+    assert by_id["a11"] == spk_a and by_id["a12"] == spk_a  # 情绪漂移小簇拉回 A
+    assert by_id["a13"] == spk_a and by_id["a14"] == spk_b  # 懒标组不破坏清晰长句声纹
+    assert by_id["a15"] is None  # 被拒绝的懒标组不给极短段乱贴标签
+
+

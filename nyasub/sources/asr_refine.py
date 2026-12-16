@@ -31,7 +31,7 @@ from ..env import Cancelled, check_cancel, log, progress
 from ..textutil import fmt_time
 from . import asr_api
 
-REFINE_V = 1
+REFINE_V = 2
 RECALL_V = 1
 
 # 锚点精校分窗参数
@@ -64,10 +64,15 @@ REFINE_SYSTEM = """你在做影视剧/动画的高精度多模态语音字幕精
    - 明显是背景音乐/噪音产生的纯幻觉条目标记 action="drop"；若确实有说话或唱歌则绝不可删除。
 3. 如果这段原声里存在**完全没有被任何参考条目覆盖**的清晰台词、呼喊、低语或歌词，才写入 inserts（给出相对本段音频开头的 start/end，格式 MM:SS.ss）；已被参考条目覆盖或与参考条目重复的内容不要写入 inserts。
 4. 保持原文语言，不要翻译；日文不要在汉字和假名之间乱插空格。
+5. 请同时仔细聆听真实音色、性别、年龄感与语调（结合画面参考），在 speakers 字段里为本段每条有效字幕分配【本段局部说话人编号】（A、B、C、D…，按本段首次出场顺序编号）：
+   - 同一人在本段内（即使语气激动、喊叫、哭泣或中间被别人打断后再说话）尽量保持同一个字母编号；
+   - 如果两条字幕时间重叠、是两个人同时开口说话，请仔细分辨各自音色并标成不同字母；
+   - 拿不准、极短且像第三方路过插话、或纯背景噪音声源不明的条目标成 ""（空字符串），宁缺毋滥，不要硬猜；
+   - inserts 中补回的漏句，也可以在 speaker 字段填本段对应的字母编号（如 "A"）或留空。
 
 只输出 JSON：
-{"edits": [{"id": "条目id", "action": "fix", "text": "修正后的完整原文", "speaker": "可选，不改可省略"}], "inserts": [{"start": "00:08.20", "end": "00:10.10", "text": "漏掉的台词或歌词", "speaker": "可选"}]}
-如果没有任何需要修改或补充的内容，输出 {"edits": [], "inserts": []}。"""
+{"edits": [{"id": "条目id", "action": "fix", "text": "修正后的完整原文", "speaker": "可选，不改可省略"}], "inserts": [{"start": "00:08.20", "end": "00:10.10", "text": "漏掉的台词或歌词", "speaker": "可选，本段字母编号如 A"}], "speakers": {"条目id": "A"}}
+如果没有任何需要修改或补充的内容，edits 与 inserts 留空数组，仅按需输出 speakers。"""
 
 RECALL_SYSTEM = """你在做影视剧/动画的语音漏句召回。
 声学检测在这段音频的指定未覆盖区间内发现了人声/歌声能量，请仔细聆听这段音频，重点辨别小声低语、哭泣哽咽、喊叫、叠声插话或背景伴奏下的歌词。
@@ -427,7 +432,7 @@ def refine_segments_multimodal(
             + ("\n（说明：本段已先人声分离去伴奏；歌声/歌词请正常精校或补全。）" if vocals_sep else "")
             + (asr_api.VISUAL_NOTE if grids else "")
             + context_block
-            + f"\n\n【参考字幕（时间相对本段音频开头）】\n{anchor_blob}\n\n请只针对需要修正/删除/补充的条目输出 JSON。"
+            + f"\n\n【参考字幕（时间相对本段音频开头）】\n{anchor_blob}\n\n请只针对需要修正/删除/补充的条目输出 edits / inserts，并在 speakers 中给出本段局部说话人字母编号（拿不准的留空），输出 JSON。"
         )
         extra = [
             "refine", f"v{REFINE_V}", f"f:{int(keep_fillers)}",
@@ -498,6 +503,8 @@ def refine_segments_multimodal(
     id_to_idx = {s["id"]: i for i, s in enumerate(out)}
     dropped_idxs: set[int] = set()
     fixed_n = 0
+    mm_spk_n = 0
+    mm_spk_re = re.compile(r"^[A-Z]$")
     realign_targets: list[tuple[int, float, float]] = []
     new_inserts: list[dict] = []
     insert_bounds: list[tuple[float, float]] = []
@@ -506,8 +513,17 @@ def refine_segments_multimodal(
         patch = win_patches.get(wi)
         if not isinstance(patch, dict):
             continue
+        win_tag = f"w{wi + 1}"
         win_id_set = {out[i]["id"] for i in idxs}
         edits = patch.get("edits") if isinstance(patch.get("edits"), list) else []
+        # 窗内多模态局部说话人编号（存入独立字段 mm_speaker，供下游 CAM++ 混合校验与盲区补位，不覆盖原 speaker）
+        raw_spks = patch.get("speakers") if isinstance(patch.get("speakers"), dict) else {}
+        for sid_k, lbl_v in raw_spks.items():
+            sid_s = str(sid_k or "").strip()
+            lbl_s = str(lbl_v or "").strip().upper()
+            if sid_s in win_id_set and sid_s in id_to_idx and mm_spk_re.match(lbl_s):
+                out[id_to_idx[sid_s]]["mm_speaker"] = f"{win_tag}:{lbl_s}"
+                mm_spk_n += 1
         # 安全护栏：防止异常输出一次性把整个窗口删掉大半
         cand_drops = [
             e for e in edits
@@ -570,9 +586,14 @@ def refine_segments_multimodal(
             abs_a = round(a_rel + offset + ra, 3)
             abs_b = round(a_rel + offset + rb, 3)
             cand: dict = {"start": abs_a, "end": abs_b, "text": txt, "words": [], "timing": "segment", "recalled": True}
-            spk = asr_api._norm_speaker(ins.get("speaker")) if ins.get("speaker") else ""
-            if spk:
-                cand["speaker"] = spk
+            raw_ins_spk = str(ins.get("speaker") or "").strip()
+            if mm_spk_re.match(raw_ins_spk.upper()):
+                cand["mm_speaker"] = f"{win_tag}:{raw_ins_spk.upper()}"
+                mm_spk_n += 1
+            else:
+                spk = asr_api._norm_speaker(raw_ins_spk) if raw_ins_spk else ""
+                if spk:
+                    cand["speaker"] = spk
             if _is_duplicate_insert(cand, win_existing + new_inserts, language=language):
                 continue
             new_inserts.append(cand)
@@ -601,7 +622,8 @@ def refine_segments_multimodal(
     for k, s in enumerate(merged):
         s["id"] = f"a{k + 1}"
 
-    log(f"多模态锚点精校完成：修正 {fixed_n} 句，删幻觉 {len(dropped_idxs)} 句，窗口补回 {len(new_inserts)} 句，"
+    spk_note = f"，窗内说话人标注 {mm_spk_n} 句" if mm_spk_n else ""
+    log(f"多模态锚点精校完成：修正 {fixed_n} 句，删幻觉 {len(dropped_idxs)} 句，窗口补回 {len(new_inserts)} 句{spk_note}，"
         f"请求 {state['calls']} 次，复用缓存 {state['hits']} 次")
     return merged
 

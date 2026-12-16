@@ -19,7 +19,7 @@ import numpy as np
 
 from ..env import check_cancel, log
 
-DIARIZE_V = 2
+DIARIZE_V = 3
 CAMPP_REPO = "Wespeaker/wespeaker-voxceleb-campplus-LM"
 CAMPP_FILE = "voxceleb_CAM++_LM.onnx"
 
@@ -156,8 +156,15 @@ def _extract_emb(sess, sig: np.ndarray) -> np.ndarray | None:
     return (emb / norm).astype(np.float32)
 
 
-def _ahc_cosine(E: np.ndarray, min_sim: float = 0.43, penalty: np.ndarray | None = None) -> list[list[int]]:
-    """纯 NumPy 平均链（UPGMA）余弦相似度凝聚聚类，可选局部 cannot-link 惩罚矩阵。"""
+def _ahc_cosine(
+    E: np.ndarray,
+    min_sim: float = 0.43,
+    penalty: np.ndarray | None = None,
+    hard_penalty: np.ndarray | None = None,
+) -> list[list[int]]:
+    """纯 NumPy 平均链（UPGMA）余弦相似度凝聚聚类。
+    - penalty：按样本对平均稀释的温和先验矩阵（可正可负）；
+    - hard_penalty：簇级非稀释 cannot-link 惩罚（合并时取 max，防止大簇跨窗稀释同窗异标约束）。"""
     n = len(E)
     if n == 0:
         return []
@@ -166,14 +173,16 @@ def _ahc_cosine(E: np.ndarray, min_sim: float = 0.43, penalty: np.ndarray | None
     S = (E @ E.T).astype(np.float32)
     if penalty is not None:
         S = S - penalty
+    P = hard_penalty.astype(np.float32, copy=True) if hard_penalty is not None else None
     np.fill_diagonal(S, -9.0)
     clusters: list[list[int]] = [[i] for i in range(n)]
     sizes = np.ones(n, dtype=np.float32)
     alive = np.ones(n, dtype=bool)
     while True:
-        idx = int(np.argmax(S))
+        eff = (S - P) if P is not None else S
+        idx = int(np.argmax(eff))
         i, j = divmod(idx, n)
-        best = float(S[i, j])
+        best = float(eff[i, j])
         if best < min_sim:
             break
         if i > j:
@@ -185,11 +194,52 @@ def _ahc_cosine(E: np.ndarray, min_sim: float = 0.43, penalty: np.ndarray | None
         S[i, i] = -9.0
         S[j, :] = -9.0
         S[:, j] = -9.0
+        if P is not None:
+            p_row = np.maximum(P[i], P[j])
+            P[i] = p_row
+            P[:, i] = p_row
+            P[i, i] = 0.0
+            P[j, :] = 0.0
+            P[:, j] = 0.0
         alive[j] = False
         sizes[i] = si + sj
         clusters[i].extend(clusters[j])
         clusters[j] = []
     return [c for k, c in enumerate(clusters) if alive[k]]
+
+
+def _detect_overlaps(segs: list[dict], ratio: float = 0.45) -> set[int]:
+    """标记与其他段存在严重时间重叠（>=自身时长 ratio）的片段索引。
+    单轨混合叠音的声纹既不像 A 也不像 B，直接进聚类会自聚出假说话人，因此排除出种子质心。"""
+    ov_set: set[int] = set()
+    n = len(segs)
+    for i in range(n):
+        as_, ae = float(segs[i]["start"]), float(segs[i]["end"])
+        ad = max(0.05, ae - as_)
+        for j in range(n):
+            if i == j:
+                continue
+            bs, be = float(segs[j]["start"]), float(segs[j]["end"])
+            if bs >= ae:
+                continue
+            ov = min(ae, be) - max(as_, bs)
+            if ov > 0 and (ov / ad) >= ratio:
+                ov_set.add(i)
+                break
+    return ov_set
+
+
+def _parse_mm_labels(segs: list[dict]) -> dict[int, tuple[str, str]]:
+    """解析多模态精校产出的窗内局部说话人标签（如 'w3:B' -> ('w3', 'B')）。"""
+    out: dict[int, tuple[str, str]] = {}
+    for i, s in enumerate(segs):
+        raw = str(s.get("mm_speaker") or "").strip()
+        if ":" in raw:
+            w, lbl = raw.split(":", 1)
+            w, lbl = w.strip(), lbl.strip().upper()
+            if w and lbl:
+                out[i] = (w, lbl)
+    return out
 
 
 def _cluster_embeddings(
@@ -201,12 +251,23 @@ def _cluster_embeddings(
     assign_sim: float = 0.34,
 ) -> dict[int, str]:
     """将各段声纹向量聚为全集统一说话人编号（S1, S2, ...，按首次出场先后编号）。
-    若输入段本身已带局部云端说话人标签（如 MAI-2.5 / Scribe 切片输出），
-    同 30 秒内不同云端标签之间施加温和 cannot-link 惩罚，既尊重云端局部换人又实现跨块全局统一。"""
+    支持两级局部先验协同：
+    - 若存在多模态精校窗内标签（mm_speaker，如 w3:A），清晰非重叠长句仍以 CAM++ 声纹为主，
+      同窗异标在两阶段聚类中均施加 cannot-link 惩罚，同窗同标仅在声纹不反对时温和加分；
+      通过干净段时长投票校验（>=1.0s 且单一簇占比 >=65%）的窗内组，用于重叠段、极短段盲区补位与轻度情绪漂移修正。
+    - 无多模态标签时，沿用 30 秒云端匿名标签温和 cannot-link 惩罚。"""
     if not embs:
         return {}
-    # 1) 挑选时长 >= _SEED_MIN_DUR 的高可靠段做种子聚类
-    seed_idxs = [i for i in sorted(embs) if (float(segs[i]["end"]) - float(segs[i]["start"])) >= _SEED_MIN_DUR]
+    mm_labels = _parse_mm_labels(segs)
+    ov_set = _detect_overlaps(segs) if mm_labels else set()
+
+    # 1) 挑选时长 >= _SEED_MIN_DUR 的清晰非重叠高可靠段做种子聚类
+    seed_idxs = [
+        i for i in sorted(embs)
+        if i not in ov_set and (float(segs[i]["end"]) - float(segs[i]["start"])) >= _SEED_MIN_DUR
+    ]
+    if len(seed_idxs) < 2:
+        seed_idxs = [i for i in sorted(embs) if (float(segs[i]["end"]) - float(segs[i]["start"])) >= _SEED_MIN_DUR]
     if len(seed_idxs) < 2:
         seed_idxs = sorted(embs)
     if not seed_idxs:
@@ -214,26 +275,33 @@ def _cluster_embeddings(
 
     E = np.stack([embs[i] for i in seed_idxs], axis=0)
 
-    # 局部云端换人约束：30 秒内原标签不同（且均为云端匿名编号 S1/S2）时，降低误合概率
+    # 局部换人约束：同窗多模态异标使用非稀释 hard_penalty（防止跨窗大簇稀释），同标与 30s 云端先验走温和 penalty
     n_seed = len(seed_idxs)
     penalty = np.zeros((n_seed, n_seed), dtype=np.float32)
+    hard_penalty = np.zeros((n_seed, n_seed), dtype=np.float32) if mm_labels else None
     orig_spks = [(segs[i].get("speaker") or "").strip() for i in seed_idxs]
     starts = [float(segs[i]["start"]) for i in seed_idxs]
     for a in range(n_seed):
+        ia = seed_idxs[a]
+        ma = mm_labels.get(ia)
         sa = orig_spks[a]
-        if not sa:
-            continue
         for b in range(a + 1, n_seed):
-            if starts[b] - starts[a] > 30.0:
-                break
-            sb = orig_spks[b]
-            if sb and sb != sa:
-                penalty[a, b] = 0.12
-                penalty[b, a] = 0.12
+            ib = seed_idxs[b]
+            mb = mm_labels.get(ib)
+            if ma and mb and ma[0] == mb[0]:
+                if ma[1] != mb[1]:
+                    hard_penalty[a, b] = hard_penalty[b, a] = 0.22
+                elif float(np.dot(E[a], E[b])) >= 0.30:
+                    penalty[a, b] = penalty[b, a] = -0.06
+                continue
+            if sa and starts[b] - starts[a] <= 30.0:
+                sb = orig_spks[b]
+                if sb and sb != sa:
+                    penalty[a, b] = penalty[b, a] = 0.12
 
-    raw_clusters = _ahc_cosine(E, min_sim=min_sim, penalty=penalty)
+    raw_clusters = _ahc_cosine(E, min_sim=min_sim, penalty=penalty, hard_penalty=hard_penalty)
 
-    # 2) 区分常驻说话人（>=2 句）与孤立种子，合并过于相近的常驻质心
+    # 2) 区分常驻说话人（>=2 句）与孤立种子，合并过于相近的常驻质心（同时遵守同窗多模态异标约束）
     main_cl = [c for c in raw_clusters if len(c) >= 2]
     solo_cl = [c for c in raw_clusters if len(c) < 2]
     if not main_cl:
@@ -244,11 +312,33 @@ def _cluster_embeddings(
         v = np.mean([E[m] for m in members], axis=0)
         return (v / (float(np.linalg.norm(v)) + 1e-9)).astype(np.float32)
 
+    def _cluster_mm_map(members: list[int]) -> dict[str, set[str]]:
+        mp: dict[str, set[str]] = {}
+        for m in members:
+            mm = mm_labels.get(seed_idxs[m])
+            if mm:
+                mp.setdefault(mm[0], set()).add(mm[1])
+        return mp
+
     merged_main = [list(c) for c in main_cl]
     while len(merged_main) >= 2:
         C = np.stack([centroid_of(c) for c in merged_main], axis=0)
         csim = C @ C.T
         np.fill_diagonal(csim, -2.0)
+        if mm_labels:
+            mm_maps = [_cluster_mm_map(c) for c in merged_main]
+            for ci in range(len(merged_main)):
+                if not mm_maps[ci]:
+                    continue
+                for cj in range(ci + 1, len(merged_main)):
+                    if not mm_maps[cj]:
+                        continue
+                    for w, la in mm_maps[ci].items():
+                        lb = mm_maps[cj].get(w)
+                        if lb and la.isdisjoint(lb):
+                            csim[ci, cj] -= 0.25
+                            csim[cj, ci] -= 0.25
+                            break
         idx = int(np.argmax(csim))
         ci, cj = divmod(idx, len(merged_main))
         if float(csim[ci, cj]) < centroid_merge_sim:
@@ -259,30 +349,88 @@ def _cluster_embeddings(
         merged_main.pop(cj)
 
     centroids = [centroid_of(c) for c in merged_main]
+    merged_mm_maps = [_cluster_mm_map(c) for c in merged_main] if mm_labels else []
     # 每个 seed 对应的簇编号
     seg_cluster: dict[int, int] = {}
     for cid, members in enumerate(merged_main):
         for m in members:
             seg_cluster[seed_idxs[m]] = cid
 
-    # 3) 孤立种子 & 短句回吸：优先归入余弦相似度 >= assign_sim 的最近常驻说话人
+    # 3) 孤立种子回吸：优先归入余弦相似度 >= assign_sim 的最近常驻说话人（尊重同窗多模态异标）
     extra_clusters: list[list[int]] = []
     for c in solo_cl:
         seg_i = seed_idxs[c[0]]
         vec = embs[seg_i]
-        sims = [float(np.dot(vec, ctr)) for ctr in centroids]
-        best_cid = int(np.argmax(sims))
-        if sims[best_cid] >= assign_sim:
+        ms = mm_labels.get(seg_i)
+        best_cid, best_sc = -1, -2.0
+        for cid, ctr in enumerate(centroids):
+            sc = float(np.dot(vec, ctr))
+            if ms and merged_mm_maps and ms[0] in merged_mm_maps[cid]:
+                if ms[1] not in merged_mm_maps[cid][ms[0]]:
+                    sc -= 0.25
+                elif sc >= 0.28:
+                    sc += 0.06
+            if sc > best_sc:
+                best_sc, best_cid = sc, cid
+        if best_cid >= 0 and best_sc >= assign_sim:
             seg_cluster[seg_i] = best_cid
         else:
             extra_clusters.append([seg_i])
 
-    # 未进种子的极短句（0.28s–0.75s）：声纹信噪比低，宁缺毋滥——
+    # 3b) 多模态窗内组校验 + 声纹盲区补位（重叠段、极短段）+ 轻度情绪漂移修正
+    mm_group_map: dict[tuple[str, str], int] = {}
+    if mm_labels:
+        grp_votes: dict[tuple[str, str], dict[int, float]] = {}
+        grp_tot: dict[tuple[str, str], float] = {}
+        for seg_i, key in mm_labels.items():
+            if seg_i in ov_set or seg_i not in seg_cluster:
+                continue
+            dur = float(segs[seg_i]["end"]) - float(segs[seg_i]["start"])
+            if dur < _SEED_MIN_DUR:
+                continue
+            v = grp_votes.setdefault(key, {})
+            v[seg_cluster[seg_i]] = v.get(seg_cluster[seg_i], 0.0) + dur
+            grp_tot[key] = grp_tot.get(key, 0.0) + dur
+        for key, votes in grp_votes.items():
+            tot = grp_tot.get(key, 0.0)
+            best_cid, best_dur = max(votes.items(), key=lambda kv: kv[1])
+            # 要求该窗内组有 >=1.0s 干净长句支撑且单一簇占时长 >=65%（自动拒绝混杂的懒标组）
+            if tot >= 1.0 and (best_dur / tot) >= 0.65:
+                mm_group_map[key] = best_cid
+
+        cluster_sizes: dict[int, int] = {}
+        for cid in seg_cluster.values():
+            cluster_sizes[cid] = cluster_sizes.get(cid, 0) + 1
+
+        for seg_i, key in sorted(mm_labels.items()):
+            target_cid = mm_group_map.get(key)
+            if target_cid is None:
+                continue
+            dur = float(segs[seg_i]["end"]) - float(segs[seg_i]["start"])
+            if seg_i in ov_set:
+                seg_cluster[seg_i] = target_cid
+            elif seg_i not in seg_cluster:
+                # 极短段（含 <0.28s 无法提声纹段）或声纹未入簇孤立段：干净补位
+                if dur >= _SEED_MIN_DUR and seg_i in embs and target_cid < len(centroids):
+                    if float(np.dot(embs[seg_i], centroids[target_cid])) < 0.22:
+                        continue
+                seg_cluster[seg_i] = target_cid
+            elif seg_cluster[seg_i] != target_cid and seg_i in embs and target_cid < len(centroids):
+                cur_cid = seg_cluster[seg_i]
+                cur_sz = cluster_sizes.get(cur_cid, 0)
+                tgt_sz = cluster_sizes.get(target_cid, 0)
+                # 仅当当前簇明显偏小（<8 句且小于同窗目标簇，疑似情绪变声裂出的小簇）且与目标质心声纹匹配较强（>=0.42）时修正漂移
+                if cur_sz < 8 and cur_sz < tgt_sz:
+                    sim_tgt = float(np.dot(embs[seg_i], centroids[target_cid]))
+                    if sim_tgt >= 0.42:
+                        seg_cluster[seg_i] = target_cid
+
+    # 3c) 未进种子的极短句（0.28s–0.75s，且未被多模态盲区补位）：声纹信噪比低，宁缺毋滥——
     # 1) 余弦相似度达到高置信门槛（>= _SHORT_ASSIGN_SIM，默认 0.50）直接归入；
-    # 2) 若紧挨前/后已标注句（<=0.35s）、云端原始标签无冲突，且与该邻居质心有中等匹配（>=0.36），则继承邻居；
+    # 2) 若紧挨前/后已标注句（<=0.35s）、云端与多模态原始标签均无冲突，且与该邻居质心有中等匹配（>=0.36），则继承邻居；
     # 3) 其余拿不准的极短段留空，避免错标假说话人阻断下游语义合屏。
     for seg_i in sorted(embs):
-        if seg_i in seg_cluster or any(seg_i in ec for ec in extra_clusters):
+        if seg_i in seg_cluster or seg_i in ov_set or any(seg_i in ec for ec in extra_clusters):
             continue
         vec = embs[seg_i]
         sims = [float(np.dot(vec, ctr)) for ctr in centroids]
@@ -291,6 +439,7 @@ def _cluster_embeddings(
             seg_cluster[seg_i] = best_cid
             continue
         cur_orig = (segs[seg_i].get("speaker") or "").strip()
+        cur_mm = mm_labels.get(seg_i)
         picked_nb: int | None = None
         picked_sim = 0.36
         for nb_i in (seg_i - 1, seg_i + 1):
@@ -306,6 +455,9 @@ def _cluster_embeddings(
             nb_orig = (segs[nb_i].get("speaker") or "").strip()
             if cur_orig and nb_orig and cur_orig != nb_orig:
                 continue
+            nb_mm = mm_labels.get(nb_i)
+            if cur_mm and nb_mm and cur_mm[0] == nb_mm[0] and cur_mm[1] != nb_mm[1]:
+                continue
             nb_cid = seg_cluster[nb_i]
             if nb_cid < len(centroids) and sims[nb_cid] >= picked_sim:
                 picked_sim = sims[nb_cid]
@@ -317,7 +469,7 @@ def _cluster_embeddings(
     next_cid = len(merged_main)
     for ec in extra_clusters:
         seg_i = ec[0]
-        if float(segs[seg_i]["end"]) - float(segs[seg_i]["start"]) >= _SOLO_NEW_CLUSTER_MIN_DUR:
+        if seg_i not in seg_cluster and float(segs[seg_i]["end"]) - float(segs[seg_i]["start"]) >= _SOLO_NEW_CLUSTER_MIN_DUR:
             seg_cluster[seg_i] = next_cid
             next_cid += 1
 
@@ -452,6 +604,7 @@ def diarize_segments(
         return segs
 
     had_cloud = any((s.get("speaker") or "").strip() for s in segs)
+    had_mm = any((s.get("mm_speaker") or "").strip() for s in segs)
     assigned = _cluster_embeddings(embs, segs)
     if not assigned:
         return segs
@@ -461,9 +614,10 @@ def diarize_segments(
     if known_voices:
         from ..core import voices as voices_mod
 
+        ov_for_v = _detect_overlaps(segs) if had_mm else set()
         by_lbl: dict[str, list[tuple[np.ndarray, float]]] = {}
         for seg_i, lbl in assigned.items():
-            if seg_i not in embs:
+            if seg_i not in embs or seg_i in ov_for_v:
                 continue
             dur = min(8.0, max(0.25, float(segs[seg_i]["end"]) - float(segs[seg_i]["start"])))
             by_lbl.setdefault(lbl, []).append((embs[seg_i], dur))
@@ -490,8 +644,9 @@ def diarize_segments(
             s.pop("speaker", None)
 
     n_spks = len(set(assigned.values()))
-    mode_lbl = "跨块声纹统一" if had_cloud else "离线声纹分离"
-    log(f"说话人{mode_lbl}（CAM++）：覆盖 {len(assigned)}/{len(out)} 段，识别出 {n_spks} 位说话人")
+    mode_lbl = "跨块声纹统一" if (had_cloud or had_mm) else "离线声纹分离"
+    mm_note = "（含多模态窗内辅助）" if had_mm else ""
+    log(f"说话人{mode_lbl}（CAM++）{mm_note}：覆盖 {len(assigned)}/{len(out)} 段，识别出 {n_spks} 位说话人")
     if voice_map:
         pairs_s = "、".join(
             f"{lbl}→{name}({sim:.2f})"
