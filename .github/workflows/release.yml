@@ -175,6 +175,8 @@ jobs:
 
       - name: Prepare ffmpeg
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           if [ "${RUNNER_OS}" = "macOS" ] && [ "${{ steps.macos-ffmpeg-cache.outputs.cache-hit }}" = "true" ]; then
             uv run --no-sync python packaging/fetch_ffmpeg.py --verify-only

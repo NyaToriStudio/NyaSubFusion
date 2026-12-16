@@ -5,16 +5,114 @@
     .venv/Scripts/python packaging/fetch_ffmpeg.py   # Windows
     .venv/bin/python packaging/fetch_ffmpeg.py       # macOS
 """
+import json
+import os
+import re
 import shutil
 import subprocess
 import sys
+import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
 
 ASSET = "ffmpeg-n8.1-latest-win64-gpl-shared-8.1"
 URL = f"https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/{ASSET}.zip"
+RELEASES_API = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases?per_page=10"
 OUT = Path(__file__).resolve().parents[1] / "build" / "ffmpeg"
+
+
+def _http_headers(api: bool = False) -> dict[str, str]:
+    hdrs = {"User-Agent": "NyaSubFusion-packaging"}
+    if api:
+        hdrs["Accept"] = "application/vnd.github+json"
+        token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+    return hdrs
+
+
+def _pick_win_asset_from_releases(releases: list[dict]) -> tuple[str, str] | None:
+    """从 BtbN/FFmpeg-Builds 最近的 releases 中挑一个 win64-gpl-shared zip（优先 8.1 稳定分支，其次最新稳定分支，最后 master）。"""
+    patterns = (
+        re.compile(r"^ffmpeg-n8\.1.*-win64-gpl-shared-8\.1\.zip$"),
+        re.compile(r"^ffmpeg-n\d+\.\d+.*-win64-gpl-shared-\d+\.\d+\.zip$"),
+        re.compile(r"^ffmpeg-.*-win64-gpl-shared\.zip$"),
+    )
+    for pat in patterns:
+        best: tuple[tuple[int, ...], str, str] | None = None
+        for rel in releases:
+            for asset in rel.get("assets") or ():
+                name = asset.get("name") or ""
+                dl = asset.get("browser_download_url") or ""
+                if not dl or not pat.match(name):
+                    continue
+                m = re.search(r"-(\d+)\.(\d+)\.zip$", name)
+                ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+                if best is None or ver > best[0]:
+                    best = (ver, name, dl)
+            if best is not None:
+                return best[1], best[2]
+    return None
+
+
+def _download_with_retry(url: str, dst: Path, retries: int = 3) -> None:
+    part = dst.with_suffix(dst.suffix + ".part")
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            req = urllib.request.Request(url, headers=_http_headers())
+            with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as fp:
+                shutil.copyfileobj(resp, fp, length=1024 * 256)
+            part.replace(dst)
+            return
+        except urllib.error.HTTPError as exc:
+            part.unlink(missing_ok=True)
+            if exc.code == 404:
+                raise
+            last_err = exc
+        except Exception as exc:
+            part.unlink(missing_ok=True)
+            last_err = exc
+        if attempt < retries:
+            time.sleep(2 * attempt)
+    raise RuntimeError(f"下载失败（重试 {retries} 次）：{url}") from last_err
+
+
+def _fetch_win_zip() -> Path:
+    zpath = OUT / f"{ASSET}.zip"
+    if zpath.exists():
+        return zpath
+    print(f"下载 {URL}")
+    try:
+        _download_with_retry(URL, zpath)
+        return zpath
+    except Exception as exc:
+        print(f"固定 latest 链接不可用（{exc}），改从 BtbN/FFmpeg-Builds Releases API 解析最新构建…")
+    releases = None
+    last_api_err: Exception | None = None
+    for attempt in range(1, 4):
+        try:
+            req = urllib.request.Request(RELEASES_API, headers=_http_headers(api=True))
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                releases = json.loads(resp.read().decode("utf-8"))
+            break
+        except Exception as exc:
+            last_api_err = exc
+            if attempt < 3:
+                time.sleep(2 * attempt)
+    if releases is None:
+        raise RuntimeError(f"查询 BtbN/FFmpeg-Builds Releases API 失败：{last_api_err}") from last_api_err
+    picked = _pick_win_asset_from_releases(releases)
+    if not picked:
+        raise SystemExit("无法在 BtbN/FFmpeg-Builds 中找到可用的 win64-gpl-shared.zip")
+    name, dl_url = picked
+    zpath = OUT / name
+    if not zpath.exists():
+        print(f"回退下载 {dl_url}")
+        _download_with_retry(dl_url, zpath)
+    return zpath
 
 
 def _macos_rpaths(binary: Path) -> list[Path]:
@@ -135,10 +233,7 @@ def main():
     if sys.platform == "darwin":
         return _fetch_macos(verify_only=verify_only)
     OUT.mkdir(parents=True, exist_ok=True)
-    zpath = OUT / f"{ASSET}.zip"
-    if not zpath.exists():
-        print(f"下载 {URL}")
-        urllib.request.urlretrieve(URL, zpath)
+    zpath = _fetch_win_zip()
     bin_dir = OUT / "bin"
     shutil.rmtree(bin_dir, ignore_errors=True)
     bin_dir.mkdir()
