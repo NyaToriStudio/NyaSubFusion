@@ -1,6 +1,6 @@
 [project]
 name = "nyasub"
-version = "0.10.0-beta.10"
+version = "0.10.0-beta.11"
 description = "通用、可视化、可配置的多源字幕生成与翻译工具（内核）"
 readme = "README.md"
 requires-python = ">=3.11"
