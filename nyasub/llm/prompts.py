@@ -18,6 +18,11 @@ def is_asr_only(items) -> bool:
     return bool(items) and all(it.get("src") == "asr" for it in items)
 
 
+def is_asr_speech_primary(items) -> bool:
+    """本集是否以语音识别为台词主来源（有 asr 且无自带官方字幕 subs；允许含少量画面字 OCR）。"""
+    return bool(items) and any(it.get("src") == "asr" for it in items) and not any(it.get("src") == "subs" for it in items)
+
+
 def _kind_hint(content_kind: str = "auto") -> str:
     if content_kind in ("anime", "drama"):
         return ("\n- 类型区分：角色内心独白、回忆自述标为 monologue（保留角色第一人称口吻）；"
@@ -269,7 +274,10 @@ def chunk_prompt(chunk, gl_text, summary, context_cues, tgt_code, memory=()) -> 
 
 # ---------- 整理（只出原文）→ 翻译（只翻一次）。上面的 chunk_system / chunk_prompt 是两件事一起做的，导出任务模式还在用 ----------
 def organize_system(src, context: str, synopsis: str = "",
-                    skip_sound_annotations: bool = False, asr_only: bool = False, content_kind: str = "auto") -> str:
+                    skip_sound_annotations: bool = False, asr_only: bool = False,
+                    merge_asr_speech: bool | None = None, content_kind: str = "auto") -> str:
+    if merge_asr_speech is None:
+        merge_asr_speech = asr_only
     notes = src.prompt_source_notes(with_tr=False)
     types = "dialogue|monologue|narration|info|song" if skip_sound_annotations else "dialogue|monologue|narration|info|song|sfx"
     extra = f"\n{_sound_annotation_rule(8, with_tr=False)}" if skip_sound_annotations else ""
@@ -284,6 +292,21 @@ def organize_system(src, context: str, synopsis: str = "",
         "只把明显的纯噪音、无意义单字拟声、或确凿的识别幻觉放进 drop，不要因为语句略生硬或夹杂外语就轻易丢弃。"
         if asr_only else
         "5. 语音识别条目：确实有意义、而且画面和字幕里都没有的台词、独白或歌词（歌曲标为 song），单独成一条 cue；与前后字幕重复、听错、噪音、无意义的，放进 drop。"
+    )
+    same_src_rule = (
+        "   画面字（o*）前后几条各自成一条 cue，不要把先后出现的画面字强行合并；\n"
+        "   语音识别条目（a*）是按语音停顿粗切的，若同一说话人紧接着说出明显属于同一句台词或同一意群的碎段，请像人工字幕组一样按自然阅读节奏保守合屏（src 按顺序列出合并的 a* id，orig 自然连成一句，纯语音合屏里不要塞“｜”）：\n"
+        "     - 适合合屏：前段以顿号/逗号/接续助词停顿未说完、紧接着说出的主句或倒装补语、犹豫或断续连续列举的称呼/短词（例如「浜路、」+「荘介、」+「四白。」合成「浜路、荘介、四白。」）、同一人在同一气息内脱口连出的极短寒暄/呼喊+紧随短句（如「こんにちは。」+「犬川ですが。」或「荘兄、」+「教会行ってもいい？」）。\n"
+        "     - 合屏上限：合并后总时长尽量不超过约 5.5 秒、原文尽量不超过约 28 字（一般 2～3 条，最多 4 条），且相邻两条间隔一般不超过约 1.8 秒。\n"
+        "     - 严禁合屏：确定换了说话人、话题/场景明显切换、两句已是各自完整独立的句子（合并后过长或影响节奏）、歌词（song），或任何画面说明文字（info）。\n"
+        "     - 说话人提示：时长不足 0.8 秒的极短语音段声纹容易抖动（可能无标签或偶发错标匿名编号 S*）；若语义、语气与时间上明显是同一人一口气接着说的话（尤其紧接在已命名角色前后），按上下文判断是否合屏，不要只因极短段无标签或匿名 S* 抖动就机械拆碎；但能确定是两位不同角色的一问一答绝不能合并。"
+        if merge_asr_speech else
+        "   同一个来源里前后几条（原来就是分开的几屏）各自成一条 cue，就算连起来是一句话也不要合并（行尾有“➡”的除外）：要不要合成一条，翻译时按译文再定。"
+    )
+    rule4_split = (
+        "（需要换行用换行符；跨来源合并字幕与画面字时在交界处用“｜”分屏，纯语音条目 a* 合屏成一句时直接自然连写、不要插“｜”；同一条字幕里的“ / ”不是分屏，不要换成“｜”）"
+        if merge_asr_speech else
+        "（需要换行用换行符；合并了几条来源时，在来源和来源的交界处用“｜”分屏；同一条字幕里的“ / ”不是分屏，不要换成“｜”）"
     )
     return f"""你是资深{src.name}影视字幕编辑。背景资料：
 {_background(context, synopsis)}
@@ -300,7 +323,7 @@ def organize_system(src, context: str, synopsis: str = "",
 规则：
 1. 每个输入 id 必须且只能出现一次：要么在某条 cue 的 src 里，要么在 drop 里。
 2. 同一句话被拆在字幕和画面字里（半句在这、半句在那），或者两边内容重复时，合并成一条 cue，src 列出全部来源 id；只合并时间上相邻（间隔不超过约 2 秒）的条目。
-   同一个来源里前后几条（原来就是分开的几屏）各自成一条 cue，就算连起来是一句话也不要合并（行尾有“➡”的除外）：要不要合成一条，翻译时按译文再定。
+{same_src_rule}
    画面上先后出现的几块说明文字（演职员表一张张换、标签一个个出来）也各自成一条，不要用“｜”接成一条；
    同一块字被识别成了几条（内容重复、两行被分开识别、同一张演职员表读了两遍）才合成一条，orig 里只写一遍。
    同一时刻画面上相距较远的独立说明标签（例如地图上的不同地标、y 坐标明显隔开超过约 1.5 倍字高）各自单独成一条 info，不要强行合并；确实属于同一块多行画面字并合并时，orig 行序须严格按画面几何阅读顺序（横排 y 从上到下，竖排 x 从右到左），不要颠倒。
@@ -311,7 +334,7 @@ def organize_system(src, context: str, synopsis: str = "",
    就算内容相关、时间重叠，也绝不能和字幕 / 语音 / 画面台词合成一条：它单独成一条 type 为 info 的 cue。
 3. cue 按时间顺序输出。不要自己编时间，时间由 src 决定。
 4. 字幕（subs）是官方文字：orig 里照抄字幕的字，人名等任何字都不要改（只能去掉换行）。OCR 错字结合上下文、语音参考和术语表纠正后写进 orig。
-   条目里的“ / ”表示原来的换行，orig 里不要写“ / ”或“／”（需要换行用换行符；合并了几条来源时，在来源和来源的交界处用“｜”分屏；同一条字幕里的“ / ”不是分屏，不要换成“｜”）。
+   条目里的“ / ”表示原来的换行，orig 里不要写“ / ”或“／”{rule4_split}。
    “ ‖ ”表示这里换了一个人说话（同一条字幕里两个人各说一句）：orig 里两个人的话用换行符分开，不要接成一句，也不要写“‖”。
 {rule5}
 6. 画面文字只保留节目后期加上的字幕：采访台词、人名条、地名、说明文字、章节标题、过场大字 / 诗意短句、资料来源。
@@ -349,7 +372,7 @@ def translate_rules(tgt, tgt_opts: dict) -> str:
     return f"""输出 JSON：{{"items": [{{"ids": ["q12"], "tr": "译文"}}, {{"ids": ["q13", "q14"], "tr": "合成一条的译文"}}]}}，
 要翻的每个 id 都要出现且只出现一次；一般一条字幕一项（ids 里只有它自己）。
 - 合成一条：同一个人说的一句话被拆在相邻几条字幕里（原来是前后几屏），按原来的分法拆开，{tgt.name}就不通顺（语序要颠倒、半句话没法单独译）时，
-  可以把这几条（最多 4 条、连续、都是对话或都是独白或都是旁白、间隔不超过 2 秒，且不是不同说话人）写进同一项的 ids，合成一条翻译；能一条一条译通顺的不要合，不同说话人严禁合并。
+  可以把这几条（最多 4 条、连续、都是对话或都是独白或都是旁白、间隔不超过 2 秒，且不是不同说话人）写进同一项的 ids，合成一条翻译；能一条一条译通顺的不要合，标了不同说话人的严禁合并（未标说话人的短句结合上下文判断即可）。
   合成的那条原文就是这几条按顺序用“｜”接起来：译文能按原来的几屏分开就用“｜”分成同样多段（语序可以在段之间微调），实在分不开就写成一段。
 - 原文里的“｜”是分屏标记：译文要分成同样多段，每段的主要信息与原文同一段对应。
 {SUBTITLE_FLOW_RULES}

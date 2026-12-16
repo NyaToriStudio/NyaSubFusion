@@ -118,9 +118,21 @@ def make_cue(srcs, orig, tr, tgt, typ, src_lang, fallback=False):
         flags.append("conflict")
     if fallback:
         flags.append("llm_fallback")
-    spks = [s.get("speaker") for s in srcs if (s.get("speaker") or "").strip()]
-    if spks and len(set(spks)) == 1:
-        cue["speaker"] = spks[0]
+    spk_durs: dict[str, float] = {}
+    for s in srcs:
+        sp = (s.get("speaker") or "").strip()
+        if sp:
+            spk_durs[sp] = spk_durs.get(sp, 0.0) + max(0.1, float(s.get("end", 0)) - float(s.get("start", 0)))
+    if len(spk_durs) == 1:
+        cue["speaker"] = next(iter(spk_durs))
+    elif len(spk_durs) > 1:
+        named = [sp for sp in spk_durs if not (sp.startswith("S") and sp[1:].isdigit())]
+        if len(named) == 1:
+            cue["speaker"] = named[0]
+        else:
+            best_sp, best_d = max(spk_durs.items(), key=lambda kv: kv[1])
+            if best_d >= 0.6 * sum(spk_durs.values()):
+                cue["speaker"] = best_sp
     cue["flags"] = flags
     return cue
 
@@ -434,6 +446,7 @@ def organize_api(items, cfg, cache_dir, src_code, known_terms):
     tgt = lang.get(tgt_code)
 
     asr_only = prompts.is_asr_only(items)
+    merge_asr_speech = prompts.is_asr_speech_primary(items)
     content_kind = getattr(cfg.project, "content_kind", "auto") or "auto"
 
     log("生成术语表 / 本集概要")
@@ -448,7 +461,8 @@ def organize_api(items, cfg, cache_dir, src_code, known_terms):
 
     skip_sound = bool(cfg.subs.skip_sound_annotations)
     system = prompts.organize_system(src, cfg.project.context, cfg.project.synopsis,
-                                     skip_sound_annotations=skip_sound, asr_only=asr_only, content_kind=content_kind)
+                                     skip_sound_annotations=skip_sound, asr_only=asr_only,
+                                     merge_asr_speech=merge_asr_speech, content_kind=content_kind)
     chunks = chunk_items(items, cfg.llm.chunk_seconds, cfg.llm.chunk_max_items)
     all_cues = []
     for i, chunk in enumerate(chunks, 1):
@@ -508,6 +522,10 @@ def merge_cues(group, tr, tgt_code):
         c.update(start=min(g["start"] for g in group), end=max(g["end"] for g in group), sources=srcs, flags=flags,
                  onscreen=any(g.get("onscreen") for g in group),
                  orig=dict(group[0]["orig"], text="｜".join(g["orig"]["text"] for g in group)))
+        if not (c.get("speaker") or "").strip():
+            spk = next((g["speaker"] for g in group if (g.get("speaker") or "").strip()), None)
+            if spk:
+                c["speaker"] = spk
     c["tr"] = {**(c.get("tr") or {}), tgt_code: {"text": tr}}
     return c
 

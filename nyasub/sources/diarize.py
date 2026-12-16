@@ -19,7 +19,7 @@ import numpy as np
 
 from ..env import check_cancel, log
 
-DIARIZE_V = 1
+DIARIZE_V = 2
 CAMPP_REPO = "Wespeaker/wespeaker-voxceleb-campplus-LM"
 CAMPP_FILE = "voxceleb_CAM++_LM.onnx"
 
@@ -29,8 +29,10 @@ _HOP_LEN = 160       # 10ms @ 16kHz
 _N_FFT = 512
 _N_MELS = 80
 _MAX_FRAMES = 500    # 单段最多取 5 秒声纹特征（避免超长段占内存）
-_SEED_MIN_DUR = 0.60 # 用于凝聚聚类种子的最短语音时长（秒）
+_SEED_MIN_DUR = 0.75 # 用于凝聚聚类种子的最短语音时长（秒；避开 <0.75s 极短片段高噪声声纹）
 _EMB_MIN_DUR = 0.28  # 提取声纹的最短语音时长（秒）
+_SHORT_ASSIGN_SIM = 0.50       # <0.75s 极短段独立回吸的保守余弦门槛（拿不准宁可留空，不贴假说话人标签）
+_SOLO_NEW_CLUSTER_MIN_DUR = 2.0  # 孤立单句新开独立说话人编号的最短时长（避免 1s 哭喊/感叹碎成几十人）
 
 _MODEL_LOCK = threading.Lock()
 _CACHED_SESS = None
@@ -275,25 +277,47 @@ def _cluster_embeddings(
         else:
             extra_clusters.append([seg_i])
 
-    # 未进种子的短句（0.28s–0.60s）：带轻微相邻连贯奖励（+0.05）匹配最近质心
+    # 未进种子的极短句（0.28s–0.75s）：声纹信噪比低，宁缺毋滥——
+    # 1) 余弦相似度达到高置信门槛（>= _SHORT_ASSIGN_SIM，默认 0.50）直接归入；
+    # 2) 若紧挨前/后已标注句（<=0.35s）、云端原始标签无冲突，且与该邻居质心有中等匹配（>=0.36），则继承邻居；
+    # 3) 其余拿不准的极短段留空，避免错标假说话人阻断下游语义合屏。
     for seg_i in sorted(embs):
         if seg_i in seg_cluster or any(seg_i in ec for ec in extra_clusters):
             continue
         vec = embs[seg_i]
-        best_cid, best_sc = -1, -2.0
-        prev_cid = seg_cluster.get(seg_i - 1) if (seg_i > 0 and float(segs[seg_i]["start"]) - float(segs[seg_i - 1]["end"]) <= 0.8) else None
-        for cid, ctr in enumerate(centroids):
-            sc = float(np.dot(vec, ctr)) + (0.05 if cid == prev_cid else 0.0)
-            if sc > best_sc:
-                best_sc, best_cid = sc, cid
-        if best_cid >= 0 and best_sc >= assign_sim:
+        sims = [float(np.dot(vec, ctr)) for ctr in centroids]
+        best_cid = int(np.argmax(sims))
+        if sims[best_cid] >= _SHORT_ASSIGN_SIM:
             seg_cluster[seg_i] = best_cid
+            continue
+        cur_orig = (segs[seg_i].get("speaker") or "").strip()
+        picked_nb: int | None = None
+        picked_sim = 0.36
+        for nb_i in (seg_i - 1, seg_i + 1):
+            if not (0 <= nb_i < len(segs)) or nb_i not in seg_cluster:
+                continue
+            gap = (
+                float(segs[seg_i]["start"]) - float(segs[nb_i]["end"])
+                if nb_i < seg_i
+                else float(segs[nb_i]["start"]) - float(segs[seg_i]["end"])
+            )
+            if gap > 0.35 or gap < -0.15:
+                continue
+            nb_orig = (segs[nb_i].get("speaker") or "").strip()
+            if cur_orig and nb_orig and cur_orig != nb_orig:
+                continue
+            nb_cid = seg_cluster[nb_i]
+            if nb_cid < len(centroids) and sims[nb_cid] >= picked_sim:
+                picked_sim = sims[nb_cid]
+                picked_nb = nb_cid
+        if picked_nb is not None:
+            seg_cluster[seg_i] = picked_nb
 
-    # 给保留下来的独立孤立段分配新簇编号（仅限 >=1.0s 的清晰非噪声段，避免单字语气词碎成几十人）
+    # 给保留下来的独立孤立段分配新簇编号（仅限 >= _SOLO_NEW_CLUSTER_MIN_DUR 的长独白/客串，避免 1s 喊叫碎成几十人）
     next_cid = len(merged_main)
     for ec in extra_clusters:
         seg_i = ec[0]
-        if float(segs[seg_i]["end"]) - float(segs[seg_i]["start"]) >= 1.0:
+        if float(segs[seg_i]["end"]) - float(segs[seg_i]["start"]) >= _SOLO_NEW_CLUSTER_MIN_DUR:
             seg_cluster[seg_i] = next_cid
             next_cid += 1
 
@@ -453,11 +477,17 @@ def diarize_segments(
 
     out = [dict(s) for s in segs]
     named_re = lambda spk: bool(spk) and not (spk.startswith("S") and spk[1:].isdigit())
-    for i, lbl in assigned.items():
-        # 已经由多模态精校/人工标出的具体角色名不被匿名编号覆盖
-        if named_re((out[i].get("speaker") or "").strip()):
+    for i, s in enumerate(out):
+        cur_spk = (s.get("speaker") or "").strip()
+        if named_re(cur_spk):
+            # 已经由多模态精校/人工标出的具体角色名不被覆盖
             continue
-        out[i]["speaker"] = voice_map[lbl][0] if lbl in voice_map else lbl
+        if i in assigned:
+            lbl = assigned[i]
+            s["speaker"] = voice_map[lbl][0] if lbl in voice_map else lbl
+        elif cur_spk:
+            # 未通过高置信度全局聚类的极短段/孤立段：清掉旧局部切片匿名编号 S*，避免与全局编号串台或误导下游合屏
+            s.pop("speaker", None)
 
     n_spks = len(set(assigned.values()))
     mode_lbl = "跨块声纹统一" if had_cloud else "离线声纹分离"

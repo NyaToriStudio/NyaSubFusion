@@ -460,3 +460,124 @@ def test_int8_forced_aligners_always_use_cpu_provider(tmp_path, monkeypatch):
     forced_align._SESSION_CACHE.clear()
     forced_align._load_model({"download_root": str(m_dir)})
     assert seen_providers[-1] == ["CPUExecutionProvider"]
+
+
+def test_diarize_conservative_short_segments_and_solo_threshold(tmp_path, monkeypatch):
+    """<0.75s 极短段在低置信度且无紧密邻居时应留空并清掉旧局部 S* 标签，
+    高置信度(>=0.50)或紧邻(gap<=0.35s, sim>=0.36)可归并；<2.0s 孤立单句不开新说话人，>=2.0s 孤立长句允许开新编号。"""
+    wav = tmp_path / "vocals.wav"
+    _write_wav(wav, np.zeros(SR * 30, dtype=np.float32))
+
+    # 构造正交单位向量：vA, vB, vNoise(与 vA 约 0.40 相似度), vSolo1, vSolo2
+    vA = np.zeros(512, dtype=np.float32)
+    vA[0] = 1.0
+    vB = np.zeros(512, dtype=np.float32)
+    vB[1] = 1.0
+    v_med = 0.40 * vA + float(np.sqrt(1 - 0.40**2)) * (np.eye(512, dtype=np.float32)[2])
+    v_med /= np.linalg.norm(v_med)
+    v_hi = 0.65 * vA + float(np.sqrt(1 - 0.65**2)) * (np.eye(512, dtype=np.float32)[3])
+    v_hi /= np.linalg.norm(v_hi)
+    v_solo_short = np.eye(512, dtype=np.float32)[4]
+    v_solo_long = np.eye(512, dtype=np.float32)[5]
+
+    segs = [
+        # 主角 A（两段 >=0.75s 形成簇 S1）
+        {"id": "a1", "start": 1.0, "end": 2.5, "text": "浜路、お前もか", "speaker": "S1"},
+        {"id": "a2", "start": 3.0, "end": 4.5, "text": "早く戻ろう", "speaker": "S1"},
+        # 主角 B（两段 >=0.75s 形成簇 S2）
+        {"id": "a3", "start": 6.0, "end": 7.5, "text": "分かった", "speaker": "S2"},
+        {"id": "a4", "start": 8.0, "end": 9.5, "text": "急ごう", "speaker": "S2"},
+        # 1) 极短段(0.50s) + 中等相似度(0.40) + 远离邻居(gap=2.0s) + 带旧局部 S2 → 应留空且剥离 S2
+        {"id": "a5", "start": 11.5, "end": 12.0, "text": "浜路、", "speaker": "S2"},
+        # 2) 极短段(0.50s) + 高相似度(0.65) → 直接归入 A (S1)
+        {"id": "a6", "start": 14.0, "end": 14.5, "text": "荘介、", "speaker": "S2"},
+        # 3) 极短段(0.50s) + 紧挨 a1 后的主句（gap=0.20s, sim=0.40, 无冲突标签）→ 继承邻居 A (S1)
+        {"id": "a7", "start": 16.0, "end": 17.5, "text": "こっちだ", "speaker": "S1"},
+        {"id": "a8", "start": 17.7, "end": 18.2, "text": "四白。", "speaker": "S1"},
+        # 4) 孤立 1.2s 短喊叫（<2.0s）→ 不应新开 S3，且清掉旧局部 S9
+        {"id": "a9", "start": 20.0, "end": 21.2, "text": "うわっ！", "speaker": "S9"},
+        # 5) 孤立 2.5s 客串独白（>=2.0s）→ 允许新开 S3
+        {"id": "a10", "start": 23.0, "end": 25.5, "text": "この村はもう終わりだ", "speaker": "S8"},
+        # 6) 已具名极短段 → 保留角色名不被剥离
+        {"id": "a11", "start": 27.0, "end": 27.5, "text": "信乃！", "speaker": "浜路"},
+    ]
+    embs_seq = iter([vA, vA, vB, vB, v_med, v_hi, vA, v_med, v_solo_short, v_solo_long, v_med])
+    monkeypatch.setattr(diarize, "_load_session", lambda c=None: object())
+    monkeypatch.setattr(diarize, "_extract_emb", lambda _s, _x: next(embs_seq))
+
+    out = diarize.diarize_segments(segs, wav)
+    by_id = {s["id"]: s.get("speaker") for s in out}
+    assert by_id["a1"] == by_id["a2"] == by_id["a7"]
+    spk_a = by_id["a1"]
+    assert by_id["a3"] == by_id["a4"] and by_id["a3"] != spk_a
+    # 不确定极短段留空（旧局部 S2 已剥离）
+    assert by_id["a5"] is None
+    # 高置信度极短段命中 A
+    assert by_id["a6"] == spk_a
+    # 紧邻耦合极短段命中 A
+    assert by_id["a8"] == spk_a
+    # <2.0s 孤立短段不开新编号且清掉旧 S9
+    assert by_id["a9"] is None
+    # >=2.0s 孤立客串保留新编号
+    assert by_id["a10"] is not None and by_id["a10"] not in (spk_a, by_id["a3"])
+    # 已具名角色保留
+    assert by_id["a11"] == "浜路"
+
+
+def test_asr_speech_primary_prompt_and_merged_speaker_preservation():
+    """纯 ASR + 少量画面字 OCR（无 subs）启用语义合屏提示；有 subs 时严格保持旧非合屏规则；
+    合并多来源 cue 时保留具名/主导说话人。"""
+    from nyasub import lang
+    from nyasub.llm import prompts, translate
+
+    asr_plus_ocr = [
+        {"id": "a1", "src": "asr", "start": 1.0, "end": 1.6, "text": "浜路、"},
+        {"id": "o1", "src": "info", "start": 5.0, "end": 8.0, "text": "第一話"},
+    ]
+    with_subs = [
+        {"id": "c1", "src": "subs", "start": 1.0, "end": 3.0, "text": "こんにちは"},
+        {"id": "a1", "src": "asr", "start": 4.0, "end": 5.0, "text": "はい"},
+    ]
+    assert prompts.is_asr_only(asr_plus_ocr) is False
+    assert prompts.is_asr_speech_primary(asr_plus_ocr) is True
+    assert prompts.is_asr_speech_primary(with_subs) is False
+
+    ja = lang.get("ja")
+    sys_merge = prompts.organize_system(ja, "", merge_asr_speech=True)
+    assert "保守合屏" in sys_merge and "纯语音合屏里不要塞“｜”" in sys_merge
+    assert "就算连起来是一句话也不要合并" not in sys_merge
+
+    sys_subs = prompts.organize_system(ja, "", merge_asr_speech=False)
+    assert "就算连起来是一句话也不要合并" in sys_subs
+    assert "保守合屏" not in sys_subs
+
+    # make_cue：1 个具名 + 1 个匿名短段 → 保留具名角色
+    cue_named = translate.make_cue(
+        [
+            {"id": "a1", "src": "asr", "start": 1.0, "end": 1.5, "text": "浜路、", "speaker": "S2"},
+            {"id": "a2", "src": "asr", "start": 1.6, "end": 2.4, "text": "荘介、", "speaker": "犬塚信乃"},
+            {"id": "a3", "src": "asr", "start": 2.5, "end": 3.0, "text": "四白。"},
+        ],
+        "浜路、荘介、四白。", "", "zh-Hans", "dialogue", "ja",
+    )
+    assert cue_named["speaker"] == "犬塚信乃"
+
+    # make_cue：纯匿名说话人按时长 >=60% 保留主导说话人
+    cue_dom = translate.make_cue(
+        [
+            {"id": "a1", "src": "asr", "start": 1.0, "end": 1.4, "text": "あの", "speaker": "S9"},
+            {"id": "a2", "src": "asr", "start": 1.5, "end": 3.5, "text": "犬川ですが。", "speaker": "S1"},
+        ],
+        "あの、犬川ですが。", "", "zh-Hans", "dialogue", "ja",
+    )
+    assert cue_dom["speaker"] == "S1"
+
+    # merge_cues：第一条无标签、第二条有标签 → 合并后保留第二条标签
+    g0 = {"id": "q1", "start": 1.0, "end": 1.5, "type": "dialogue", "sources": ["a1"], "onscreen": False,
+          "orig": {"lang": "ja", "text": "荘兄、"}, "flags": []}
+    g1 = {"id": "q2", "start": 1.6, "end": 3.0, "type": "dialogue", "sources": ["a2"], "onscreen": False,
+          "orig": {"lang": "ja", "text": "教会行ってもいい？"}, "flags": [], "speaker": "健太"}
+    assert translate.can_merge([g0, g1]) is True
+    merged = translate.merge_cues([g0, g1], "庄哥，能去教堂吗？", "zh-Hans")
+    assert merged["speaker"] == "健太"
+
