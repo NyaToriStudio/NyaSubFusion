@@ -14,6 +14,11 @@ from pathlib import Path
 ASR_DLLS = ("cublas64_12.dll", "cudnn64_9.dll")      # CTranslate2 4.x（CUDA 12）
 OCR_DLLS = ("cudart64_13.dll", "cublas64_13.dll", "cudnn64_9.dll")  # onnxruntime-gpu >=1.24（CUDA 13）
 OCR_DLLS_CU12 = ("cudart64_12.dll", "cublas64_12.dll", "cudnn64_9.dll")  # onnxruntime-gpu 1.20–1.23（CUDA 12）
+# ORT CUDA EP 稳健默认项：避开 EXHAUSTIVE 算法穷举在 cuDNN 9 上引发的首帧长卡顿/CUDNN_FE 报错，以及 kNextPowerOfTwo 显存翻倍扩张
+CUDA_EP_OPTIONS = {
+    "cudnn_conv_algo_search": "HEURISTIC",
+    "arena_extend_strategy": "kSameAsRequested",
+}
 
 
 def is_macos() -> bool:

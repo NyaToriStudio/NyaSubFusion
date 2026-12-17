@@ -369,7 +369,7 @@ export function SettingsPage({ onEditPreset }: { onEditPreset: (id: string) => v
               <option value={6}>6 路</option>
               <option value={8}>8 路</option>
             </select>
-            <span className="dim">自动：CPU 按核数开 2~4 路，CUDA 开 2 路；每增加 1 路约多占 150MB 内存（GPU 约 0.5~1GB 显存）</span>
+            <span className="dim">自动：CPU 按核数开 2~4 路，CUDA 默认 1 路（避免单卡多路争抢 cuDNN / 显存）；每增加 1 路约多占 150MB 内存（GPU 约 0.5~1GB 显存）</span>
           </div>
           <span className="lbl">单路算子线程</span>
           <div className="row">

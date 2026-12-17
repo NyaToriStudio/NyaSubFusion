@@ -3,12 +3,15 @@
 整片都扫，不只扫字幕的空档：一句话可能半句在字幕、半句在画面字上。
 识别区域可以有多个识别区和排除区（台标、固定角标）。
 """
+import gc
 import math
 import os
 import queue
 import shutil
 import statistics
+import threading
 import time
+import weakref
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
@@ -18,7 +21,7 @@ import numpy as np
 from rapidfuzz import fuzz
 from rapidfuzz.distance import Levenshtein
 
-from ..env import check_cancel, log, progress
+from ..env import Cancelled, cancel_event, check_cancel, log, progress
 from ..textutil import norm
 from . import media
 
@@ -53,7 +56,9 @@ def resolve_workers(c):
     req_intra = int(c.get("intra_threads", 0) or 0)
     ncpu = os.cpu_count() or 4
     if use_cuda:
-        w = 2 if req <= 0 else max(1, req)
+        # 单卡 CUDA 默认 1 路串行：避免多路并发创建/执行 CUDA 会话争抢 cuDNN Frontend 与显存，
+        # 触发 CUDNN_FE failure 11 或首帧死锁卡死（单路已能充分吃满显卡；用户仍可在设置里手动调高）
+        w = 1 if req <= 0 else max(1, req)
         return w, -1
     w = min(4, max(1, ncpu // 2)) if req <= 0 else max(1, req)
     if req_intra > 0:
@@ -63,7 +68,7 @@ def resolve_workers(c):
     return w, intra
 
 
-def make_engine(c, ocr_lang="japan", threads=-1, quiet=False):
+def make_engine(c, ocr_lang="japan", threads=-1, quiet=False, cuda_algo="HEURISTIC"):
     from rapidocr import LangRec, ModelType, RapidOCR
 
     if not quiet and c.get("use_cuda") and not resolve(c)["use_cuda"]:
@@ -81,6 +86,10 @@ def make_engine(c, ocr_lang="japan", threads=-1, quiet=False):
     }
     if c.get("use_cuda"):
         params["EngineConfig.onnxruntime.use_cuda"] = True
+        # RapidOCR 默认 cudnn_conv_algo_search="EXHAUSTIVE" + arena_extend_strategy="kNextPowerOfTwo"，
+        # 在 cuDNN 9 / ORT 1.24+ 上容易触发 CUDNN_FE failure 11，且动态宽度识别或重试时易首帧卡死
+        params["EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_algo_search"] = cuda_algo
+        params["EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy"] = "kSameAsRequested"
     elif threads and threads > 0:
         params["EngineConfig.onnxruntime.intra_op_num_threads"] = int(threads)
         params["EngineConfig.onnxruntime.inter_op_num_threads"] = 1
@@ -91,26 +100,146 @@ def make_engine(c, ocr_lang="japan", threads=-1, quiet=False):
 
 def _keep_raw(eng):
     """rapidocr 把认不出字的检测框直接丢掉（书法片名常常只认出一个字，其余整块没了）。
-    在它整理结果之前把检测框和识别结果留一份（eng.raw），用来找“找到位置但认不出字”的地方。"""
+    在它整理结果之前把检测框和识别结果留一份（eng.raw），用来找“找到位置但认不出字”的地方。
+    使用 weakref 避免闭包形成 eng -> build -> eng 引用环，确保失败/结束时立即释放 CUDA 会话与显存。"""
     try:
         from rapidocr.utils.process_img import map_boxes_to_original
     except ImportError:
         return
-    orig = eng.build_final_output
+    cls_build = getattr(type(eng), "build_final_output", None)
+    if callable(cls_build):
+        ref = weakref.ref(eng)
 
-    def build(ori_img, det_res, cls_res, rec_res, cropped, op_record):
-        eng.raw = []
-        raw = None
-        if det_res.boxes is not None and rec_res.txts is not None and len(det_res.boxes) == len(rec_res.txts):
-            raw = (np.array(det_res.boxes, dtype=np.float32), list(rec_res.txts), list(rec_res.scores))
-        out = orig(ori_img, det_res, cls_res, rec_res, cropped, op_record)
-        if raw is not None:
-            h, w = ori_img.shape[:2]
-            eng.raw = list(zip(map_boxes_to_original(raw[0], op_record, h, w), raw[1], raw[2]))
-        return out
+        def build(ori_img, det_res, cls_res, rec_res, cropped, op_record):
+            e = ref()
+            if e is None:
+                return None
+            e.raw = []
+            raw = None
+            if det_res.boxes is not None and rec_res.txts is not None and len(det_res.boxes) == len(rec_res.txts):
+                raw = (np.array(det_res.boxes, dtype=np.float32), list(rec_res.txts), list(rec_res.scores))
+            out = cls_build(e, ori_img, det_res, cls_res, rec_res, cropped, op_record)
+            if raw is not None:
+                h, w = ori_img.shape[:2]
+                e.raw = list(zip(map_boxes_to_original(raw[0], op_record, h, w), raw[1], raw[2]))
+            return out
+    else:
+        orig = eng.build_final_output
+
+        def build(ori_img, det_res, cls_res, rec_res, cropped, op_record):
+            eng.raw = []
+            raw = None
+            if det_res.boxes is not None and rec_res.txts is not None and len(det_res.boxes) == len(rec_res.txts):
+                raw = (np.array(det_res.boxes, dtype=np.float32), list(rec_res.txts), list(rec_res.scores))
+            out = orig(ori_img, det_res, cls_res, rec_res, cropped, op_record)
+            if raw is not None:
+                h, w = ori_img.shape[:2]
+                eng.raw = list(zip(map_boxes_to_original(raw[0], op_record, h, w), raw[1], raw[2]))
+            return out
 
     eng.raw = []
     eng.build_final_output = build
+
+
+def _is_cuda_runtime_error(exc: BaseException) -> bool:
+    """判断异常是否来自 ONNX Runtime CUDA / cuDNN 运行期故障（如 CUDNN_FE failure 11）。"""
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    return any(k in msg for k in (
+        "cudnn_fe", "cudnn_", "cuda_error", "cudaexecutionprovider",
+        "providers\\cuda", "providers/cuda", "onnxruntimeerror", "onnxruntime_pybind11_state",
+    ))
+
+
+def _brief_err(exc: BaseException) -> str:
+    lines = [ln.strip() for ln in str(exc).splitlines() if ln.strip()]
+    return (lines[-1] if lines else str(exc))[:180]
+
+
+def _probe_image(w: int, h: int) -> np.ndarray:
+    """构造与实际扫描 ROI 同尺寸（上限 1280x720）的测试图，用于顺序预热 det/cls/rec 并验证 CUDA 推理。"""
+    pw = max(64, min(int(w) or 320, 1280))
+    ph = max(64, min(int(h) or 180, 720))
+    img = np.full((ph, pw, 3), 255, dtype=np.uint8)
+    cv2.putText(img, "TEST 123", (16, min(ph - 12, max(40, ph // 2))), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 0), 3)
+    return img
+
+
+def _preload_engine_models(eng):
+    """顺序触发 RapidOCR 懒加载的 det / cls / rec 会话，避免多线程首帧竞态下载或并发初始化 CUDA/cuDNN。"""
+    for name in ("_load_det_model", "_load_cls_model", "_load_rec_model"):
+        fn = getattr(eng, name, None)
+        if callable(fn):
+            fn()
+
+
+def _active_providers(eng) -> list[str]:
+    """读取 RapidOCR 底层 ONNX Runtime 实际激活的 ExecutionProvider 列表（用于识别静默退回 CPU）。"""
+    for attr in ("text_det", "text_rec"):
+        sub = getattr(eng, attr, None)
+        wrapper = getattr(sub, "session", None)
+        sess = getattr(wrapper, "session", None)
+        fn = getattr(sess, "get_providers", None)
+        if callable(fn):
+            try:
+                provs = list(fn())
+                if provs:
+                    return provs
+            except Exception:
+                pass
+    return []
+
+
+def _warmup_cuda_engine(eng, roi_w: int, roi_h: int):
+    """仅对真实可调用 RapidOCR 引擎执行一次首帧推理验证（同时完成 det/cls/rec 顺序初始化）。"""
+    if not (callable(eng) and hasattr(eng, "cfg")):
+        return
+    _detect(eng, _probe_image(roi_w, roi_h), 0.5)
+    _preload_engine_models(eng)
+
+
+def _init_scan_engines(c, ocr_lang, roi_w, roi_h):
+    """初始化扫描用 OCR 引擎：CUDA 模式按 HEURISTIC → DEFAULT → CPU 顺序自检回退，多路时顺序预热避免并发初始化死锁。
+    返回 (c_eff, r, workers, intra, cuda_algo, engines)。"""
+    c_eff = dict(c)
+    r = resolve(c_eff)
+    workers, intra = resolve_workers(c_eff)
+    if r["use_cuda"]:
+        for algo in ("HEURISTIC", "DEFAULT"):
+            eng0 = None
+            engines = []
+            try:
+                eng0 = make_engine(c_eff, ocr_lang, threads=intra, quiet=(algo != "HEURISTIC"), cuda_algo=algo)
+                _warmup_cuda_engine(eng0, roi_w, roi_h)
+                provs = _active_providers(eng0)
+                if provs and "CUDAExecutionProvider" not in provs:
+                    log(f"CUDA 会话未能启用（当前后端：{', '.join(provs)}），自动改用 CPU 轻量模型与多线程继续")
+                    eng0 = None
+                    gc.collect()
+                    break
+                engines = [eng0]
+                for _ in range(1, workers):
+                    e = make_engine(c_eff, ocr_lang, threads=intra, quiet=True, cuda_algo=algo)
+                    _warmup_cuda_engine(e, roi_w, roi_h)
+                    engines.append(e)
+                return c_eff, r, workers, intra, algo, engines
+            except Exception as e:
+                if not _is_cuda_runtime_error(e):
+                    raise
+                eng0 = None
+                engines.clear()
+                gc.collect()
+                if algo == "HEURISTIC":
+                    log(f"CUDA 画面字初始化推理失败（{_brief_err(e)}），改用 cuDNN DEFAULT 算法重试")
+                else:
+                    log(f"CUDA 画面字推理不可用（{_brief_err(e)}），自动改用 CPU 模式继续（如显卡驱动较旧建议更新 NVIDIA 驱动）")
+        c_eff = dict(c, use_cuda=False)
+        r = resolve(c_eff)
+        workers, intra = resolve_workers(c_eff)
+    engines = [make_engine(c_eff, ocr_lang, threads=intra, quiet=(i > 0)) for i in range(workers)]
+    if workers > 1:
+        for e in engines:
+            _preload_engine_models(e)
+    return c_eff, r, workers, intra, "CPU", engines
 
 
 def _detect(eng, img, min_score):
@@ -620,9 +749,8 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
 
     frames_dir = os.path.join(workdir, "frames")
     os.makedirs(frames_dir, exist_ok=True)
-    r = resolve(c)
-    workers, intra = resolve_workers(c)
-    engines = [make_engine(c, ocr_lang, threads=intra, quiet=(i > 0)) for i in range(workers)]
+    roi_w, roi_h = max(1, roi[2] - roi[0]), max(1, roi[3] - roi[1])
+    c_eff, r, workers, intra, cuda_algo, engines = _init_scan_engines(c, ocr_lang, roi_w, roi_h)
     w_note = f"（{workers} 线程）" if workers > 1 else ""
     log(f"扫描画面字：{fps} 帧/秒，分辨率 {W}x{H}，识别模型 {ocr_lang} / {r['det_model']}，{'GPU' if r['use_cuda'] else 'CPU'}{w_note}")
 
@@ -637,18 +765,46 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
     max_gap = float(c["max_gap"])
     min_score = float(c["min_score"])
     change_frames = max(2, math.ceil(CHANGE_SECONDS * fps))  # 同一处换成另一句、稳定这么多帧才拆开
+    cancel_ev = cancel_event()
+    fallback_lock = threading.Lock()
+    fallback_state = {"cpu_logged": False}
 
     eng_pool = queue.Queue()
     for e in engines:
-        eng_pool.put(e)
+        eng_pool.put([e, bool(r["use_cuda"]), cuda_algo])
 
     def _run_ocr(img_buf):
-        eng = eng_pool.get()
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise Cancelled()
+        slot = eng_pool.get()
         try:
-            dets = _detect(eng, img_buf, min_score)
-            blank = list(getattr(eng, "unread", []))
+            while True:
+                eng, slot_cuda, slot_algo = slot
+                try:
+                    dets = _detect(eng, img_buf, min_score)
+                    blank = list(getattr(eng, "unread", []))
+                    break
+                except Exception as e:
+                    if not slot_cuda or not _is_cuda_runtime_error(e):
+                        raise
+                    with fallback_lock:
+                        slot[0] = None
+                        del eng
+                        gc.collect()
+                        if slot_algo != "DEFAULT":
+                            log(f"画面字识别 CUDA 推理出错（{_brief_err(e)}），切换 cuDNN DEFAULT 算法重试")
+                            next_eng = make_engine(c_eff, ocr_lang, threads=intra, quiet=True, cuda_algo="DEFAULT")
+                            slot[:] = [next_eng, True, "DEFAULT"]
+                        else:
+                            if not fallback_state["cpu_logged"]:
+                                fallback_state["cpu_logged"] = True
+                                log(f"画面字识别 CUDA 推理失败（{_brief_err(e)}），自动改用 CPU 继续（如显卡驱动较旧建议更新 NVIDIA 驱动）")
+                            cpu_cfg = dict(c_eff, use_cuda=False)
+                            _, cpu_intra = resolve_workers(cpu_cfg)
+                            next_eng = make_engine(cpu_cfg, ocr_lang, threads=cpu_intra, quiet=True)
+                            slot[:] = [next_eng, False, "CPU"]
         finally:
-            eng_pool.put(eng)
+            eng_pool.put(slot)
         if not full_roi:
             for d in dets:
                 rc = d["rect"]
@@ -688,60 +844,75 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
             log(f"  画面字扫描到 {t / 60:.0f} 分钟，已用 {el:.0f}s，预计还要 {el / max(t, 1) * (duration - t):.0f}s")
 
     frame_iter = media.iter_frames(video, vinfo, fps, c["height"], info["start_time"], c.get("hwaccel", False))
-    if workers <= 1:
-        for t, frame in frame_iter:
-            check_cancel()
-            n_frames += 1
-            img = frame if full_roi else frame[roi[1]:roi[3], roi[0]:roi[2]]
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            thumb = cv2.resize(gray, (192, 108), interpolation=cv2.INTER_AREA).astype(np.int16)
-            if (c["skip_static"] and prev_thumb is not None and np.percentile(np.abs(thumb - prev_thumb), 99.5) < 8
-                    and not _boxes_changed(gray, prev_gray, prev_dets, roi)):
-                _consume(n_frames, t, frame, gray, thumb, prev_dets, prev_blank, False)
-            else:
-                dets, blank = _run_ocr(np.ascontiguousarray(img))
-                _consume(n_frames, t, frame, gray, thumb, dets, blank, True)
-    else:
-        max_inflight = workers * 2
-        pending = deque()
-        last_sub_thumb = None
-        ex = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="nyasub-ocr")
-
-        def _drain_one():
-            idx, t, frame, img, gray, thumb, fut = pending.popleft()
-            check_cancel()
-            if fut is not None:
-                dets, blank = fut.result()
-                _consume(idx, t, frame, gray, thumb, dets, blank, True)
-            elif prev_gray is not None and not _boxes_changed(gray, prev_gray, prev_dets, roi):
-                _consume(idx, t, frame, gray, thumb, prev_dets, prev_blank, False)
-            else:
-                dets, blank = _run_ocr(np.ascontiguousarray(img))
-                _consume(idx, t, frame, gray, thumb, dets, blank, True)
-
-        try:
+    try:
+        if workers <= 1:
             for t, frame in frame_iter:
                 check_cancel()
                 n_frames += 1
                 img = frame if full_roi else frame[roi[1]:roi[3], roi[0]:roi[2]]
                 gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
                 thumb = cv2.resize(gray, (192, 108), interpolation=cv2.INTER_AREA).astype(np.int16)
-                coarse_static = bool(
-                    c["skip_static"] and last_sub_thumb is not None
-                    and np.percentile(np.abs(thumb - last_sub_thumb), 99.5) < 8
-                )
-                if coarse_static:
-                    pending.append((n_frames, t, frame, img, gray, thumb, None))
+                if (c["skip_static"] and prev_thumb is not None and np.percentile(np.abs(thumb - prev_thumb), 99.5) < 8
+                        and not _boxes_changed(gray, prev_gray, prev_dets, roi)):
+                    _consume(n_frames, t, frame, gray, thumb, prev_dets, prev_blank, False)
                 else:
-                    fut = ex.submit(_run_ocr, np.ascontiguousarray(img))
-                    last_sub_thumb = thumb
-                    pending.append((n_frames, t, frame, img, gray, thumb, fut))
-                while len(pending) >= max_inflight:
+                    dets, blank = _run_ocr(np.ascontiguousarray(img))
+                    _consume(n_frames, t, frame, gray, thumb, dets, blank, True)
+        else:
+            max_inflight = workers * 2
+            pending = deque()
+            last_sub_thumb = None
+            ex = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="nyasub-ocr")
+
+            def _drain_one():
+                idx, t, frame, img, gray, thumb, fut = pending.popleft()
+                check_cancel()
+                if fut is not None:
+                    dets, blank = fut.result()
+                    _consume(idx, t, frame, gray, thumb, dets, blank, True)
+                elif prev_gray is not None and not _boxes_changed(gray, prev_gray, prev_dets, roi):
+                    _consume(idx, t, frame, gray, thumb, prev_dets, prev_blank, False)
+                else:
+                    dets, blank = _run_ocr(np.ascontiguousarray(img))
+                    _consume(idx, t, frame, gray, thumb, dets, blank, True)
+
+            try:
+                for t, frame in frame_iter:
+                    check_cancel()
+                    n_frames += 1
+                    img = frame if full_roi else frame[roi[1]:roi[3], roi[0]:roi[2]]
+                    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+                    thumb = cv2.resize(gray, (192, 108), interpolation=cv2.INTER_AREA).astype(np.int16)
+                    coarse_static = bool(
+                        c["skip_static"] and last_sub_thumb is not None
+                        and np.percentile(np.abs(thumb - last_sub_thumb), 99.5) < 8
+                    )
+                    if coarse_static:
+                        pending.append((n_frames, t, frame, img, gray, thumb, None))
+                    else:
+                        fut = ex.submit(_run_ocr, np.ascontiguousarray(img))
+                        last_sub_thumb = thumb
+                        pending.append((n_frames, t, frame, img, gray, thumb, fut))
+                    while len(pending) >= max_inflight:
+                        _drain_one()
+                while pending:
                     _drain_one()
-            while pending:
-                _drain_one()
-        finally:
-            ex.shutdown(wait=True, cancel_futures=True)
+            finally:
+                ex.shutdown(wait=True, cancel_futures=True)
+    finally:
+        if hasattr(frame_iter, "close"):
+            try:
+                frame_iter.close()
+            except Exception:
+                pass
+        engines.clear()
+        while True:
+            try:
+                slot = eng_pool.get_nowait()
+                slot.clear()
+            except queue.Empty:
+                break
+        gc.collect()
     closed = _rejoin(closed + active)
     log(f"  共 {n_frames} 帧，实际 OCR {n_ocr} 帧，跟踪到 {len(closed)} 条文字轨迹")
 
@@ -1344,7 +1515,8 @@ def find_pieces(video, events, c, ocr_lang, cache_file, width=1280):
     t0 = time.time()
     tmp = os.path.join(os.path.dirname(cache_file), "piece_frames")
     frames = media.grab_frames(video, [t for _, t, _ in todo], tmp, width=width, exact=True)
-    eng = make_engine(c, ocr_lang)
+    _, _, _, _, _, _engines = _init_scan_engines(dict(c, workers=1), ocr_lang, width, int(width * 9 / 16))
+    eng = _engines[0]
     try:
         for n, (e, t, key) in enumerate(todo, 1):
             check_cancel()
@@ -1366,6 +1538,9 @@ def find_pieces(video, events, c, ocr_lang, cache_file, width=1280):
             out[e["id"]] = pieces
             cache[e["id"]] = {"key": key, "pieces": pieces}
     finally:
+        eng = None
+        _engines.clear()
+        gc.collect()
         save_json(cache_file, cache)
         shutil.rmtree(tmp, ignore_errors=True)
     log(f"重新量了 {len(todo)} 条画面字的位置（用时 {time.time() - t0:.0f}s）")

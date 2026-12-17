@@ -138,7 +138,9 @@ def _make_ort_session(path, gpu: bool = False, allow_coreml: bool = True):
     providers = gpu_mod.ort_providers(gpu)
     if not allow_coreml:
         providers = [p for p in providers if p != "CoreMLExecutionProvider"] or ["CPUExecutionProvider"]
-    if providers and providers[0] == "CoreMLExecutionProvider":
+    if providers and providers[0] == "CUDAExecutionProvider":
+        providers = [("CUDAExecutionProvider", dict(gpu_mod.CUDA_EP_OPTIONS)), *providers[1:]]
+    elif providers and providers[0] == "CoreMLExecutionProvider":
         cache_dir = env.home() / "cache" / "coreml"
         cache_dir.mkdir(parents=True, exist_ok=True)
         providers = [("CoreMLExecutionProvider", {"ModelCacheDirectory": str(cache_dir)}), *providers[1:]]

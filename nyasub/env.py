@@ -9,6 +9,32 @@ from pathlib import Path
 _done = False
 
 
+def _preload_cuda_ocr_dlls(cuda_ocr_dir: Path, pre: bool = False):
+    """按绝对路径预加载 cuda-ocr 目录内的 CUDA 13 / cuDNN 9 附属 DLL。
+
+    onnxruntime.preload_dlls() 在 Windows 上遗漏了 cudnn_cnn64_9.dll 以及 nvJitLink / nvrtc：
+    当同时装有 cuda-asr（CUDA 12 版 cuDNN 9）时，AddDllDirectory 搜索顺序未定义，
+    Conv 运行期动态加载 cudnn_cnn64_9.dll 可能误加载到 cuda-asr 的不同版本，触发 CUDNN_FE failure 11。
+    """
+    import ctypes
+
+    if pre:
+        patterns = ("cudart64_*.dll", "nvJitLink_*.dll", "nvrtc-builtins64_*.dll", "nvrtc64_*.dll", "curand64_*.dll")
+    else:
+        patterns = ("cudnn_ops64_9.dll", "cudnn_graph64_9.dll", "cudnn_cnn64_9.dll", "cudnn*.dll")
+    loaded = set()
+    for pat in patterns:
+        for p in sorted(cuda_ocr_dir.glob(pat)):
+            key = p.name.lower()
+            if key in loaded or not p.is_file():
+                continue
+            loaded.add(key)
+            try:
+                ctypes.CDLL(str(p))
+            except OSError:
+                pass
+
+
 def setup():
     global _done
     if _done:
@@ -89,7 +115,9 @@ def setup():
         # 或开发环境 site-packages/nvidia 存在时才预加载 CUDA/cuDNN DLL
         if hasattr(ort, "preload_dlls") and os.name == "nt" and not ort_mismatch:
             if cuda_ocr_dir is not None:
+                _preload_cuda_ocr_dlls(cuda_ocr_dir, pre=True)
                 ort.preload_dlls(directory=str(cuda_ocr_dir))
+                _preload_cuda_ocr_dlls(cuda_ocr_dir, pre=False)
             elif sp_dirs:
                 ort.preload_dlls(directory="")
     except Exception:

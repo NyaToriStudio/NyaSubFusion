@@ -261,7 +261,7 @@ def test_resolve_workers(monkeypatch):
     assert ocr.resolve_workers({"workers": 0}) == (1, -1)
 
     monkeypatch.setattr(ocr, "resolve", lambda c: dict(c, use_cuda=True))
-    assert ocr.resolve_workers({"workers": 0}) == (2, -1)
+    assert ocr.resolve_workers({"workers": 0}) == (1, -1)
     assert ocr.resolve_workers({"workers": 3}) == (3, -1)
 
 
@@ -380,3 +380,192 @@ def test_atomic_static_tracks_and_group_static_fallback():
     lines = [("語り", "松たか子", 730), ("撮影", "山田太郎", 730 + 2 * CH)]
     ev_roll = ocr._build_events(_track(_roll(lines, 80, 14)), C, FPS, W, H, 3600, group_static=False)
     assert sorted(e["text"] for e in ev_roll) == ["撮影山田太郎", "語り松たか子"]
+
+
+def test_make_engine_sets_safe_cuda_ep_options(monkeypatch):
+    """CUDA 引擎必须显式覆盖 RapidOCR 的 EXHAUSTIVE 与 kNextPowerOfTwo 默认项，防止 cuDNN 9 卡死或 CUDNN_FE 报错。"""
+    import rapidocr
+    from nyasub.core.config import OcrCfg
+
+    captured = []
+
+    class DummyRapidOCR:
+        def __init__(self, params=None):
+            captured.append(dict(params or {}))
+
+        def build_final_output(self, *a, **k):
+            return None
+
+    monkeypatch.setattr(rapidocr, "RapidOCR", DummyRapidOCR)
+    monkeypatch.setattr(ocr, "resolve", lambda c: dict(c, use_cuda=True, det_model="medium", rec_model="medium"))
+
+    cfg = OcrCfg(use_cuda=True).model_dump()
+    ocr.make_engine(cfg, "japan", quiet=True)
+    ocr.make_engine(cfg, "japan", quiet=True, cuda_algo="DEFAULT")
+
+    assert captured[0]["EngineConfig.onnxruntime.use_cuda"] is True
+    assert captured[0]["EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_algo_search"] == "HEURISTIC"
+    assert captured[0]["EngineConfig.onnxruntime.cuda_ep_cfg.arena_extend_strategy"] == "kSameAsRequested"
+    assert captured[1]["EngineConfig.onnxruntime.cuda_ep_cfg.cudnn_conv_algo_search"] == "DEFAULT"
+
+
+def test_keep_raw_has_no_reference_cycle():
+    """_keep_raw 包装 build_final_output 时不能形成 eng -> build -> eng 引用环，否则失败重试时会泄漏 CUDA 显存。"""
+    import gc
+    import weakref
+
+    class DummyEng:
+        def build_final_output(self, ori_img, det_res, cls_res, rec_res, cropped, op_record):
+            return "ok"
+
+    gc.collect()
+    gc.disable()
+    try:
+        eng = DummyEng()
+        ocr._keep_raw(eng)
+        ref = weakref.ref(eng)
+        assert ref() is eng
+        del eng
+        assert ref() is None
+    finally:
+        gc.enable()
+
+
+def test_scan_cuda_warmup_fallback_and_mid_scan_recovery(monkeypatch, tmp_path):
+    """复现 CUDNN_FE failure 11：
+    1) HEURISTIC 预热报错时自动改用 DEFAULT 重试并成功；
+    2) HEURISTIC 与 DEFAULT 均报 CUDNN_FE 时自动切回 CPU 完成扫描；
+    3) CUDA 会话静默退化为 CPUExecutionProvider 时被立即识别并切换 CPU 轻量模型；
+    4) 扫描途中突发 CUDNN_FE 错误时自动降级重试当前帧，不丢帧、不崩、退出时立即关闭 frame_iter。"""
+    import numpy as np
+    from nyasub.core.config import OcrCfg
+    from nyasub.sources import media
+
+    W, H = 320, 180
+    frames = [(round(i * 0.5, 2), np.full((H, W, 3), 20 + i * 20, dtype=np.uint8)) for i in range(4)]
+    info = {"duration": 10.0, "start_time": 0.0, "video": {"width": W, "height": H, "aspect": W / H}}
+    cfg = OcrCfg(fps=2.0, height=H, workers=0, use_cuda=True, skip_static=False).model_dump()
+    cudnn_err = RuntimeError(
+        "onnxruntime.capi.onnxruntime_pybind11_state.Fail: [ONNXRuntimeError] : 1 : FAIL : "
+        "Non-zero status code returned while running Conv node. Name:'Conv.58' "
+        "Status Message: CUDNN_FE failure 11: CUDNN_BACKEND_API_FAILED"
+    )
+
+    class FakeSess:
+        def __init__(self, provs):
+            self._provs = provs
+
+        def get_providers(self):
+            return list(self._provs)
+
+    class FakeEng:
+        def __init__(self, use_cuda, algo, provs, fail_on=None):
+            self.cfg = {}
+            self.use_cuda = use_cuda
+            self.algo = algo
+            self.unread = []
+            self.calls = 0
+            self._fail_on = fail_on
+            self.text_det = type("D", (), {"session": type("W", (), {"session": FakeSess(provs)})()})()
+
+        def __call__(self, img):
+            self.calls += 1
+            if self._fail_on and self._fail_on(self):
+                raise cudnn_err
+            return type("R", (), {
+                "boxes": [np.array([[20, 100], [200, 100], [200, 130], [20, 130]], dtype=np.float32)],
+                "txts": ["テスト字幕"],
+                "scores": [0.98],
+            })()
+
+    monkeypatch.setattr(media, "frame_size", lambda vinfo, h: (W, H))
+    monkeypatch.setattr(ocr, "resolve", lambda c: dict(
+        c,
+        use_cuda=bool(c.get("use_cuda")),
+        det_model="medium" if c.get("use_cuda") else "small",
+        rec_model="medium" if c.get("use_cuda") else "small",
+    ))
+
+    # 1) HEURISTIC 预热失败 -> DEFAULT 成功
+    made = []
+
+    def make_1(c, ocr_lang="japan", threads=-1, quiet=False, cuda_algo="HEURISTIC"):
+        uc = bool(c.get("use_cuda"))
+        made.append((uc, cuda_algo if uc else "CPU"))
+        return FakeEng(uc, cuda_algo, ["CUDAExecutionProvider"], fail_on=(lambda e: e.use_cuda and e.algo == "HEURISTIC"))
+
+    monkeypatch.setattr(ocr, "make_engine", make_1)
+    monkeypatch.setattr(media, "iter_frames", lambda *a, **k: ((t, img.copy()) for t, img in frames))
+    ev1 = ocr.scan("dummy.ts", info, cfg, str(tmp_path / "case1"), "japan")
+    assert made == [(True, "HEURISTIC"), (True, "DEFAULT")]
+    assert len(ev1) == 1 and ev1[0]["text"] == "テスト字幕"
+
+    # 2) HEURISTIC 和 DEFAULT 均失败 -> 自动切换 CPU 完成扫描
+    made.clear()
+
+    def make_2(c, ocr_lang="japan", threads=-1, quiet=False, cuda_algo="HEURISTIC"):
+        uc = bool(c.get("use_cuda"))
+        made.append((uc, cuda_algo if uc else "CPU"))
+        return FakeEng(uc, cuda_algo, ["CUDAExecutionProvider"] if uc else ["CPUExecutionProvider"], fail_on=(lambda e: e.use_cuda))
+
+    monkeypatch.setattr(ocr, "make_engine", make_2)
+    monkeypatch.setattr("os.cpu_count", lambda: 4)
+    ev2 = ocr.scan("dummy.ts", info, cfg, str(tmp_path / "case2"), "japan")
+    assert made[:2] == [(True, "HEURISTIC"), (True, "DEFAULT")]
+    assert all(m == (False, "CPU") for m in made[2:]) and len(made) >= 3
+    assert len(ev2) == 1 and ev2[0]["text"] == "テスト字幕"
+
+    # 3) CUDA 静默退化为 CPUExecutionProvider -> 立即切换 CPU 轻量模型
+    made.clear()
+
+    def make_3(c, ocr_lang="japan", threads=-1, quiet=False, cuda_algo="HEURISTIC"):
+        uc = bool(c.get("use_cuda"))
+        made.append((uc, cuda_algo if uc else "CPU"))
+        return FakeEng(uc, cuda_algo, ["CPUExecutionProvider"])
+
+    monkeypatch.setattr(ocr, "make_engine", make_3)
+    ev3 = ocr.scan("dummy.ts", info, cfg, str(tmp_path / "case3"), "japan")
+    assert made[0] == (True, "HEURISTIC") and all(m == (False, "CPU") for m in made[1:])
+    assert len(ev3) == 1
+
+    # 4) 扫描途中第 2 帧突发 CUDNN_FE -> 切到 DEFAULT 并重试当前帧，不丢帧
+    made.clear()
+
+    def make_4(c, ocr_lang="japan", threads=-1, quiet=False, cuda_algo="HEURISTIC"):
+        uc = bool(c.get("use_cuda"))
+        made.append((uc, cuda_algo if uc else "CPU"))
+        # call 1 = 预热，call 2 = 第 1 帧，call 3 = 第 2 帧触发失败
+        return FakeEng(uc, cuda_algo, ["CUDAExecutionProvider"], fail_on=(lambda e: e.use_cuda and e.algo == "HEURISTIC" and e.calls >= 3))
+
+    monkeypatch.setattr(ocr, "make_engine", make_4)
+    ev4 = ocr.scan("dummy.ts", info, cfg, str(tmp_path / "case4"), "japan")
+    assert made == [(True, "HEURISTIC"), (True, "DEFAULT")]
+    assert len(ev4) == 1 and ev4[0]["text"] == "テスト字幕"
+
+    # 5) 中途异常时必须立即关闭 frame_iter（释放底层 ffmpeg 子进程）
+    closed_flag = {"closed": False}
+
+    def tracked_iter(*a, **k):
+        try:
+            for t, img in frames:
+                yield t, img.copy()
+        finally:
+            closed_flag["closed"] = True
+
+    def make_boom(c, ocr_lang="japan", threads=-1, quiet=False, cuda_algo="HEURISTIC"):
+        def _boom(e):
+            if e.calls >= 2:
+                raise ValueError("non-cuda boom")
+            return False
+
+        return FakeEng(False, "CPU", ["CPUExecutionProvider"], fail_on=_boom)
+
+    monkeypatch.setattr(ocr, "make_engine", make_boom)
+    monkeypatch.setattr(media, "iter_frames", tracked_iter)
+    cpu_cfg = dict(cfg, use_cuda=False, workers=1)
+    try:
+        ocr.scan("dummy.ts", info, cpu_cfg, str(tmp_path / "case5"), "japan")
+        assert False, "expected ValueError"
+    except ValueError:
+        pass
+    assert closed_flag["closed"] is True

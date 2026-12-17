@@ -124,7 +124,7 @@ def _load_session(c: dict | None = None):
         avail = set(ort.get_available_providers())
         provs = []
         if gpu_mod.ocr_ready() and "CUDAExecutionProvider" in avail and str(c.get("device", "cuda")) != "cpu":
-            provs.append("CUDAExecutionProvider")
+            provs.append(("CUDAExecutionProvider", dict(gpu_mod.CUDA_EP_OPTIONS)))
         provs.append("CPUExecutionProvider")
         sess = ort.InferenceSession(model_path, sess_options=opts, providers=provs)
         log(f"声纹分离（CAM++）：模型就绪（{sess.get_providers()[0]}）")

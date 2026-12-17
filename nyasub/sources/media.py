@@ -275,7 +275,14 @@ def iter_frames(path, vinfo, fps, height, file_start=0.0, hwaccel=False):
     offset = max(0.0, vinfo.get("start_time", file_start) - file_start)
     size = w * h * 3
     for hw in ([True, False] if hwaccel else [False]):
-        proc = subprocess.Popen(_frame_cmd(path, vinfo, fps, w, h, hw), stdout=subprocess.PIPE, bufsize=size * 4)
+        proc = subprocess.Popen(
+            _frame_cmd(path, vinfo, fps, w, h, hw),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=size * 4,
+        )
+        env.register_child(proc)
         i = 0
         try:
             while True:
@@ -285,9 +292,15 @@ def iter_frames(path, vinfo, fps, height, file_start=0.0, hwaccel=False):
                 yield offset + i / fps, np.frombuffer(buf, np.uint8).reshape(h, w, 3)
                 i += 1
         finally:
-            proc.stdout.close()
-            proc.kill()
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                proc.kill()
             proc.wait()
+            env.unregister_child(proc)
         if i > 0:
             return
         # 一帧都没出来：多半是显卡解码不支持这个格式，退回 CPU

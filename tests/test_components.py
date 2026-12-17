@@ -222,3 +222,40 @@ def test_place_renames_locked_dll_aside_and_succeeds(tmp_path, monkeypatch):
     assert dst.read_bytes() == b"new_cuda_135"
     olds = list(tmp_path.glob("cudart64_13.dll.old.*"))
     assert len(olds) == 1 and olds[0].read_bytes() == b"old_cuda_134_locked"
+
+
+def test_preload_cuda_ocr_dlls_loads_cudnn_cnn_and_runtime_helpers(tmp_path, monkeypatch):
+    """Windows 启动预加载 cuda-ocr 时必须按绝对路径把 cudnn_cnn64_9.dll 与 nvJitLink/nvrtc 一并预加载，
+    避免 ORT preload_dlls 遗漏 cudnn_cnn64_9.dll 导致与 cuda-asr（CUDA 12 版 cuDNN 9）混载触发 CUDNN_FE failure 11。"""
+    import ctypes
+    from nyasub import env as env_mod
+
+    for name in (
+        "cudart64_13.dll",
+        "nvJitLink_130_0.dll",
+        "nvrtc64_130_0.dll",
+        "cudnn_ops64_9.dll",
+        "cudnn_graph64_9.dll",
+        "cudnn_cnn64_9.dll",
+        "cudnn64_9.dll",
+    ):
+        (tmp_path / name).write_bytes(b"dll")
+
+    loaded = []
+    monkeypatch.setattr(ctypes, "CDLL", lambda p: loaded.append(Path(p)))
+
+    env_mod._preload_cuda_ocr_dlls(tmp_path, pre=True)
+    pre_names = [p.name for p in loaded]
+    assert "cudart64_13.dll" in pre_names
+    assert "nvJitLink_130_0.dll" in pre_names
+    assert "nvrtc64_130_0.dll" in pre_names
+    assert all(p.parent == tmp_path for p in loaded)
+
+    loaded.clear()
+    env_mod._preload_cuda_ocr_dlls(tmp_path, pre=False)
+    post_names = [p.name for p in loaded]
+    assert "cudnn_cnn64_9.dll" in post_names
+    assert "cudnn_ops64_9.dll" in post_names
+    assert "cudnn_graph64_9.dll" in post_names
+    assert "cudnn64_9.dll" in post_names
+    assert all(p.parent == tmp_path for p in loaded)
