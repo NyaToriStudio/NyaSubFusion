@@ -366,7 +366,7 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post("/api/ops/{op_id}/cancel")
     def cancel_op(op_id: str):
-        """取消正在进行的交互式耗时请求（新建翻译、重译、重听、统一译法等）。"""
+        """取消正在进行的交互式耗时请求（新建翻译、重译、重听、重复句一致性检查等）。"""
         hit = hub.cancel_op(op_id)
         if hit:
             hub.publish("_ops", {"type": "op", "id": op_id, "detail": "正在取消…"})
@@ -1981,37 +1981,58 @@ def create_app(token: str | None = None) -> FastAPI:
 
     @app.post("/api/projects/{pid}/unify")
     def unify_translations(pid: str):
-        """统一译法（已经翻好的项目也能用）：找出原文相同 / 相近、译法不一样的字幕，大模型逐组判断要不要统一。
-        改动算一步撤销，改过的标成待审校；手动改过译文的条目不动（以手动改的为准）。"""
+        """重复句一致性检查（已经翻好的项目也能用）：找出原文相同 / 相近、译法不一样的字幕，大模型带着前后文和画面逐组判断要不要统一。
+        改动算一步撤销，改过的标成待审校、记进机器改动记录（可一键恢复）；手动改过译文的、看过点了保留 / 不采纳的条目不动。"""
         import copy
 
         from ..llm.client import LLM
-        from ..llm.consistency import unify
+        from ..llm.consistency import similar_groups, unify
 
         # 先按现在的翻译结果和手动修改重新整理一遍，保证改的条目编号和保存修改时对得上
         run = _reannotate(pid)
         cues = run.render_context()[0]
         if run.cfg.llm_mode() != "api":
-            raise HTTPException(400, "没有配置大模型接口，不能统一译法")
+            raise HTTPException(400, "没有配置大模型接口，不能做重复句一致性检查")
         fields = EditStore(run.proj).load()["cues"]
         work = copy.deepcopy(cues)
         for c in work:
             c["flags"] = []
+        glossary = (run.results.get("translate") or {}).get("glossary") or {}
+        terms = glossary.get("terms") or []
+        summary = (glossary.get("summary") or run.cfg.project.context or "").strip()
         llm = LLM(run.cfg, cache_dir=run.proj / "llm_cache")
         bodies, groups, same = {}, 0, 0
         for code in (lang.canonical(t) for t in run.cfg.project.targets):
-            report = unify(llm, work, lang.get(run.src), lang.get(code), code)
+            found = similar_groups(work, code)
+            frames = None
+            fused = run.results.get("fuse") or {}
+            if found and fused.get("items") and run._use_frames("api"):
+                need = {s for g in found for i in g for s in work[i].get("sources") or []}
+                try:  # 只截候选条目的画面（截过的直接用缓存）
+                    frames = run._frames([it for it in fused["items"] if it["id"] in need])
+                except Exception as e:  # 截不了图就不带画面
+                    env.log(f"  截取画面失败，不带画面判断：{e}")
+            report = unify(llm, work, lang.get(run.src), lang.get(code), code, terms=terms, summary=summary,
+                           frames=frames, groups=found)
             groups += len(report)
             same += sum(1 for r in report if r["same"])
-            for r in report:
-                for cid, _, new in r["changed"]:
-                    if code in (fields.get(cid, {}).get("tr") or {}):
-                        continue
-                    b = bodies.setdefault(cid, {"tr": {}, "review": "todo"})
-                    b["tr"][code] = new
+        before = {c["id"]: c for c in cues}
+        for c in work:
+            old = before.get(c["id"]) or {}
+            if c.get("auto_edits") == old.get("auto_edits"):
+                continue
+            manual = set(fields.get(c["id"], {}).get("tr") or {})
+            tr_new = {code: v.get("text", "") for code, v in (c.get("tr") or {}).items() if v != (old.get("tr") or {}).get(code)}
+            if manual & set(tr_new):
+                continue  # 手动改过译文的以手动改的为准
+            b = {"auto_edits": c.get("auto_edits") or [], "review": "todo"}
+            if tr_new:
+                b["tr"] = tr_new
+            bodies[c["id"]] = b
         if bodies:
             EditStore(run.proj).set_each(bodies)
-        return {**_edit_result(pid), "groups": groups, "same": same, "changed": len(bodies)}
+        changed = sum(1 for b in bodies.values() if b.get("tr"))
+        return {**_edit_result(pid), "groups": groups, "same": same, "changed": changed}
 
     def _current_cues(pid):
         run = make_run(pid)

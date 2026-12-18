@@ -19,7 +19,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { Candidate, Cue, FusedItem } from "../types";
 import { useStore } from "../store";
-import { fmt, fmtHms, songSubDiffOrig, spkColor } from "../util";
+import { AUTO_KIND, autoEditTip, fmt, fmtHms, openAutoEdits, spkColor } from "../util";
 
 type WaveMode = "wave" | "vocal" | "spec";
 const WV_KEY = "nyasub.tl.wv";
@@ -683,14 +683,15 @@ export const Timeline = memo(function Timeline(p: Props) {
             {lane("sa", p.asr, "语音")}
             <div className="lane" style={{ width: W }}>
               {p.cues.map((c) => {
-                const sdOrig = songSubDiffOrig(c);
-                const sdTip = sdOrig !== null ? `歌词已由词库替换，与自带字幕不同${sdOrig ? `\n原字幕：${sdOrig}` : ""}` : undefined;
+                const edits = openAutoEdits(c);
+                const sdTip = edits.length ? edits.map(autoEditTip).join("\n") : undefined;
+                const tag = edits.length ? (edits.some((e) => e.kind === "song") ? "♪!" : (AUTO_KIND[edits[0].kind]?.tag ?? "!")) : null;
                 const baseTip = c.speaker ? `[${c.speaker}] ${c.orig.text}` : c.orig.text;
                 return (
-                  <div key={c.id} className={`blk2 sf ${c.id === p.selected ? "sel" : ""} ${c.id === p.hint ? "hint" : ""} ${c.review === "todo" ? "flag" : c.review === "flag" ? "marked" : ""} ${sdOrig !== null ? "song-diff" : ""}`}
+                  <div key={c.id} className={`blk2 sf ${c.id === p.selected ? "sel" : ""} ${c.id === p.hint ? "hint" : ""} ${c.review === "todo" ? "flag" : c.review === "flag" ? "marked" : ""} ${edits.length ? "song-diff" : ""}`}
                        style={{ ...blk(c), ...cueBox(c.id) }} title={sdTip ? `${sdTip}\n${baseTip}` : baseTip} onClick={() => { if (!dragged()) p.onSelect(c.id); }}>
                     {c.speaker && <b className="spk-tag" style={{ background: spkColor(c.speaker) }}>{c.speaker}</b>}
-                    {sdOrig !== null && <span className="sdiff-tag">♪!</span>}
+                    {tag && <span className="sdiff-tag">{tag}</span>}
                     {segsOf(c, partsOf(c), c.orig.text, c) ?? c.orig.text}
                   </div>
                 );
@@ -702,11 +703,12 @@ export const Timeline = memo(function Timeline(p: Props) {
               const lv = live?.id === c.id ? live : null;
               const x = lv ?? c;
               const ps = lv ? lv.parts : partsOf(c);
-              const sdOrig = songSubDiffOrig(c);
+              const edits = openAutoEdits(c);
               const baseTip = editable ? "拖两端改开始 / 结束，拖中间整条平移，拖分界线改分段；双击拆成两条，Alt+双击分段（按住 Shift 不吸附）" : "";
-              const sdTip = sdOrig !== null ? `♪ 歌词已由词库替换，与自带字幕不同${sdOrig ? `（原：${sdOrig}）` : ""}` : "";
+              const sdTip = edits.length ? edits.map(autoEditTip).join("\n") : "";
+              const tag = edits.length ? (edits.some((e) => e.kind === "song") ? "♪!" : (AUTO_KIND[edits[0].kind]?.tag ?? "!")) : null;
               return (
-                <div key={c.id} className={`blk2 st ${editable ? "edit" : ""} ${lv ? "live" : ""} ${c.id === p.selected ? "sel" : ""} ${c.id === p.hint ? "hint" : ""} ${sdOrig !== null ? "song-diff" : ""}`}
+                <div key={c.id} className={`blk2 st ${editable ? "edit" : ""} ${lv ? "live" : ""} ${c.id === p.selected ? "sel" : ""} ${c.id === p.hint ? "hint" : ""} ${edits.length ? "song-diff" : ""}`}
                      style={{ ...blk(x), ...cueBox(c.id) }}
                      title={[sdTip, baseTip].filter(Boolean).join("\n") || undefined}
                      onMouseDown={editable ? (e) => onCueDown(e, c) : undefined}
@@ -714,7 +716,7 @@ export const Timeline = memo(function Timeline(p: Props) {
                      onDoubleClick={editable ? (e) => onCueDouble(e, c) : undefined}
                      onClick={() => { if (!dragged()) p.onSelect(c.id); }}>
                   {ps?.slice(1).map(([a], k) => <i key={k} className="seam" style={{ left: (a - x.start) * p.pps }} />)}
-                  {sdOrig !== null && <span className="sdiff-tag">♪!</span>}
+                  {tag && <span className="sdiff-tag">{tag}</span>}
                   {segsOf(c, ps, c.tr[p.target]?.text ?? "", x) ?? c.tr[p.target]?.text ?? ""}
                 </div>
               );

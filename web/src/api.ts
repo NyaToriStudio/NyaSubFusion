@@ -93,7 +93,7 @@ export const api = {
   // 批量平移字幕时间（默认仅平移来自广播/内封字幕且未手动调过时间的条目），算一步撤销
   shiftCues: (pid: string, body: { delta: number; scope: "subs_unmodified" | "selected"; ids?: string[] }) =>
     call<EditResult & { shifted: number; skipped: number }>(`/api/projects/${pid}/cues/shift`, json("POST", body)),
-  // 统一译法：原文相同 / 相近、译法不一样的字幕，大模型逐组判断要不要统一（改动算一步撤销，改过的标待审校）
+  // 重复句一致性检查：原文相同 / 相近、译法不一样的字幕，大模型逐组判断要不要统一（改动算一步撤销，改过的标待审校）
   unify: (pid: string, op?: OpRequestOpts) => call<EditResult & { groups: number; same: number; changed: number }>(`/api/projects/${pid}/unify`, { method: "POST" }, op),
   undoRedo: (pid: string, action: "undo" | "redo") => call<EditResult>(`/api/projects/${pid}/edits/${action}`, { method: "POST" }),
   addReading: (pid: string, body: { lang: string; src: string; reading: string; scope?: string }) =>

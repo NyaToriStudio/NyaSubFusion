@@ -153,8 +153,9 @@ def _memory(group, done, tgt_code):
     mem = recall([{"id": c["id"], "text": c["orig"]["text"]} for c in group], done, tgt_code)
     if not mem:
         return ""
-    return ("## 前面出现过的相同 / 相近原文（译文记忆）\n意思和场景都相同就沿用前面的译法，保持全集一致；场景变了按这里的意思译。\n"
-            + "\n".join(f"[{iid}] 前面 {_mmss(t)}：{_show(o)} → {_show(tr)}" for iid, t, o, tr, _, _ in mem) + "\n\n")
+    return ("## 前面出现过的相同 / 相近原文（译文记忆）\n意思和场景都相同就沿用前面的译法，保持全集一致；场景变了按这里的意思译。看前后句判断。\n"
+            + "\n".join(f"[{iid}] 前面 {_mmss(t)}：{_show(o)} → {_show(tr)}　〔前一句：{_show(p) or '（无）'}　后一句：{_show(n) or '（无）'}〕"
+                        for iid, t, o, tr, p, n in mem) + "\n\n")
 
 
 def group_prompt(cues, a, b, topic, tgt_code, summary, terms, cast, done=None):

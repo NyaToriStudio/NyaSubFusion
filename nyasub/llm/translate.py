@@ -412,22 +412,24 @@ def merge_terms(known, new):
 def recall(chunk, done, tgt_code, per_item=2, limit=15):
     """译文记忆：这一段里和前面已经翻好的字幕原文相同 / 很像的条目，找出前面的译法和前后各一句。
     只是给大模型参考，沿用还是另译由它按前后文判断（同样的话换了场景可能是另一回事）。
-    太短的（“うん”这类两三个字的应答）不找，免得噪音。前面有几种译法就各给一条（最早那条），每条最多给 per_item 种。
+    规整后完全相同的不限长度（「ほ〜い」这种短句也要前后一致）；相近的只看相似度阈值
+    （ratio = 2M/(m+n)，较短一句少于 5 个字时不完全相同到不了 90）。前面有几种译法就各给一条（最早那条），
+    只差标点的算同一种，每条最多给 per_item 种。
     返回 [(条目 id, 前面那条的开始时间, 前面的原文, 前面的译文, 前一句原文, 后一句原文)]。"""
     # 前面每条字幕整句，加上它的每一段（一句话常被拆在两块画面字里，这里的条目只是其中一块）
     keys = [{norm(c["orig"]["text"].replace("｜", ""))} | {norm(p) for p in c["orig"]["text"].split("｜")} for c in done]
     out = []
     for it in chunk:
         a = norm(it["text"].replace("➡", ""))
-        if len(a) < 3:
+        if not a:
             continue
         seen, picked = set(), []
         for i, bs in enumerate(keys):
-            if not any(b and (a == b or (min(len(a), len(b)) >= 5 and full_sim(a, b) >= 90)) for b in bs):
+            if not any(b and (a == b or full_sim(a, b) >= 90) for b in bs):
                 continue
             tr = done[i].get("tr", {}).get(tgt_code, {}).get("text", "")
-            if tr and tr not in seen:
-                seen.add(tr)
+            if tr and (norm(tr) or tr) not in seen:
+                seen.add(norm(tr) or tr)
                 picked.append(i)
         for i in picked[:per_item]:
             ctx = lambda j: done[j]["orig"]["text"] if 0 <= j < len(done) else ""
@@ -627,7 +629,7 @@ def translate_chunks(llm, cues, glossary, cfg, src, tgt, tgt_code, frames=None):
 
 def translate_api(cues, glossary, items, cfg, cache_dir, src_code, known_terms, frames=None):
     """翻译（只翻一次，思考程度用在这一次）：整理好的字幕 → 普通翻译或分组按顺序翻（都可以把相邻几条合成一条翻）
-    → 补翻漏掉的 → 按来源重新分段、拆太长的 → 统一术语、统一译法 → 其余目标语言。
+    → 补翻漏掉的 → 按来源重新分段、拆太长的 → 术语核对、重复句一致性检查 → 其余目标语言。
     items：融合后的来源条目（分段时看来源的时间）；frames：{来源条目 id: 画面截图路径}。返回 (cues, glossary)。"""
     from .client import LLM
     from .consistency import unify
@@ -664,8 +666,9 @@ def translate_api(cues, glossary, items, cfg, cache_dir, src_code, known_terms, 
     resegment(llm, cues, by_id, src, tgt_code, translation_cfg)
     split_long(llm, cues, by_id, src, tgt_code, translation_cfg)
     restore_labels(cues, terms, tgt_code)
-    enforce_terms(llm, cues, terms, src, tgt_code, translation_cfg)
-    unify(llm, cues, src, tgt, tgt_code)
+    # 后处理统一走：代码找候选 → 模型带上下文 / 画面确认（可以拒绝）→ 代码复查 → 记进 auto_edits
+    enforce_terms(llm, cues, terms, src, tgt_code, translation_cfg, frames=frames)
+    unify(llm, cues, src, tgt, tgt_code, terms=terms, summary=translation_cfg.project.context, frames=frames)
     fix_leftover(llm, cues, terms, src, tgt, tgt_code, translation_cfg)
 
     for extra in targets[1:]:
@@ -693,9 +696,29 @@ def _mentions(text, name):
     return bool(kn) and kn in ws_norm(t)
 
 
+def _spans(text, name):
+    """名字在原文里出现的位置（ws_norm 后的坐标），匹配规则同 _mentions。"""
+    n = unicodedata.normalize("NFKC", (name or "").strip())
+    if not n:
+        return []
+    t = ws_norm(text)
+    if re.fullmatch(f"[{_KATA}]+", n):
+        pat = f"(?<![{_KATA}]){re.escape(n)}(?![{_KATA}])"
+    elif re.fullmatch(f"[{_HIRA}]+", n):
+        pat = f"(?<![{_KATA}]){re.escape(n)}"
+    else:
+        kn = ws_norm(n)
+        if not kn:
+            return []
+        pat = re.escape(kn)
+    return [(m.start(), m.end()) for m in re.finditer(pat, t)]
+
+
 def term_misses(cues, terms, tgt_code):
     """译文里没按术语表翻的名字 / 术语：[(条目序号, [(原文, 译名)])]。术语表里的每一条都查（人名、店名、食物、器物都一样，
-    术语表就是用来保证全集统一的）。“ミーちゃん”去掉敬称是“ミー”：长音也算字，两个字的名字不能当成太短跳过。"""
+    术语表就是用来保证全集统一的）。“ミーちゃん”去掉敬称是“ミー”：长音也算字，两个字的名字不能当成太短跳过。
+    术语重叠时按最长匹配：原文里被更长的术语整个盖住的那一处不再单独要求短术语
+    （「猫つぐら→稻草猫窝」里的「つぐら→稻草笼」不算漏，否则两个要求互相矛盾，改哪个都不对）。"""
     want, tgt = [], lang.get(tgt_code)
     for t in terms:
         s = re.sub(r"(さん|様|君|ちゃん|くん)$", "", (t.get("src") or "").strip())
@@ -710,9 +733,60 @@ def term_misses(cues, terms, tgt_code):
         if not tr:
             continue
         tr_norm = ws_norm(tr)
-        miss = [(s, t) for s, t in want if _mentions(c["orig"]["text"], s) and ws_norm(t) not in tr_norm]
+        hits = [(s, t, sp) for s, t in want if (sp := _spans(c["orig"]["text"], s))]
+        miss = []
+        for s, t, sp in hits:
+            free = [a for a in sp if not any(b[1] - b[0] > a[1] - a[0] and b[0] <= a[0] and a[1] <= b[1]
+                                             for _, _, sp2 in hits for b in sp2)]
+            if free and ws_norm(t) not in tr_norm:
+                miss.append((s, t))
         if miss:
             out.append((i, miss))
+    return out
+
+
+def _miss_names(cue, tr_text, terms, tgt_code):
+    probe = dict(cue, tr={**(cue.get("tr") or {}), tgt_code: {"text": tr_text}})
+    return {s for _, m in term_misses([probe], terms, tgt_code) for s, _ in m}
+
+
+def term_breaks(cue, old, new, terms, tgt_code):
+    """把译文从 old 改成 new 会不会破坏术语：返回改完后新出现的“漏术语”（术语表最优先，自动改写不能把它改坏）。"""
+    if not terms:
+        return []
+    return sorted(_miss_names(cue, new, terms, tgt_code) - _miss_names(cue, old, terms, tgt_code))
+
+
+def review_text(cues, idxs, tgt_code, around=2):
+    """后处理请模型确认时每条字幕的写法，和翻译时对齐：时间、类型、原文、听原声标注、现在的译文，
+    加上前后各 around 条（带译文）。返回 {序号: 文字}。"""
+    from .fine import KIND
+    from .listen import note_text
+
+    flat = lambda t: (t or "").replace("\n", " / ")
+    tr = lambda c: flat(c.get("tr", {}).get(tgt_code, {}).get("text", ""))
+    ctx = lambda c: f"{flat(c['orig']['text'])} → {tr(c) or '（未译）'}"
+    out = {}
+    for i in idxs:
+        c = cues[i]
+        pre = [ctx(x) for x in cues[max(0, i - around):i]]
+        post = [ctx(x) for x in cues[i + 1:i + 1 + around]]
+        out[i] = (f"[{c['id']}] {fmt_time(c['start'])} {KIND.get(c.get('type'), c.get('type') or '')}：原文：{flat(c['orig']['text'])}"
+                  f"{note_text(c)}\n　译文：{tr(c)}"
+                  + (f"\n　前文：{'；'.join(pre)}" if pre else "")
+                  + (f"\n　后文：{'；'.join(post)}" if post else ""))
+    return out
+
+
+def terms_in(cues, terms):
+    """这几条原文里出现的术语（给确认步骤看：术语表里的译名不要动）。"""
+    text = "\x00".join(c["orig"]["text"] for c in cues)
+    seen, out = set(), []
+    for t in terms or []:
+        s, tr = (t.get("src") or "").strip(), (t.get("tr") or "").strip()
+        if s and tr and s not in seen and _mentions(text, s):
+            seen.add(s)
+            out.append(f"{s} → {tr}")
     return out
 
 
@@ -740,47 +814,79 @@ def restore_labels(cues, terms, tgt_code):
         log(f"补回说话人标签：{n} 条译文把原文开头的（说话人）丢了")
 
 
-def enforce_terms(llm, cues, terms, src, tgt_code, cfg, batch=30):
-    """最后统一一遍术语表：译文里没用术语表译名的（前面几段还没定下译名时随手音译的、把两个人名弄混的、
-    猫的名字一会儿“牛奶”一会儿“咪酱”的、食物换了个叫法的），只改这些名字 / 叫法。"""
+def enforce_terms(llm, cues, terms, src, tgt_code, cfg, batch=10, frames=None):
+    """术语核对：译文里没用术语表译名的（前面几段还没定下译名时随手音译的、把两个人名弄混的、
+    猫的名字一会儿“牛奶”一会儿“咪酱”的、食物换了个叫法的）。代码只负责找；模型带着前后文和画面确认，
+    可以拒绝（同形异义、指定译名在这里不通）；改完代码复查（指定译名用上了、没破坏别的术语、分段不变），
+    通过才采用。改了的、模型拒绝的、复查没通过的都记进 auto_edits（后两种是建议，标待审校）。"""
     from ..core import segments
+    from . import autoedit
 
-    todo = term_misses(cues, terms, tgt_code)
+    field = f"tr.{tgt_code}"
+    todo = [(i, m) for i, m in term_misses(cues, terms, tgt_code) if not autoedit.settled(cues[i], ("terms",))]
     if not todo:
         return
-    log(f"统一译名：{len(todo)} 条译文里的名字 / 叫法和术语表不一致，改成术语表的译法")
+    log(f"术语核对：{len(todo)} 条译文里的名字 / 叫法和术语表不一致，请大模型逐条确认")
     tgt = lang.get(tgt_code)
     system = (f"你是{src.name}→{tgt.name}字幕校对。节目信息：{cfg.project.context or '（未提供）'}\n"
-              "下面每条字幕的译文里，有名字 / 叫法没有按术语表的指定译法翻译。"
-              "请只把这些名字 / 叫法改成指定的译法（指代的人 / 地方 / 东西要和原文一致），语句其他部分尽量不动；"
-              '译文里的“｜”分段保持原样（段数不变）。输出 JSON：{"items": [{"id": "q12", "tr": "改好的译文"}]}')
+              "下面每条字幕的译文里，有名字 / 叫法没有用术语表的指定译名（这是按字面查出来的，可能误报）。"
+              "逐条看原文、前后文和画面判断：\n"
+              "- 原文这里确实指术语表里的那个人 / 地方 / 东西：ok 为 true，只把这些名字 / 叫法改成指定译名，语句其他部分尽量不动；\n"
+              "- 原文这里指的不是那个东西（同形异义、只是字面碰巧包含），或者指定译名放在这句里明显不通：ok 为 false，不改，用一句话说明理由。\n"
+              "拿不准就 ok 为 false。译文里的“｜”分段、“ / ”换行保持原样。\n"
+              '输出 JSON：{"items": [{"id": "q12", "ok": true, "tr": "改好的译文", "reason": "一句话理由"}]}，每条都要输出。')
+    ask = Asker(llm, frames)
+    fixed = kept = 0
     for k in range(0, len(todo), batch):
         group = todo[k:k + batch]
-        lines = []
-        for i, miss in group:
-            c = cues[i]
-            names = "、".join(f"{s} → {t}" for s, t in miss)
-            lines.append(f"[{c['id']}] 原文：{c['orig']['text'].replace(chr(10), ' / ')}\n"
-                         f"　译文：{c['tr'][tgt_code]['text']}\n　指定译名：{names}")
+        texts = review_text(cues, [i for i, _ in group], tgt_code)
+        lines = [texts[i] + "\n　指定译名：" + "、".join(f"{s} → {t}" for s, t in miss) for i, miss in group]
         try:
-            res = llm.chat_json(system, "\n\n".join(lines))
+            res = ask(system, "\n\n".join(lines), [cues[i] for i, _ in group], limit=12)
         except Cancelled:  # 停止按钮：不能当成一次普通失败吞掉
             raise
         except Exception as e:
-            log(f"  统一译名失败，保持原样：{e}")
+            log(f"  术语核对失败，保持原样：{e}")
             continue
-        got = {str(x.get("id")): (x.get("tr") or "").strip() for x in res.get("items", []) or []}
-        for i, _ in group:
-            c, new = cues[i], got.get(cues[i]["id"])
+        got = {str(x.get("id")): x for x in res.get("items", []) or [] if isinstance(x, dict)}
+        for i, miss in group:
+            c = cues[i]
+            x = got.get(c["id"])
+            if not x:
+                continue
             old = c["tr"][tgt_code]["text"]
-            if new and len(segments.pieces(new)) == len(segments.pieces(old)):
-                c["tr"][tgt_code] = {"text": new}
+            names = "、".join(f"{s} → {t}" for s, t in miss)
+            new = (x.get("tr") or "").strip().replace(" / ", "\n")
+            if x.get("ok") is False or (x.get("ok") is None and not new):
+                autoedit.record(c, "terms", field, old, "", applied=False,
+                                reason=f"没按术语表改（{names}）：{x.get('reason') or '模型判断这里不适用'}")
+                kept += 1
+                continue
+            asked = {s for s, _ in miss}
+            if not new or new == old:
+                problem = "模型没给出改法"
+            elif len(segments.pieces(new)) != len(segments.pieces(old)) or new.count("\n") != old.count("\n"):
+                problem = "改后分段 / 换行对不上"
+            elif _miss_names(c, new, terms, tgt_code) & asked:
+                problem = "改后仍没用指定译名"
+            else:
+                broke = term_breaks(c, old, new, terms, tgt_code)
+                problem = f"改后会破坏其他术语（{'、'.join(broke)}）" if broke else ""
+            if problem:
+                autoedit.record(c, "terms", field, old, new, applied=False, reason=f"{names}：{problem}，没有采用")
+                kept += 1
+                continue
+            c["tr"][tgt_code] = {"text": new}
+            autoedit.record(c, "terms", field, old, new, applied=True,
+                            reason=f"按术语表改：{names}" + (f"（{x['reason']}）" if x.get("reason") else ""))
+            fixed += 1
+    log(f"术语核对：改了 {fixed} 条" + (f"；{kept} 条模型判断不适用或改后没通过复查，保持原样（标记待审校）" if kept else ""))
 
 
 def fix_terms(llm, terms, src, tgt, context):
     """术语表里译法夹着观众看不懂的字的（「ヘビトンボ幼虫（孙太郎）」「ざざ虫（扎扎虫）」「慎也さん」「孙太郎（dobsonfly幼虫）」）：
-    “统一译名”还会照着它把这些字搬进译文。请大模型按节目说明重新给这几条的译法，就地改 terms 里的条目。
-    改不好的留着，统一译名时不再按它改（term_misses）。"""
+    “术语核对”还会照着它把这些字搬进译文。请大模型按节目说明重新给这几条的译法，就地改 terms 里的条目。
+    改不好的留着，术语核对时不再按它改（term_misses）。"""
     bad = [i for i, t in enumerate(terms) if tgt.leftover(t.get("tr"), t.get("src"))]
     if not bad:
         return
@@ -811,13 +917,14 @@ def fix_terms(llm, terms, src, tgt, context):
             terms[i] = {**terms[i], "tr": new}
     left = [terms[i]["tr"] for i in bad if tgt.leftover(terms[i]["tr"], terms[i]["src"])]
     if left:
-        log(f"  {len(left)} 条没改好（{'、'.join(left[:5])}），统一译名时不按它改")
+        log(f"  {len(left)} 条没改好（{'、'.join(left[:5])}），术语核对时不按它改")
 
 
 def fix_leftover(llm, cues, terms, src, tgt, tgt_code, cfg, batch=30):
     """最后检查一遍：译文里还夹着观众看不懂的字的（照抄了没译的名字、歌名、方言词，原文没有的英文单词），
-    请大模型只把这些地方译成目标语言。"""
+    请大模型只把这些地方译成目标语言。改完复查（不再夹着、分段不变、没破坏术语），采用的记进 auto_edits。"""
     from ..core import segments
+    from . import autoedit
 
     tr_of = lambda c: c.get("tr", {}).get(tgt_code, {}).get("text", "")
     todo = [c for c in cues if tgt.leftover(tr_of(c), c["orig"]["text"])]
@@ -850,8 +957,11 @@ def fix_leftover(llm, cues, terms, src, tgt, tgt_code, cfg, batch=30):
         for c in group:
             new, old = got.get(c["id"]), tr_of(c)
             if new and not tgt.leftover(new, c["orig"]["text"]) \
-                    and len(segments.pieces(new)) == len(segments.pieces(old)) and new.count("\n") == old.count("\n"):
+                    and len(segments.pieces(new)) == len(segments.pieces(old)) and new.count("\n") == old.count("\n") \
+                    and not term_breaks(c, old, new, terms, tgt_code):  # 不能把术语改坏
                 c["tr"][tgt_code] = {**c["tr"][tgt_code], "text": new}
+                autoedit.record(c, "leftover", f"tr.{tgt_code}", old, new, applied=True,
+                                reason=f"译文里夹着{src.name}假名 / 英文，改成{tgt.name}")
                 fixed += 1
     if fixed < len(todo):
         log(f"  {len(todo) - fixed} 条没改好，保持原样")

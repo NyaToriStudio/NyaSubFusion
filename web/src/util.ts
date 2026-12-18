@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import type { Cue, Style } from "./types";
+import type { AutoEdit, Cue, Style } from "./types";
 
 export function fmt(t: number) {
   const m = Math.floor(t / 60);
@@ -20,6 +20,7 @@ export const TYPE_LBL: Record<string, string> = {
 export const FLAG_LBL: Record<string, string> = {
   asr_only: "仅语音", ocr_low_conf: "OCR 低置信", conflict: "来源冲突", reading_guess: "读音待确认",
   cps_high: "语速过快", llm_fallback: "大模型漏译", unified: "已统一译法", song_sub_diff: "歌词与原字幕不同",
+  unify_check: "译法待确认", term_fixed: "已按术语改", term_check: "术语待确认", leftover_fixed: "已改残留假名",
 };
 export const SRC_LBL: Record<string, string> = { c: "字幕", o: "画面字", a: "语音" };
 export const STAGE_LBL: Record<string, string> = {
@@ -93,19 +94,56 @@ export function setIn<T extends Record<string, unknown>>(obj: T, path: string, v
   return { ...obj, [head]: rest.length ? setIn(cur, rest.join("."), value) : value };
 }
 
-/** 与后端 textutil.norm 对齐的归一化：NFKC、去标点空白音符、片假名转平假名、小写。 */
-function normSongText(text: string): string {
-  return (text || "")
-    .normalize("NFKC")
-    .replace(/[\s　、。，．,.!！?？・･「」『』（）()[\]【】〈〉《》≪≫<>"'“”‘’…‥~〜ー―\-:：;；/／♪♬→←↑↓＞＜]+/g, "")
-    .replace(/[\u30a1-\u30f6]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0x60))
-    .toLowerCase();
+/** 机器改动的种类：标题、短标签（列表 / 时间轴）、对应的 flag */
+export const AUTO_KIND: Record<string, { title: string; tag: string; flag: string; suggestFlag?: string }> = {
+  song: { title: "歌词已由词库替换，与原字幕不同", tag: "♪ 改字", flag: "song_sub_diff" },
+  unify: { title: "重复句一致性检查", tag: "⇄ 统一", flag: "unified", suggestFlag: "unify_check" },
+  terms: { title: "术语核对", tag: "术语", flag: "term_fixed", suggestFlag: "term_check" },
+  leftover: { title: "清残留假名 / 英文", tag: "残留", flag: "leftover_fixed" },
+};
+
+function fieldText(c: Cue, field: string): string {
+  if (field === "orig") return c.orig.text;
+  if (field.startsWith("tr.")) return c.tr[field.slice(3)]?.text ?? "";
+  return "";
 }
 
-/** 若该条存在尚未恢复的「歌词库替换后与自带字幕不同」差异，返回替换前原文（无记录时返回 ""）；否则返回 null。 */
-export function songSubDiffOrig(c: Cue): string | null {
-  if (!c.flags.includes("song_sub_diff")) return null;
-  const before = c.song_ref?.orig_before;
-  if (!before) return "";
-  return normSongText(c.orig.text) === normSongText(before) ? null : before;
+/** 还没处理的机器改动：已改的还没恢复、建议的还没采用，而且没点过“保留 / 不采纳”。
+ *  兼容旧版歌词记录（只有 song_sub_diff + song_ref.orig_before）。 */
+export function openAutoEdits(c: Cue): AutoEdit[] {
+  const list: AutoEdit[] = [...(c.auto_edits ?? [])];
+  if (c.flags.includes("song_sub_diff") && !list.some((e) => e.kind === "song")) {
+    list.push({ kind: "song", field: "orig", before: c.song_ref?.orig_before ?? "", applied: true, state: "open",
+                reason: c.song_ref?.title ? `《${c.song_ref.title}》` : "" });
+  }
+  return list.filter((e) => {
+    if (e.state !== "open") return false;
+    const cur = fieldText(c, e.field);
+    return e.applied ? !(e.before && cur === e.before) : !(e.after && cur === e.after);
+  });
+}
+
+/** 列表 / 面板上显示的 flag：对应的机器改动已经处理掉的不再显示；手动触发的机器改动也补上对应 flag */
+export function shownFlags(c: Cue, open: AutoEdit[] = openAutoEdits(c)): string[] {
+  const hide = new Set<string>();
+  const add: string[] = [];
+  for (const [kind, k] of Object.entries(AUTO_KIND)) {
+    const hasApp = open.some((e) => e.kind === kind && e.applied);
+    const hasSug = open.some((e) => e.kind === kind && !e.applied);
+    if (!hasApp) hide.add(k.flag);
+    else if (!c.flags.includes(k.flag)) add.push(k.flag);
+    if (k.suggestFlag) {
+      if (!hasSug) hide.add(k.suggestFlag);
+      else if (!c.flags.includes(k.suggestFlag)) add.push(k.suggestFlag);
+    }
+  }
+  return [...c.flags.filter((f) => !hide.has(f)), ...add];
+}
+
+/** 一条机器改动的简短说明（悬停提示用） */
+export function autoEditTip(e: AutoEdit): string {
+  const k = AUTO_KIND[e.kind];
+  const head = `${k?.title ?? e.kind}${e.applied ? "（已自动修改）" : "（建议，未修改）"}`;
+  return [head, e.reason, e.applied && e.before ? `原：${e.before}` : "", !e.applied && e.after ? `建议：${e.after}` : ""]
+    .filter(Boolean).join("\n");
 }

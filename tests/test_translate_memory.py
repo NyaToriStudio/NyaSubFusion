@@ -19,7 +19,7 @@ def test_recall_finds_same_and_similar_lines_with_context():
     first = next(m for m in mem if m[3] == "品尝冬日")
     assert first[1] == 14 and first[4] == "（鳴き声）" and first[5] == "うん。"
     assert ("c3", "（鸭鸣）") in got                      # 同样的音效：给参考，不强行统一
-    assert all(m[0] != "c4" for m in mem)                 # “うん”太短，不找
+    assert ("c4", "嗯") in got                             # 短句完全相同也给参考（不再按字数跳过）
     assert ("c5", "最先吃的人｜一定很有勇气吧") in got     # 差一个字也算很像
     assert all(m[0] != "c6" for m in mem)
 

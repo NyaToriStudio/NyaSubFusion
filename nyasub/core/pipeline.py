@@ -24,7 +24,7 @@ _RUBY_CACHE = {}  # (ocr_refine 路径, mtime_ns, size, src, aspect) → 整理�
 # 不改变原文/译文/时间/类型/来源的字段：审校修改时可直接增量更新 annotate，跳过全集重算
 FAST_EDIT_FIELDS = frozenset({
     "review", "align", "text_align", "pos", "vertical",
-    "show_orig", "layout", "style_override", "near", "delete",
+    "show_orig", "layout", "style_override", "near", "delete", "auto_edits",
 })
 VIDEO_EXTS = (".mp4", ".mkv", ".ts", ".m2ts", ".mts", ".avi", ".mov", ".webm", ".flv", ".wmv", ".mpg", ".mpeg")
 AUDIO_EXTS = (".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus")
@@ -74,9 +74,11 @@ DEFS = {
     # v6：纯语音为主（无官方自带字幕 subs）时允许整理阶段按影视字幕阅读节奏对同一人连贯碎段做保守语义合屏；
     # v5：非纯 ASR 模式下也明确允许保留有意义的独白或背景歌词（标为 song）；v4：大模型整行漏抄了的字幕补回原文（「水鳥が快適に生息できる環境が／守られていると」只抄了第一行）
     "translate": StageDef(["organize"], ["project.targets", "project.context", "project.synopsis", "llm.model", "llm.temperature",
-                                         "llm.chunk_seconds", "llm.chunk_max_items", "render.lang_options"], version=9),
+                                         "llm.chunk_seconds", "llm.chunk_max_items", "render.lang_options"], version=10),
+    # v10：译文记忆 / 重复句一致性检查不再跳过短句（「ほ〜い」），译文记忆带前后句；术语核对按最长匹配、模型可拒绝、改完复查；
+    #      后处理确认时带前后文、听原声标注和画面，自动改动记进 auto_edits（审校页可恢复 / 保留 / 采用）
     # v9：连接成分按目标语言的意群跨相邻屏安排，主要信息仍与原屏对应
-    # v8：术语表 / 译文里夹着假名的（「ヘビトンボ幼虫（孙太郎）」）改成中文；统一译名带上节目说明（生成术语表也带上，只对新整理的生效）
+    # v8：术语表 / 译文里夹着假名的（「ヘビトンボ幼虫（孙太郎）」）改成中文；术语核对（原“统一译名”）带上节目说明（生成术语表也带上，只对新整理的生效）
     # v7：不擅自补主语（旁白写成“我”、讲妻子的事写成“我”）
     # v6：只翻一次（普通翻译或分组按顺序翻），翻的时候可以把相邻几条合成一条；补翻、重新分段、拆长句从整理挪过来；参考画面用在这里
     # v5：合并、拆分、分类、丢杂字拆成单独的“整理”一步；这一步只管译文（分组翻、统一术语和译法、其余目标语言）

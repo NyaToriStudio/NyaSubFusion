@@ -377,13 +377,14 @@ def test_unify_endpoint_one_undo_step_and_keeps_manual_edits(client, sample):
     client.patch(f"/api/projects/{pid}/cues/{u}", json={"tr": {"zh-Hans": "手动的译法"}, "review": "ok"})
     before = cues()
     llm_client.LLM._call = lambda self, s, u_, images=None: {"groups": [
-        {"g": 1, "same": True, "reason": "同一句", "items": [{"id": "q1", "tr": "统一后 / 的译文"}, {"id": u, "tr": "统一后 / 的译文"}]}]}
+        {"g": 1, "same": True, "reason": "同一句", "items": [{"id": "q1", "tr": "统一后 / 深浦町译文"}, {"id": u, "tr": "统一后 / 深浦町译文"}]}]}
     undo_before = client.get(f"/api/projects/{pid}/data").json()["history"]["undo"]
     r = client.post(f"/api/projects/{pid}/unify").json()
     assert r["groups"] == 1 and r["same"] == 1 and r["changed"] == 1
     after = cues()
     assert after[u]["tr"]["zh-Hans"]["text"] == "手动的译法"                         # 手动改过的不动
-    assert after["q1"]["tr"]["zh-Hans"]["text"] == "统一后\n的译文" and after["q1"]["review"] == "todo"
+    assert after["q1"]["tr"]["zh-Hans"]["text"] == "统一后\n深浦町译文" and after["q1"]["review"] == "todo"
+    assert after["q1"]["auto_edits"][0]["kind"] == "unify" and after["q1"]["auto_edits"][0]["applied"] is True
     assert r["history"]["undo"] == undo_before + 1                                 # 一步撤销
     client.post(f"/api/projects/{pid}/edits/undo")
     assert {i: c["tr"] for i, c in cues().items()} == {i: c["tr"] for i, c in before.items()}

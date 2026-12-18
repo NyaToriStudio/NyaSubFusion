@@ -19,6 +19,7 @@ from rapidfuzz import fuzz
 
 from .. import lang
 from ..env import log
+from ..llm import autoedit
 from ..textutil import norm
 from .store import load_json, save_json
 
@@ -518,13 +519,13 @@ def _apply_song_to_block(cues: list[dict], idxs: list[int], song: dict,
         if bi in split_pairs:
             ref["split"] = split_pairs[bi][1]
         flags = list(c.get("flags") or [])
-        if has_sub and norm(prev_orig) != norm(std_orig):
-            ref["orig_before"] = prev_orig
-            if "song_sub_diff" not in flags:
-                flags.append("song_sub_diff")
-        elif "song_sub_diff" in flags:
-            flags.remove("song_sub_diff")
         c["flags"] = flags
+        if has_sub and norm(prev_orig) != norm(std_orig):
+            ref["orig_before"] = prev_orig  # 旧版界面读这个；新版统一读 auto_edits
+            autoedit.record(c, "song", "orig", prev_orig, std_orig, applied=True,
+                            reason=f"歌词已由歌曲库《{song['title']}》替换，与自带字幕不同")
+        else:
+            autoedit.drop(c, "song", "orig")
         c["song_ref"] = ref
         if bi not in split_pairs:
             tr_parts = [(song["lines"][k].get("tr") or {}).get(tgt_code, "").strip() for k in range(j0, j1)]

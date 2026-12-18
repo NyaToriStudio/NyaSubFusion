@@ -8,8 +8,8 @@ import { DROP } from "../components/SubtitleOverlay";
 import { Timeline } from "../components/Timeline";
 import { usePeaks, usePreview } from "../hooks";
 import { useStore } from "../store";
-import type { Candidate, Cue, EditResult, FusedItem, Layout as SubLayout, Profile, SongIdentifyResult, SongItem, VoiceSummary, Word } from "../types";
-import { FLAG_LBL, fmt, fmtHms, langName, songSubDiffOrig, spkColor, SRC_LBL, TYPE_LBL } from "../util";
+import type { AutoEdit, Candidate, Cue, EditResult, FusedItem, Layout as SubLayout, Profile, SongIdentifyResult, SongItem, VoiceSummary, Word } from "../types";
+import { AUTO_KIND, autoEditTip, FLAG_LBL, fmt, fmtHms, langName, openAutoEdits, shownFlags, spkColor, SRC_LBL, TYPE_LBL } from "../util";
 
 type Filter = "all" | "todo" | "flag" | "asr" | "ocr";
 const FILTERS: [Filter, string][] = [["all", "全部"], ["todo", "待审校"], ["flag", "已标记"], ["asr", "仅语音"], ["ocr", "含画面字"]];
@@ -352,17 +352,17 @@ export function EditorPage() {
   useEffect(() => {
     if (sel) document.querySelector(`.cuelist tr[data-id="${sel}"]`)?.scrollIntoView({ block: "nearest" });
   }, [sel]);
-  // 统一译法：大模型要一两分钟，期间按钮不能再点
+  // 重复句一致性检查：大模型要一两分钟，期间按钮不能再点
   const [unifying, setUnifying] = useState(false);
   const runUnify = useCallback(async () => {
     if (!s.pid || unifying) return;
     setUnifying(true);
     try {
-      const r = await s.runOp("统一全集译法", (op) => api.unify(s.pid!, op), { detail: "扫描原文相同或相近的字幕分组…" });
+      const r = await s.runOp("重复句一致性检查", (op) => api.unify(s.pid!, op), { detail: "扫描原文相同或相近的字幕分组…" });
       await s.reload();
       s.toast(!r.groups ? "没有找到译法不一致的字幕"
-        : r.changed ? `统一译法：${r.groups} 组里 ${r.same} 组是同一回事，改了 ${r.changed} 条（已标待审校）`
-          : `统一译法：${r.groups} 组都看过了，不用改`,
+        : r.changed ? `重复句一致性检查：${r.groups} 组里 ${r.same} 组是同一回事，改了 ${r.changed} 条（已标待审校）`
+          : `重复句一致性检查：${r.groups} 组都看过了，不用改`,
               r.changed ? { label: "撤销 (Ctrl+Z)", run: () => undoRedoRef.current("undo") } : undefined);
     } catch (e) { if (!isCancelledError(e)) s.setError((e as Error).message); } finally { setUnifying(false); }
   }, [s, unifying]);
@@ -651,7 +651,9 @@ export function EditorPage() {
   if (!cues.length) return <div className="empty">还没有字幕。先在「处理」里运行一次（右上角 ▶ 运行）。</div>;
 
   const current = new Set(cues.filter((c) => time >= c.start && time < c.end).map((c) => c.id));
-  const activeSongDiffs = cues.filter((c) => current.has(c.id) && songSubDiffOrig(c) !== null);
+  const activeAutoEdits = cues
+    .filter((c) => current.has(c.id))
+    .flatMap((c) => openAutoEdits(c).map((ae) => ({ c, ae })));
   const selectedIdx = sel ? (indexMap.get(sel) ?? 0) - 1 : -1;
   const selected = selectedIdx >= 0 ? cues[selectedIdx] : null;
 
@@ -665,15 +667,18 @@ export function EditorPage() {
         <Player ref={player} preview={shownPreview} boxes={showBoxes ? d.ocr : undefined} onTime={onTime} rate={rate} onPlaying={setPlaying}
                 onMoveSub={(cid, pos) => { setSel(cid); edit(() => api.editCue(s.pid!, cid, { pos }), "位置已保存（右栏可以恢复自动）"); }}
                 onPickSub={setSel} onOcrAvoid={setOcrAvoid}
-                overlay={activeSongDiffs.length > 0 ? (
+                overlay={activeAutoEdits.length > 0 ? (
                   <div className="sdiff-hud">
-                    {activeSongDiffs.map((c) => {
-                      const before = songSubDiffOrig(c);
+                    {activeAutoEdits.map(({ c, ae }) => {
+                      const k = AUTO_KIND[ae.kind];
+                      const title = ae.kind === "song" && c.song_ref?.title ? `♪ ${k?.title} · 《${c.song_ref.title}》`
+                        : `${k?.title ?? ae.kind}${ae.applied ? "（已自动修改）" : "（建议）"}`;
+                      const sub = ae.applied && ae.before ? `原：${ae.before}` : !ae.applied && ae.after ? `建议：${ae.after}` : (ae.reason || "");
                       return (
-                        <button key={c.id} type="button" className="sdiff-hud-item" title="点击选中这条字幕"
+                        <button key={`${c.id}-${ae.kind}-${ae.field}`} type="button" className="sdiff-hud-item" title="点击选中这条字幕"
                                 onClick={(e) => { e.stopPropagation(); setSel(c.id); }}>
-                          <div className="sdiff-hud-hd">♪ 歌词已由词库替换，与原字幕不同{c.song_ref?.title ? ` · 《${c.song_ref.title}》` : ""}</div>
-                          {before && <div className="sdiff-hud-orig">原：{before}</div>}
+                          <div className="sdiff-hud-hd">{title}</div>
+                          {sub && <div className="sdiff-hud-orig">{sub}</div>}
                         </button>
                       );
                     })}
@@ -828,8 +833,8 @@ export function EditorPage() {
           <button type="button" className="btn sm" title="批量前移或后移广播/内封字幕时间（自动跳过已手动调过时间的条目，Ctrl+Z 可一步撤销）"
                   onClick={(e) => { e.currentTarget.blur(); setShiftScope(multiSel.length > 1 ? "selected" : "subs_unmodified"); setShiftOpen(true); }}>⏱ 平移时间</button>
           <button type="button" className="btn sm" disabled={unifying} onClick={(e) => { e.currentTarget.blur(); void runUnify(); }}
-                  title="找出原文相同 / 相近、译法不一样的字幕（同一个标题、前后呼应的同一句话），请大模型看前后文逐组判断：是同一回事的统一译法、标成待审校；场景不同的不动。手动改过译文的不动，Ctrl+Z 可整批撤销">
-            {unifying ? "统一中…" : "⇄ 统一译法"}</button>
+                  title="找出原文相同 / 相近、译法不一样的字幕（同一个标题、前后呼应的同一句话、短句重复），请大模型带着前后文和画面逐组判断：是同一回事的统一译法、标成待审校；场景不同的不动。手动改过或已保留的条目不动，Ctrl+Z 可整批撤销">
+            {unifying ? "检查中…" : "⇄ 一致性检查"}</button>
           <button type="button" className="btn sm" title="撤销（Ctrl+Z）" disabled={!d.history?.undo} onClick={(e) => { e.currentTarget.blur(); undo(); }}>↶</button>
           <button type="button" className="btn sm" title="重做（Ctrl+Y）" disabled={!d.history?.redo} onClick={(e) => { e.currentTarget.blur(); redo(); }}>↷</button>
           {addingCount > 0 && <span className="chip acc">⏳ 新建翻译中 ({addingCount})…</span>}
@@ -1052,7 +1057,7 @@ export function EditorPage() {
         />
       )}
       {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show, selected.parts_layout, selected.speaker ?? ""])} cue={selected} index={selectedIdx} onStep={step}
-                               time={time} prev={cues[selectedIdx - 1]} next={cues[selectedIdx + 1]} target={target} onHint={setHint}
+                               time={time} prev={cues[selectedIdx - 1]} next={cues[selectedIdx + 1]} target={target} onHint={setHint} onJump={setSel} indexMap={indexMap}
                                panels={panels} onTogglePanel={togglePanel}
                                onEditSpeaker={() => setSpeakerTarget(selected)}
                                alts={altsMap[selected.id] ?? null}
@@ -1084,26 +1089,30 @@ const CueRow = memo(function CueRow({ cue: c, num, target, isSel, isMulti, isCur
   onClick: (id: string, e: React.MouseEvent) => void;
   onEditSpeaker: (c: Cue) => void;
 }) {
-  const sdOrig = songSubDiffOrig(c);
-  const shownFlags = sdOrig === null ? c.flags.filter((f) => f !== "song_sub_diff") : c.flags;
+  const edits = openAutoEdits(c);
+  const flags = shownFlags(c, edits);
+  const hasSongDiff = edits.some((e) => e.kind === "song");
   return (
-    <tr data-id={c.id} className={`${isSel ? "sel" : ""} ${isMulti ? "multi" : ""} ${isCur ? "cur" : ""} ${isHint ? "hint" : ""} ${isFlash ? "flash" : ""} ${sdOrig !== null ? "song-diff" : ""}`} onClick={(e) => onClick(c.id, e)}>
+    <tr data-id={c.id} className={`${isSel ? "sel" : ""} ${isMulti ? "multi" : ""} ${isCur ? "cur" : ""} ${isHint ? "hint" : ""} ${isFlash ? "flash" : ""} ${edits.length ? "song-diff" : ""}`} onClick={(e) => onClick(c.id, e)}>
       <td><span className={`dot ${c.review}`} /></td><td className="dim">{num}</td>
       <td className="t">{fmt(c.start)} → {fmt(c.end)}</td><td className="typ">{TYPE_LBL[c.type] ?? c.type}</td>
       <td>
         {c.sources.map((x) => <span key={x} className={`badge b-${x[0]}`} style={{ marginRight: 3 }}>{SRC_LBL[x[0]]}</span>)}
-        {sdOrig !== null ? (
-          <span className="badge b-sdiff" title={`已由歌词库替换，与原字幕不同${sdOrig ? `\n原字幕：${sdOrig}` : ""}`}>♪ 改字</span>
-        ) : c.song_ref ? (
+        {edits.map((e) => (
+          <span key={`${e.kind}-${e.field}`} className="badge b-sdiff" style={{ marginRight: 3 }} title={autoEditTip(e)}>
+            {AUTO_KIND[e.kind]?.tag ?? e.kind}{e.applied ? "" : "?"}
+          </span>
+        ))}
+        {!hasSongDiff && c.song_ref && (
           <span className="badge b-song" title={`已套用歌曲库《${c.song_ref.title}》`}>♪ 词库</span>
-        ) : null}
+        )}
       </td>
       <td className="ja">{c.speaker && (
         <b className="spk-tag click" style={{ background: spkColor(c.speaker) }}
            title={`说话人「${c.speaker}」— 点击改名、批量合并或录入作品声纹库`}
            onClick={(e) => { e.stopPropagation(); onEditSpeaker(c); }}>{c.speaker}</b>
       )}<Pieces cue={c} text={c.orig.text} /></td><td><Pieces cue={c} text={c.tr[target]?.text ?? ""} /></td>
-      <td className="fl">{shownFlags.map((f) => FLAG_LBL[f] ?? f).join(" · ")}</td>
+      <td className="fl">{flags.map((f) => FLAG_LBL[f] ?? f).join(" · ")}</td>
     </tr>
   );
 });
@@ -1122,9 +1131,9 @@ type PieceAction = { action: "split" | "join"; at: number | "all" } | { action: 
 
 const splitBars = (text: string) => text.split("｜").filter((p) => p.trim());
 
-function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panels, onTogglePanel, onEditSpeaker, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onMergeUp, onMergeDown, onDelete, deleting }: {
+function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJump, indexMap, panels, onTogglePanel, onEditSpeaker, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onMergeUp, onMergeDown, onDelete, deleting }: {
   cue: Cue; index: number; onStep: (d: number) => void; time: number; prev?: Cue; next?: Cue; target: string;
-  onHint: (id: string | null) => void;
+  onHint: (id: string | null) => void; onJump: (id: string) => void; indexMap: Map<string, number>;
   panels: InspectorPanels; onTogglePanel: (k: keyof InspectorPanels) => void;
   onEditSpeaker: () => void;
   alts: { orig: string; tr: string }[] | "loading" | null;
@@ -1240,8 +1249,21 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panel
   const mappedLayout = activeProf?.type_layouts?.[cue.type];
   const autoLayoutLbl = mappedLayout === "off" ? "不输出" : (mappedLayout || activeProf?.default_layout || "bilingual");
   const guessCount = words.filter((w) => w.guess && w.segs.some((sg) => sg.length > 1)).length;
-  const songDiffBefore = songSubDiffOrig(cue);
-  const shownFlags = songDiffBefore === null ? cue.flags.filter((f) => f !== "song_sub_diff") : cue.flags;
+  const edits = openAutoEdits(cue);
+  const flags = shownFlags(cue, edits);
+  const hasSongDiff = edits.some((e) => e.kind === "song");
+  const settleAuto = (ae: AutoEdit, state: "kept" | "ignored", text?: string, msg?: string) => {
+    const base: AutoEdit[] = [...(cue.auto_edits ?? [])];
+    const idx = base.findIndex((x) => x.kind === ae.kind && x.field === ae.field);
+    if (idx >= 0) base[idx] = { ...base[idx], state };
+    else base.push({ ...ae, state });
+    const body: Record<string, unknown> = { auto_edits: base };
+    if (text !== undefined) {
+      if (ae.field === "orig") body.orig = text;
+      else if (ae.field.startsWith("tr.")) body.tr = { [ae.field.slice(3)]: text };
+    }
+    patch(body, msg);
+  };
 
   return (
     <div className="insp-shell">
@@ -1257,8 +1279,8 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panel
           <button type="button" className="btn sm ghost" style={{ padding: "1px 6px", fontSize: 11.5 }}
                   title="为本条设置说话人标签" onClick={(e) => { e.currentTarget.blur(); onEditSpeaker(); }}>＋ 说话人</button>
         )}
-        {shownFlags.map((f) => <span key={f} className="chip mini warn">{FLAG_LBL[f] ?? f}</span>)}
-        {cue.song_ref && songDiffBefore === null && (
+        {flags.map((f) => <span key={f} className="chip mini warn">{FLAG_LBL[f] ?? f}</span>)}
+        {cue.song_ref && !hasSongDiff && (
           <span className="chip mini tpl" title="已套用作品歌曲库">♪ 《{cue.song_ref.title}》</span>
         )}
         <span className="sp" />
@@ -1282,21 +1304,62 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panel
       <div className="insp-body">
         {/* 1. 核心文本与时间区（打开即见，抬手即改） */}
         <div className="isec">
-          {songDiffBefore !== null && (
-            <div className="sdiff-box">
-              <div className="row" style={{ gap: 6 }}>
-                <b>♪ 歌词与原字幕不同{cue.song_ref?.title ? `（《${cue.song_ref.title}》）` : ""}</b>
-                <span className="sp" />
-                {songDiffBefore && (
-                  <button type="button" className="btn sm" disabled={busy}
-                          onClick={(e) => { e.currentTarget.blur(); patch({ orig: songDiffBefore }, "已恢复为原字幕"); }}>
-                    恢复原字幕
-                  </button>
+          {edits.map((ae) => {
+            const k = AUTO_KIND[ae.kind];
+            const isOrig = ae.field === "orig";
+            const head = ae.kind === "song" && cue.song_ref?.title ? `♪ ${k?.title}（《${cue.song_ref.title}》）`
+              : `${k?.title ?? ae.kind}${ae.applied ? " · 已自动修改" : " · 建议（未修改）"}`;
+            return (
+              <div key={`${ae.kind}-${ae.field}`} className="sdiff-box">
+                <div className="row" style={{ gap: 6 }}>
+                  <b>{head}</b>
+                  <span className="sp" />
+                  {ae.applied ? (
+                    <>
+                      {ae.before && (
+                        <button type="button" className="btn sm" disabled={busy}
+                                onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "ignored", ae.before, isOrig ? "已恢复为原字幕" : "已恢复为原译文"); }}>
+                          恢复
+                        </button>
+                      )}
+                      <button type="button" className="btn sm" disabled={busy}
+                              onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "kept", undefined, "已保留当前文字"); }}>
+                        保留
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      {ae.after && (
+                        <button type="button" className="btn sm pri" disabled={busy}
+                                onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "kept", ae.after, "已采用建议"); }}>
+                          采用
+                        </button>
+                      )}
+                      <button type="button" className="btn sm" disabled={busy}
+                              onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "ignored", undefined, "已忽略，下次不再提示"); }}>
+                        不采纳
+                      </button>
+                    </>
+                  )}
+                </div>
+                {ae.reason && <div className="sdiff-box-reason">{ae.reason}</div>}
+                {ae.applied && ae.before && <div className={`sdiff-box-orig${isOrig ? " ja" : ""}`}>{isOrig ? "原字幕：" : "原译文："}{ae.before}</div>}
+                {!ae.applied && ae.after && <div className={`sdiff-box-orig${isOrig ? " ja" : ""}`}>建议：{ae.after}</div>}
+                {ae.refs && ae.refs.length > 0 && (
+                  <div className="sdiff-box-refs">
+                    <span className="dim" style={{ fontSize: 11 }}>参照：</span>
+                    {ae.refs.slice(0, 8).map((rid) => {
+                      const n = indexMap.get(rid);
+                      return n ? (
+                        <button key={rid} type="button" className="btn sm ghost" style={{ padding: "0 5px", fontSize: 11 }}
+                                onClick={(e) => { e.currentTarget.blur(); onJump(rid); }}>#{n}</button>
+                      ) : null;
+                    })}
+                  </div>
                 )}
               </div>
-              {songDiffBefore && <div className="sdiff-box-orig ja">原字幕：{songDiffBefore}</div>}
-            </div>
-          )}
+            );
+          })}
           {multi ? (
             <>
               <div className="row" style={{ marginBottom: 6 }}>

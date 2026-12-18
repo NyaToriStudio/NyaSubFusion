@@ -57,7 +57,7 @@ def _fields(cues, fields):
             continue
         c = dict(c, tr={k: dict(v) for k, v in c.get("tr", {}).items()}, orig=dict(c["orig"]))
         old_s, old_e, old_p = float(c["start"]), float(c["end"]), c.get("parts")
-        for k in ("start", "end", "type", "review", "parts", "rect", "show_orig", "pos", "near", "vertical", "align", "text_align", "layout", "sources", "style_override") + tuple(SEG_KEYS):
+        for k in ("start", "end", "type", "review", "parts", "rect", "show_orig", "pos", "near", "vertical", "align", "text_align", "layout", "sources", "style_override", "auto_edits") + tuple(SEG_KEYS):
             if k in e:
                 c[k] = e[k]
         if "speaker" in e:
@@ -519,7 +519,7 @@ class Store:
             return self.save(e)
 
     def set_each(self, bodies):
-        """几条各改各的字段（统一译法：每条的新译文不一样），算一步撤销。bodies：{条目 id: 字段}。"""
+        """几条各改各的字段（重复句一致性检查：每条的新译文不一样），算一步撤销。bodies：{条目 id: 字段}。"""
         with self._lock:
             e = self.load()
             for cid, body in bodies.items():
