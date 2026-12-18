@@ -19,7 +19,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import type { Candidate, Cue, FusedItem } from "../types";
 import { useStore } from "../store";
-import { fmt, fmtHms, spkColor } from "../util";
+import { fmt, fmtHms, songSubDiffOrig, spkColor } from "../util";
 
 type WaveMode = "wave" | "vocal" | "spec";
 const WV_KEY = "nyasub.tl.wv";
@@ -681,10 +681,19 @@ export function Timeline(p: Props) {
             {lane("so", p.ocr, "画面字")}
             {lane("sa", p.asr, "语音")}
             <div className="lane" style={{ width: W }}>
-              {p.cues.map((c) => <div key={c.id} className={`blk2 sf ${c.id === p.selected ? "sel" : ""} ${c.id === p.hint ? "hint" : ""} ${c.review === "todo" ? "flag" : c.review === "flag" ? "marked" : ""}`} style={{ ...blk(c), ...cueBox(c.id) }} title={c.speaker ? `[${c.speaker}] ${c.orig.text}` : c.orig.text} onClick={() => { if (!dragged()) p.onSelect(c.id); }}>
-                {c.speaker && <b className="spk-tag" style={{ background: spkColor(c.speaker) }}>{c.speaker}</b>}
-                {segsOf(c, partsOf(c), c.orig.text, c) ?? c.orig.text}
-              </div>)}
+              {p.cues.map((c) => {
+                const sdOrig = songSubDiffOrig(c);
+                const sdTip = sdOrig !== null ? `歌词已由词库替换，与自带字幕不同${sdOrig ? `\n原字幕：${sdOrig}` : ""}` : undefined;
+                const baseTip = c.speaker ? `[${c.speaker}] ${c.orig.text}` : c.orig.text;
+                return (
+                  <div key={c.id} className={`blk2 sf ${c.id === p.selected ? "sel" : ""} ${c.id === p.hint ? "hint" : ""} ${c.review === "todo" ? "flag" : c.review === "flag" ? "marked" : ""} ${sdOrig !== null ? "song-diff" : ""}`}
+                       style={{ ...blk(c), ...cueBox(c.id) }} title={sdTip ? `${sdTip}\n${baseTip}` : baseTip} onClick={() => { if (!dragged()) p.onSelect(c.id); }}>
+                    {c.speaker && <b className="spk-tag" style={{ background: spkColor(c.speaker) }}>{c.speaker}</b>}
+                    {sdOrig !== null && <span className="sdiff-tag">♪!</span>}
+                    {segsOf(c, partsOf(c), c.orig.text, c) ?? c.orig.text}
+                  </div>
+                );
+              })}
             </div>
           </>}
           <div className="lane" style={{ width: W }}>
@@ -692,15 +701,19 @@ export function Timeline(p: Props) {
               const lv = live?.id === c.id ? live : null;
               const x = lv ?? c;
               const ps = lv ? lv.parts : partsOf(c);
+              const sdOrig = songSubDiffOrig(c);
+              const baseTip = editable ? "拖两端改开始 / 结束，拖中间整条平移，拖分界线改分段；双击拆成两条，Alt+双击分段（按住 Shift 不吸附）" : "";
+              const sdTip = sdOrig !== null ? `♪ 歌词已由词库替换，与自带字幕不同${sdOrig ? `（原：${sdOrig}）` : ""}` : "";
               return (
-                <div key={c.id} className={`blk2 st ${editable ? "edit" : ""} ${lv ? "live" : ""} ${c.id === p.selected ? "sel" : ""} ${c.id === p.hint ? "hint" : ""}`}
+                <div key={c.id} className={`blk2 st ${editable ? "edit" : ""} ${lv ? "live" : ""} ${c.id === p.selected ? "sel" : ""} ${c.id === p.hint ? "hint" : ""} ${sdOrig !== null ? "song-diff" : ""}`}
                      style={{ ...blk(x), ...cueBox(c.id) }}
-                     title={editable ? "拖两端改开始 / 结束，拖中间整条平移，拖分界线改分段；双击拆成两条，Alt+双击分段（按住 Shift 不吸附）" : undefined}
+                     title={[sdTip, baseTip].filter(Boolean).join("\n") || undefined}
                      onMouseDown={editable ? (e) => onCueDown(e, c) : undefined}
                      onMouseMove={editable ? (e) => { if (!busy.current) e.currentTarget.style.cursor = zoneAt(e, c).kind === "move" ? "grab" : "ew-resize"; } : undefined}
                      onDoubleClick={editable ? (e) => onCueDouble(e, c) : undefined}
                      onClick={() => { if (!dragged()) p.onSelect(c.id); }}>
                   {ps?.slice(1).map(([a], k) => <i key={k} className="seam" style={{ left: (a - x.start) * p.pps }} />)}
+                  {sdOrig !== null && <span className="sdiff-tag">♪!</span>}
                   {segsOf(c, ps, c.tr[p.target]?.text ?? "", x) ?? c.tr[p.target]?.text ?? ""}
                 </div>
               );

@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import type { Style } from "./types";
+import type { Cue, Style } from "./types";
 
 export function fmt(t: number) {
   const m = Math.floor(t / 60);
@@ -19,7 +19,7 @@ export const TYPE_LBL: Record<string, string> = {
 };
 export const FLAG_LBL: Record<string, string> = {
   asr_only: "仅语音", ocr_low_conf: "OCR 低置信", conflict: "来源冲突", reading_guess: "读音待确认",
-  cps_high: "语速过快", llm_fallback: "大模型漏译", unified: "已统一译法",
+  cps_high: "语速过快", llm_fallback: "大模型漏译", unified: "已统一译法", song_sub_diff: "歌词与原字幕不同",
 };
 export const SRC_LBL: Record<string, string> = { c: "字幕", o: "画面字", a: "语音" };
 export const STAGE_LBL: Record<string, string> = {
@@ -91,4 +91,21 @@ export function setIn<T extends Record<string, unknown>>(obj: T, path: string, v
   const [head, ...rest] = path.split(".");
   const cur = (obj?.[head] ?? {}) as Record<string, unknown>;
   return { ...obj, [head]: rest.length ? setIn(cur, rest.join("."), value) : value };
+}
+
+/** 与后端 textutil.norm 对齐的归一化：NFKC、去标点空白音符、片假名转平假名、小写。 */
+function normSongText(text: string): string {
+  return (text || "")
+    .normalize("NFKC")
+    .replace(/[\s　、。，．,.!！?？・･「」『』（）()[\]【】〈〉《》≪≫<>"'“”‘’…‥~〜ー―\-:：;；/／♪♬→←↑↓＞＜]+/g, "")
+    .replace(/[\u30a1-\u30f6]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0x60))
+    .toLowerCase();
+}
+
+/** 若该条存在尚未恢复的「歌词库替换后与自带字幕不同」差异，返回替换前原文（无记录时返回 ""）；否则返回 null。 */
+export function songSubDiffOrig(c: Cue): string | null {
+  if (!c.flags.includes("song_sub_diff")) return null;
+  const before = c.song_ref?.orig_before;
+  if (!before) return "";
+  return normSongText(c.orig.text) === normSongText(before) ? null : before;
 }

@@ -673,3 +673,21 @@ table.tb { width: 100%; border-collapse: collapse }
 .inlay-hd:hover { background: var(--panel2) }
 .inlay-hd b { font-weight: 500; font-size: 12.5px }
 .inlay-bd { padding: 10px 12px; border-top: 1px solid var(--line); background: var(--bg) }
+
+/* 歌词库替换后与自带字幕不一致的视觉提示 */
+.frame-top-r { position: absolute; right: 8px; top: 8px; z-index: 4; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; pointer-events: none; max-width: calc(100% - 16px) }
+.frame-top-r > * { pointer-events: auto }
+.sdiff-hud { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; max-width: 100% }
+.sdiff-hud-item { background: rgba(28, 20, 8, 0.88); border: 1.5px solid var(--warn); color: #fff; border-radius: 6px; padding: 5px 10px; text-align: left; cursor: pointer; box-shadow: 0 2px 10px #0009; max-width: 100%; font-family: inherit }
+.sdiff-hud-item:hover { background: rgba(42, 30, 10, 0.94) }
+.sdiff-hud-hd { font-size: 12px; font-weight: 600; color: var(--warn); line-height: 1.3 }
+.sdiff-hud-orig { font-size: 11.5px; color: #f3e8d2; font-family: var(--ja); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 380px }
+.blk2.song-diff { border: 2px solid var(--warn); box-shadow: inset 3px 0 0 #ff8c1a, 0 0 0 1px #0008; z-index: 2 }
+.blk2.song-diff.sel { border-color: #fff; box-shadow: inset 3px 0 0 var(--warn), 0 0 0 2px var(--warn) }
+.blk2 .sdiff-tag { display: inline-block; margin: 0 4px 0 -2px; padding: 0 3px; border-radius: 2px; background: #1c1408d9; color: var(--warn); font: 700 10px/13px var(--ui); vertical-align: 1px }
+.tb tr.song-diff td { background: #ffc35a14 }
+.tb tr.song-diff td:first-child { box-shadow: inset 3px 0 0 var(--warn) }
+.badge.b-song { background: #b49cff26; color: var(--acc2); border: 1px solid #b49cff55 }
+.badge.b-sdiff { background: #ffc35a2e; color: var(--warn); border: 1px solid #ffc35a88 }
+.sdiff-box { margin-bottom: 8px; padding: 7px 9px; border-radius: 6px; background: #ffc35a16; border: 1px solid #ffc35a66; font-size: 12px; color: var(--warn) }
+.sdiff-box-orig { margin-top: 4px; color: var(--tx); font-size: 12.5px; word-break: break-word; opacity: 0.92 }

@@ -505,6 +505,8 @@ def _apply_song_to_block(cues: list[dict], idxs: list[int], song: dict,
     matched_cues = []
     for bi, (j0, j1) in sorted(mapping.items()):
         c = block[bi]
+        prev_orig = (c.get("orig") or {}).get("text") or ""
+        has_sub = any(str(s).startswith("c") for s in (c.get("sources") or ()))
         if bi in split_pairs:
             std_orig = split_pairs[bi][0]
         else:
@@ -515,6 +517,14 @@ def _apply_song_to_block(cues: list[dict], idxs: list[int], song: dict,
         ref = {"id": song["id"], "title": song["title"], "lines": [j0, j1]}
         if bi in split_pairs:
             ref["split"] = split_pairs[bi][1]
+        flags = list(c.get("flags") or [])
+        if has_sub and norm(prev_orig) != norm(std_orig):
+            ref["orig_before"] = prev_orig
+            if "song_sub_diff" not in flags:
+                flags.append("song_sub_diff")
+        elif "song_sub_diff" in flags:
+            flags.remove("song_sub_diff")
+        c["flags"] = flags
         c["song_ref"] = ref
         if bi not in split_pairs:
             tr_parts = [(song["lines"][k].get("tr") or {}).get(tgt_code, "").strip() for k in range(j0, j1)]

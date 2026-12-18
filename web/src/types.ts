@@ -71,12 +71,20 @@ export interface StyleOverride {
   font?: string | null;        // 覆盖字体名
 }
 
+export interface SongRef {
+  id: string; title: string; lines: [number, number];
+  split?: string;
+  orig_before?: string;  // 被歌词库替换前的原文（仅当来源含自带字幕且正文有实质差异时记录）
+}
+
 export interface Cue {
   id: string; start: number; end: number; type: string; sources: string[]; onscreen: boolean;
   rect?: [number, number, number, number];
   orig: { lang: string; text: string };
   tr: Record<string, { text: string }>;
   flags: string[]; review: "ok" | "todo" | "flag";   // flag：人工标记，回头再看
+  song_ref?: SongRef | null;
+  song_locked?: boolean;
   parts?: [number, number][];  // 用“｜”分段时每段的时间（输出时每段单独一屏）
   parts_onscreen?: boolean[];
   pos?: [number, number] | null;   // 手动拖过的位置：字幕块底边中点（相对画面 0~1）  // 每段的原文是不是画面上已经有了（有就不再显示原文）

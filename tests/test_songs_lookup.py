@@ -240,3 +240,30 @@ def test_server_align_song_and_undo(monkeypatch, sample):
         restored = c.get(f"/api/projects/{pid}/data").json()["cues"]
         assert restored[0]["orig"]["text"] == orig_before[0]
         assert restored[1]["orig"]["text"] == orig_before[1]
+
+
+def test_song_sub_diff_flag_only_for_built_in_sub_changes():
+    from nyasub.core import songs
+
+    cues = [
+        {"id": "q1", "start": 0.0, "end": 4.0, "type": "song", "sources": ["c1"], "orig": {"lang": "ja", "text": "♬｢うさぎ追いしかの山｣"}, "flags": []},
+        {"id": "q2", "start": 4.0, "end": 8.0, "type": "song", "sources": ["c2"], "orig": {"lang": "ja", "text": "♬｢小鮒釣りしかの川｣"}, "flags": []},
+        {"id": "q3", "start": 8.0, "end": 12.0, "type": "song", "sources": ["a1"], "orig": {"lang": "ja", "text": "ゆめはいまもめぐりて"}, "flags": ["asr_only"]},
+    ]
+    song = {
+        "id": "furusato",
+        "title": "故郷",
+        "lines": [
+            {"orig": "兎追いし かの山", "tr": {}},
+            {"orig": "小鮒釣りし かの川", "tr": {}},
+            {"orig": "夢は今も めぐりて", "tr": {}},
+        ],
+    }
+    songs._apply_song_to_block(cues, [0, 1, 2], song, {0: (0, 1), 1: (1, 2), 2: (2, 3)}, cfg=None)
+
+    assert "song_sub_diff" in cues[0]["flags"]
+    assert cues[0]["song_ref"]["orig_before"] == "♬｢うさぎ追いしかの山｣"
+    assert "song_sub_diff" not in cues[1]["flags"]
+    assert "orig_before" not in cues[1]["song_ref"]
+    assert "song_sub_diff" not in cues[2]["flags"]
+    assert "orig_before" not in cues[2]["song_ref"]

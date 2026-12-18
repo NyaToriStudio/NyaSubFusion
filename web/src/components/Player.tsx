@@ -33,7 +33,8 @@ export const Player = forwardRef<PlayerHandle, {
   onPickSub?: (cueId: string) => void;      // 在画面上点选了一条字幕
   onOcrAvoid?: (oid: string, avoid: boolean | null) => void;  // 切换画面字避让覆写
   hl?: PreviewHl;                           // 框出某个图层 / 某个样式（输出页：正在改的那一项）
-}>(function Player({ preview, boxes, showSubs = true, onTime, style, controls = false, rate = 1, onPlaying, onMoveSub, onPickSub, onOcrAvoid, hl }, ref) {
+  overlay?: React.ReactNode;                // 审校页右上角附加浮层（仅预览可见，不导出）
+}>(function Player({ preview, boxes, showSubs = true, onTime, style, controls = false, rate = 1, onPlaying, onMoveSub, onPickSub, onOcrAvoid, hl, overlay }, ref) {
   const s = useStore();
   const video = useRef<HTMLVideoElement>(null);
   const hls = useRef<Hls | null>(null);
@@ -202,10 +203,15 @@ export const Player = forwardRef<PlayerHandle, {
             <div>正在转换预览视频（这个格式不能直接播放）{prog ? ` ${pct(prog)}%` : "…"}</div>
           </div>
         )}
-        {building && canAttach && (
-          <div className="chip" style={{ position: "absolute", right: 8, top: 8, background: "#000a", zIndex: 3 }}
-               title="预览视频还在转换：可以先看已经转好的部分">
-            转换中 {pct(prog)}% · 可播放到 {fmt(src.seconds ?? 0).slice(0, 5)}
+        {((building && canAttach) || overlay) && (
+          <div className="frame-top-r">
+            {building && canAttach && (
+              <div className="chip" style={{ background: "#000a" }}
+                   title="预览视频还在转换：可以先看已经转好的部分">
+                转换中 {pct(prog)}% · 可播放到 {fmt(src.seconds ?? 0).slice(0, 5)}
+              </div>
+            )}
+            {overlay}
           </div>
         )}
         {failed && <div className="wait"><div>无法播放这个视频
