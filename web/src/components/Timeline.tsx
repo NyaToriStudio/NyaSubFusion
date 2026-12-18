@@ -15,7 +15,7 @@
 //                            条上方显示当前时间，Esc 取消，松手才保存
 //   限制                     每段至少 0.2 秒，起止在视频时长范围 [0, duration] 内（允许自由拖到相邻条前后或重叠）
 // 其余照旧：点一下选中；在刻度 / 波形上拖 = 拖播放头；在空白处（包括参考轨）拖 = 左右平移。
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import type { Candidate, Cue, FusedItem } from "../types";
 import { useStore } from "../store";
@@ -82,14 +82,15 @@ interface Props {
   onToggleRef?: () => void;
 }
 
-export function Timeline(p: Props) {
+export const Timeline = memo(function Timeline(p: Props) {
   const s = useStore();
   const showRef = p.refLanes ?? true;
   const W = Math.max(200, p.duration * p.pps + 30);
   const scroll = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
-  const cueOf = useRef<Record<string, string>>({});
-  cueOf.current = Object.fromEntries(p.cues.flatMap((c) => c.sources.map((s) => [s, c.id])));
+  const cueOfMap = useMemo(() => Object.fromEntries(p.cues.flatMap((c) => c.sources.map((s) => [s, c.id]))), [p.cues]);
+  const cueOf = useRef<Record<string, string>>(cueOfMap);
+  cueOf.current = cueOfMap;
 
   // 看得见的那一段（横向位置、宽度）：波形 / 频谱只画这一段
   const [view, setView] = useState({ left: 0, width: 0 });
@@ -731,4 +732,4 @@ export function Timeline(p: Props) {
       </div>
     </div>
   );
-}
+});

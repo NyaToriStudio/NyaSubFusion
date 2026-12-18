@@ -65,8 +65,8 @@ export const api = {
   log: (pid: string) => call<LiveEvent[]>(`/api/projects/${pid}/log`),
   stageLog: (pid: string, stage: string) => call<{ lines: string[] }>(`/api/projects/${pid}/stages/${stage}/log`),
   data: (pid: string) => call<ProjectData>(`/api/projects/${pid}/data`),
-  preview: (pid: string, profile?: string) =>
-    call<Preview>(`/api/projects/${pid}/preview${profile ? `?profile=${encodeURIComponent(profile)}` : ""}`),
+  preview: (pid: string, profile?: string, signal?: AbortSignal) =>
+    call<Preview>(`/api/projects/${pid}/preview${profile ? `?profile=${encodeURIComponent(profile)}` : ""}`, signal ? { signal } : undefined),
   editCue: (pid: string, cid: string, body: Cfg) => call<EditResult>(`/api/projects/${pid}/cues/${cid}`, json("PATCH", body)),
   splitCue: (pid: string, cid: string, at: number) => call<EditResult>(`/api/projects/${pid}/cues/${cid}/split`, json("POST", { at })),
   cuePieces: (pid: string, cid: string, body: { action: "split" | "join"; at: number | "all" } | { action: "cut"; t: number }

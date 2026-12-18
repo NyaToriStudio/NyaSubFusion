@@ -107,6 +107,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const dataRef = useRef(data);
   dataRef.current = data;
+  const summaryTimer = useRef(0);
   const applyEdit = useCallback(async (r: { patch?: CuePatch } | null | undefined) => {
     const p = r?.patch, d = dataRef.current;
     if (!pid || !p || !d || p.sources_changed) return reload();
@@ -118,9 +119,23 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       const t = id in p.tokens ? p.tokens[id] : d.tokens[id];
       if (t) tokens[id] = t;
     }
-    setData({ ...d, cues: p.order.map((id) => byId.get(id)!), tokens, hardsub: p.hardsub, history: p.history, orphans: p.orphans });
+    setData({
+      ...d,
+      cues: p.order.map((id) => byId.get(id)!),
+      tokens,
+      hardsub: p.hardsub,
+      history: p.history,
+      orphans: p.orphans,
+      ...(p.ocr !== undefined ? { ocr: p.ocr } : {}),
+      ...(p.edits !== undefined ? { edits: p.edits } : {}),
+    });
     setVersion((v) => v + 1);
-    api.project(pid).then(setSummary).catch(() => {});   // 运行条上“下次运行会做…”：数据小，不用等
+    // 运行条上“下次运行会做…”：合并连续编辑，不用每次都打 /api/projects/{pid}
+    clearTimeout(summaryTimer.current);
+    const curPid = pid;
+    summaryTimer.current = window.setTimeout(() => {
+      if (pidRef.current === curPid) api.project(curPid).then(setSummary).catch(() => {});
+    }, 400);
   }, [pid, reload]);
 
   const pidRef = useRef(pid);

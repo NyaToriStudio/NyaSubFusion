@@ -425,3 +425,29 @@ def test_cue_from_dropped_ocr_keeps_source_linkage_and_retranslate(client, sampl
     r = client.post(f"/api/projects/{pid}/cues/{cue['id']}/retranslate", json={"instruction": "自然一点"}).json()
     assert r["alts"][0]["tr"] == "已经帮忙修好了"
     assert "## 本条的来源" in seen["user"] and "直してくれたから大丈夫" in seen["user"]
+
+
+def test_batch_delete_fast_path_and_undo(client, sample):
+    """批量删除算一步撤销；返回增量 patch（sources_changed=False），annotate 指纹保持 done。"""
+    pid, _ = opened(client, sample)
+    client.post(f"/api/projects/{pid}/run", json={})
+    wait_job(client, pid)
+    before = [c["id"] for c in client.get(f"/api/projects/{pid}/data").json()["cues"]]
+    assert len(before) >= 3
+    targets = before[:2]
+
+    res = client.post(f"/api/projects/{pid}/cues/batch", json={"ids": targets, "fields": {"delete": True}})
+    assert res.status_code == 200
+    body = res.json()
+    patch = body["patch"]
+    assert patch["sources_changed"] is False
+    assert patch["order"] == before[2:]
+    assert [c["id"] for c in client.get(f"/api/projects/{pid}/data").json()["cues"]] == before[2:]
+
+    plan = {p["stage"]: p["status"] for p in client.get(f"/api/projects/{pid}/plan").json()}
+    assert plan["annotate"] == "done"
+
+    undo = client.post(f"/api/projects/{pid}/edits/undo").json()
+    assert undo["patch"]["sources_changed"] is False
+    assert [c["id"] for c in client.get(f"/api/projects/{pid}/data").json()["cues"]] == before
+    assert "删除" in undo["changed"]["what"] and "2" in undo["changed"]["what"]

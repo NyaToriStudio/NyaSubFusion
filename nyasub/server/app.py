@@ -1644,17 +1644,12 @@ def create_app(token: str | None = None) -> FastAPI:
         finally:
             hub.subs.get(pid, set()).discard(q)
 
-    # ---------- 数据 ----------
-    @app.get("/api/projects/{pid}/data")
-    def get_data(pid: str):
-        run = make_run(pid)
-        res = run.load_state()
-        cues, tokens, aspect, boxes = run.render_context()
+    def _build_ocr(res, cues, boxes, edits):
+        """拼装前端展示用的画面字列表（附带丢弃/重复/避让覆写标记）。"""
         fused = res.get("fuse") or {}
         marks = fused.get("ocr_marks", {})
         used = {s for c in cues for s in c.get("sources", [])}  # 手动恢复了的不再标成丢弃
-        edits = EditStore(run.proj).load()
-        avoid_ov = edits.get("ocr_avoid") or {}
+        avoid_ov = (edits or {}).get("ocr_avoid") or {}
         avoiding = {b["id"] for b in boxes if b.get("id")}
         # 振假名（并到了下面那条画面字上）与融合阶段并入主卡的子行：与 _hardsub_boxes 保持一致（主卡使用合并后 card_rect，子行不重复画框）
         ocr = []
@@ -1674,6 +1669,17 @@ def create_app(token: str | None = None) -> FastAPI:
             if mk.get("card_span"):
                 item["start"], item["end"] = mk["card_span"][0], mk["card_span"][1]
             ocr.append(item)
+        return ocr
+
+    # ---------- 数据 ----------
+    @app.get("/api/projects/{pid}/data")
+    def get_data(pid: str):
+        run = make_run(pid)
+        res = run.load_state()
+        cues, tokens, aspect, boxes = run.render_context()
+        fused = res.get("fuse") or {}
+        edits = EditStore(run.proj).load()
+        ocr = _build_ocr(res, cues, boxes, edits)
         return {
             "meta": res.get("probe"), "src": run.src, "targets": [lang.canonical(t) for t in run.cfg.project.targets],
             "aspect": aspect, "hardsub": boxes,
@@ -1740,62 +1746,90 @@ def create_app(token: str | None = None) -> FastAPI:
                 raise HTTPException(400, str(e))
             return run
 
-    def _edit_result(pid, cid=None):
+    def _edit_result(pid, cid=None, fast=None, include_edits=False, force_ocr=False):
         with _edit_lock(pid):
             run = make_run(pid)
-            run.load_state()
-            before = run.results.get("annotate") or {}
-            try:
-                run.reannotate(loaded=True)
-            except RuntimeError as e:
-                raise HTTPException(400, str(e))
-            cues, tokens, _, boxes = run.render_context()
+            before = None
+            used_fast = False
+            if fast is not None:
+                cids, body = fast
+                before = run.reannotate_fast(cids, body)
+                used_fast = before is not None
+            if used_fast:
+                ann = run.results["annotate"]
+                cues, tokens = ann["cues"], ann["tokens"]
+                fused = run.results.get("fuse")
+                boxes = run._hardsub_boxes(run.results.get("ocr_refine") or [], fused, ann.get("rects"), cues) if fused else []
+            else:
+                run.load_state()
+                before = run.results.get("annotate") or {}
+                try:
+                    run.reannotate(loaded=True)
+                except RuntimeError as e:
+                    raise HTTPException(400, str(e))
+                cues, tokens, _, boxes = run.render_context()
             cue = next((c for c in cues if c["id"] == cid), None) if cid else None
             return {"cue": cue, "tokens": tokens.get(cid) if cid else None, "history": EditStore(run.proj).depth(),
-                    "patch": _cue_patch(before, cues, tokens, boxes, run.proj)}
+                    "patch": _cue_patch(before, cues, tokens, boxes, run, include_edits=include_edits, force_ocr=force_ocr)}
 
-    def _cue_patch(before, cues, tokens, boxes, proj):
+    def _cue_patch(before, cues, tokens, boxes, run, include_edits=False, force_ocr=False):
         """改完以后界面要更新的部分：只给变了的字幕和注音，加上顺序（整集的数据几 MB，每改一处都整个重读会卡）。
-        sources_changed：字幕用到的来源变了（删掉、挂上来源…），画面字的“丢弃”标记也要跟着变，界面整个重读。"""
+        画面字来源或避让变化时直接附带更新后的 ocr 列表，避免前端触发整集 reload()。"""
         old = {c["id"]: c for c in before.get("cues", [])}
         old_tok = before.get("tokens") or {}
         used = lambda cs: {s for c in cs for s in c.get("sources", [])}
-        store = EditStore(proj)
+        changed_sources = used(old.values()) ^ used(cues)
+        ocr_changed = force_ocr or any(str(s).startswith("o") for s in changed_sources)
+        store = EditStore(run.proj)
         edits = store.load()
-        return {"order": [c["id"] for c in cues], "cues": [c for c in cues if old.get(c["id"]) != c],
-                "tokens": {c["id"]: tokens.get(c["id"]) for c in cues
-                           if c["id"] not in old or tokens.get(c["id"]) != old_tok.get(c["id"])},
-                "hardsub": boxes, "history": store.depth(),
-                "orphans": [rebase.describe(o) for o in edits.get("orphans", [])],
-                "sources_changed": used(old.values()) != used(cues)}
+        patch = {
+            "order": [c["id"] for c in cues],
+            "cues": [c for c in cues if old.get(c["id"]) != c],
+            "tokens": {c["id"]: tokens.get(c["id"]) for c in cues
+                       if c["id"] not in old or tokens.get(c["id"]) != old_tok.get(c["id"])},
+            "hardsub": boxes,
+            "history": store.depth(),
+            "orphans": [rebase.describe(o) for o in edits.get("orphans", [])],
+            "sources_changed": False,
+        }
+        if ocr_changed:
+            patch["ocr"] = _build_ocr(run.results, cues, boxes, edits)
+        if include_edits:
+            patch["edits"] = edits
+        return patch
 
     @app.patch("/api/projects/{pid}/cues/{cid}")
     def edit_cue(pid: str, cid: str, body: dict = Body(...)):
         """改字幕：{"orig": "...", "tr": {"zh-Hans": "..."}, "start", "end", "type", "review", "delete"}"""
         _, proj = project_paths(pid)
-        EditStore(proj).set_fields(cid, body)
-        return _edit_result(pid, cid)
+        with _edit_lock(pid):
+            EditStore(proj).set_fields(cid, body)
+            return _edit_result(pid, cid, fast=([cid], body))
 
     @app.post("/api/projects/{pid}/review")
     def set_review(pid: str, body: dict = Body(...)):
         """几条一起改审校状态：{"ids": [...], "review": "ok" | "todo" | "flag"}（播放看过的一批自动标成已审）。算一步撤销。"""
         if body.get("review") not in ("ok", "todo", "flag") or not body.get("ids"):
             raise HTTPException(400, "要给 ids 和 review（ok / todo / flag）")
+        ids = list(body["ids"])
+        fields = {"review": body["review"]}
         _, proj = project_paths(pid)
-        EditStore(proj).set_many(list(body["ids"]), {"review": body["review"]})
-        return _edit_result(pid)
+        with _edit_lock(pid):
+            EditStore(proj).set_many(ids, fields)
+            return _edit_result(pid, fast=(ids, fields))
 
     @app.post("/api/projects/{pid}/cues/batch")
     def batch_edit_cues(pid: str, body: dict = Body(...)):
-        """批量修改多条字幕的排版/属性（位置对齐、排布方向、类型、说话人等），算一步撤销。"""
+        """批量修改多条字幕的排版/属性（位置对齐、排布方向、类型、说话人等）或批量删除，算一步撤销。"""
         ids = list(body.get("ids") or [])
         raw = body.get("fields") or {}
-        allowed = {k: v for k, v in raw.items() if k in ("align", "text_align", "pos", "vertical", "type", "show_orig", "review", "speaker")}
+        allowed = {k: v for k, v in raw.items() if k in ("align", "text_align", "pos", "vertical", "type", "show_orig", "review", "speaker", "delete")}
         if not ids or not allowed:
             raise HTTPException(400, "要给 ids 和 fields")
         _, proj = project_paths(pid)
-        EditStore(proj).set_many(ids, allowed)
-        return _edit_result(pid)
+        with _edit_lock(pid):
+            EditStore(proj).set_many(ids, allowed)
+            return _edit_result(pid, fast=(ids, allowed))
 
     def _enroll_speaker_from_project(run, cues, speaker_label: str, voice_name: str = "", mode: str = "merge") -> dict:
         """从当前集台词中提取指定说话人的 CAM++ 声纹并写入所属作品声纹库。"""
@@ -1942,8 +1976,7 @@ def create_app(token: str | None = None) -> FastAPI:
             if not bodies:
                 raise HTTPException(400, "没有符合条件的字幕可平移")
             store.set_each(bodies)
-            res = _edit_result(pid)
-            res["patch"]["sources_changed"] = True  # 同步刷新前端 d.edits 统计
+            res = _edit_result(pid, include_edits=True)  # 同步刷新前端 d.edits 统计，无需全量 reload
             return {**res, "shifted": len(bodies), "skipped": skipped}
 
     @app.post("/api/projects/{pid}/unify")
@@ -2287,13 +2320,13 @@ def create_app(token: str | None = None) -> FastAPI:
             raise HTTPException(400, "没有可以撤销的修改" if action == "undo" else "没有可以重做的修改")
         after = store.load()
         change = describe_change(before, after, undone=action == "undo")
-        res = _edit_result(pid, change["id"])
-        if before.get("ocr_avoid") != after.get("ocr_avoid"):
-            res["patch"]["sources_changed"] = True
+        ocr_avoid_changed = before.get("ocr_avoid") != after.get("ocr_avoid")
+        res = _edit_result(pid, change["id"], force_ocr=ocr_avoid_changed)
+        if ocr_avoid_changed:
             oid = change.pop("oid", None)
             if oid and change.get("at") is None:
                 run = make_run(pid)
-                run.load_state()
+                run.load_stages(["probe", "ocr_refine"])
                 ev = next((e for e in (run.results.get("ocr_refine") or []) if e["id"] == oid), None)
                 if ev:
                     change["at"] = ev["start"]

@@ -401,7 +401,7 @@ def describe_change(before, after, undone):
         n = len(long_) - len(short)
         what = (_insert_label(op) if kind == "insert" else OP_LBL.get(kind, kind)) + (f"等 {n} 步" if n > 1 else "")
         return {"id": cid, "at": op.get("at") or op.get("start"), "what": what}
-    changed = [cid for cid in set(b["cues"]) | set(a["cues"]) if b["cues"].get(cid) != a["cues"].get(cid)]
+    changed = sorted(cid for cid in set(b["cues"]) | set(a["cues"]) if b["cues"].get(cid) != a["cues"].get(cid))
     if not changed:
         ov_b, ov_a = b.get("ocr_avoid") or {}, a.get("ocr_avoid") or {}
         ov_chg = [oid for oid in set(ov_b) | set(ov_a) if ov_b.get(oid) != ov_a.get(oid)]

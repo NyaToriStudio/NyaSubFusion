@@ -116,6 +116,8 @@ export interface CuePatch {
   order: string[]; cues: Cue[]; tokens: Record<string, Tokens | null>;
   hardsub: ProjectData["hardsub"]; history: ProjectData["history"]; orphans: ProjectData["orphans"];
   sources_changed: boolean;
+  ocr?: Candidate[];
+  edits?: ProjectData["edits"];
 }
 
 export interface ProjectData {

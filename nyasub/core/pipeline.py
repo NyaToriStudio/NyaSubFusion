@@ -20,6 +20,12 @@ from .edits import normalize as normalize_edits
 STAGES = ["probe", "audio", "subs", "asr", "ocr", "ocr_refine", "align", "fuse", "organize", "translate", "annotate", "render"]
 ALIASES = {"merge": "fuse", "extract": "audio"}
 _ANN_CACHE = {}  # (语言, 分词版本, 读音词典指纹, 文字) → 注音结果（见 _annotate）
+_RUBY_CACHE = {}  # (ocr_refine 路径, mtime_ns, size, src, aspect) → 整理后的画面字列表
+# 不改变原文/译文/时间/类型/来源的字段：审校修改时可直接增量更新 annotate，跳过全集重算
+FAST_EDIT_FIELDS = frozenset({
+    "review", "align", "text_align", "pos", "vertical",
+    "show_orig", "layout", "style_override", "near", "delete",
+})
 VIDEO_EXTS = (".mp4", ".mkv", ".ts", ".m2ts", ".mts", ".avi", ".mov", ".webm", ".flv", ".wmv", ".mpg", ".mpeg")
 AUDIO_EXTS = (".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus")
 
@@ -489,13 +495,49 @@ class Run:
             self.results["ocr_refine"] = self._ruby_fixed(self.results["ocr_refine"])
         return self.results
 
+    def load_stages(self, names):
+        """只读取指定步骤的结果与指纹（审校增量快路径用，跳过庞大的 ocr / align / organize 等）。"""
+        self.results = {}
+        self.fps = {}
+        for n in names:
+            r = load_json(self._out_path(n))
+            if r is not None:
+                self.results[n] = r
+            rec = load_json(self._fp_path(n))
+            if rec:
+                self.fps[n] = rec
+        if self.cfg.project.source == "auto":
+            asr = self.results.get("asr") or load_json(self._out_path("asr")) or {"language": None}
+            subs = self.results.get("subs") or load_json(self._out_path("subs")) or []
+            self.src = self._resolve_source(asr, subs, quiet=True)
+        else:
+            self.src = self._resolve_source({"language": None}, [], quiet=True)
+        if self.results.get("ocr_refine"):
+            self.results["ocr_refine"] = self._ruby_fixed(self.results["ocr_refine"])
+        return self.results
+
     def _ruby_fixed(self, events):
         """画面字找出振假名（并到下面那条画面字上，见 sources/ocr.attach_ruby）再用。存着的结果不改，每次读出来时整理。"""
         from ..sources.ocr import attach_ruby
 
         info = self.results.get("probe") or {}
         aspect = (info.get("video") or {}).get("aspect") or 16 / 9
-        return attach_ruby(events, lang.get(self.src), aspect)
+        p = self._out_path("ocr_refine")
+        key = None
+        try:
+            st = os.stat(p)
+            key = (os.path.abspath(p), st.st_mtime_ns, st.st_size, self.src, aspect)
+            cached = _RUBY_CACHE.get(key)
+            if cached is not None:
+                return cached
+        except OSError:
+            pass
+        fixed = attach_ruby(events, lang.get(self.src), aspect)
+        if key is not None:
+            if len(_RUBY_CACHE) >= 16:
+                _RUBY_CACHE.clear()
+            _RUBY_CACHE[key] = fixed
+        return fixed
 
     def render_context(self):
         """输出需要的东西：(字幕, 注音词, 画面比例, 硬字幕框)。先调 load_state。"""
@@ -528,6 +570,55 @@ class Run:
         words = [t.get("tr", "") for t in terms if isinstance(t, dict)]
         for code in {lang.canonical(t) for t in self.cfg.project.targets}:
             lang.get(code).learn_words(words)
+
+    def reannotate_fast(self, cids, body):
+        """非文本类编辑（删除 / 审校状态 / 位置对齐 / 样式微调等）的增量快路径：
+        直接更新已有 annotate.json 与指纹，跳过全集 load_state、_text_rects、_tidy 和注音缓存 deepcopy。
+        无法安全走快路径时返回 None，由调用方回退到完整 reannotate()。"""
+        from . import rebase
+        from .edits import Store
+
+        if not cids or not isinstance(body, dict) or not body or not set(body).issubset(FAST_EDIT_FIELDS):
+            return None
+        if "annotate" in self.opts.redo or "all" in self.opts.redo or "annotate" in self._pending():
+            return None
+        self.load_stages(["probe", "fuse", "ocr_refine", "translate", "annotate"])
+        translated = self.results.get("translate")
+        before = self.results.get("annotate")
+        if translated is None or before is None or not self.fps.get("annotate"):
+            return None
+        store = Store(self.proj)
+        edits = store.load()
+        base = rebase.base_of(translated["cues"])
+        if (edits["cues"] or edits["ops"]) and edits.get("base") and edits.get("base") != base:
+            return None  # 翻译结果已变，需要完整 rebase
+        self._sync_edits(translated)
+        old_cues = before.get("cues") or []
+        old_tokens = before.get("tokens") or {}
+        cid_set = set(cids)
+        if body.get("delete"):
+            del_ocr = {s for c in old_cues if c["id"] in cid_set for s in c.get("sources", []) if str(s).startswith("o")}
+            rem_ocr = {s for c in old_cues if c["id"] not in cid_set for s in c.get("sources", []) if str(s).startswith("o")}
+            if del_ocr & rem_ocr:
+                return None  # 被删字幕与保留字幕共享同一画面字来源，需重算 _text_rects
+            new_cues = [c for c in old_cues if c["id"] not in cid_set]
+            new_tokens = {k: v for k, v in old_tokens.items() if k not in cid_set}
+        else:
+            existing = {c["id"] for c in old_cues}
+            if any(cid not in existing for cid in cid_set):
+                return None
+            upd = {k: v for k, v in body.items() if k != "delete"}
+            new_cues = [{**c, **upd} if c["id"] in cid_set else c for c in old_cues]
+            new_tokens = dict(old_tokens)
+        result = {"cues": new_cues, "tokens": new_tokens, "rects": before.get("rects") or {}}
+        fp_in = self.input_fp("annotate")
+        save_json(self._out_path("annotate"), result, compact=True)
+        # 跳过对庞大 tokens 体的 sort_keys 哈希：快路径不改动任何保留条目的注音内容
+        rec = {"in": fp_in, "out": digest({"cues": new_cues, "rects": result["rects"], "tkeys": sorted(new_tokens)}), "seconds": 0.0}
+        save_json(self._fp_path("annotate"), rec)
+        self.results["annotate"] = result
+        self.fps["annotate"] = rec
+        return before
 
     def reannotate(self, loaded=False):
         """只重做注音（编辑字幕、改读音词典后调用）：直接用已有的翻译结果。

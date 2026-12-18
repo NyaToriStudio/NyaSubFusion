@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, isCancelledError } from "../api";
 import { Modal } from "../components/Modal";
 import { SongLookupPanel } from "../components/SongLookupModal";
@@ -181,8 +181,18 @@ export function EditorPage() {
   const player = useRef<PlayerHandle>(null);
   const [time, setTime] = useState(0);
   const [sel, setSel] = useState<string | null>(null);
-  const [multiSel, setMultiSel] = useState<string[]>([]);   // Shift/Ctrl 多选：批量设停靠角 / 类型 / 整批重译
+  const [multiSel, setMultiSel] = useState<string[]>([]);   // Shift/Ctrl 多选：批量设停靠角 / 类型 / 整批重译 / 批量删除
+  const multiSelRef = useRef(multiSel);
+  multiSelRef.current = multiSel;
   const [batchBusy, setBatchBusy] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const deletingRef = useRef(false);
+  const [droppedPreview, setDroppedPreview] = useState<Set<string>>(() => new Set());
+  useEffect(() => { setDroppedPreview((prev) => (prev.size ? new Set() : prev)); }, [preview]);
+  const shownPreview = useMemo(
+    () => (preview && droppedPreview.size ? { ...preview, items: preview.items.filter((it) => !it.cue || !droppedPreview.has(it.cue)) } : preview),
+    [preview, droppedPreview],
+  );
   const [batchNoteOpen, setBatchNoteOpen] = useState(false);
   const [batchNote, setBatchNote] = useState("");
   const [songAlignOpen, setSongAlignOpen] = useState(false);
@@ -218,6 +228,23 @@ export function EditorPage() {
   const cues = useMemo(() => d?.cues ?? [], [d]);
   const duration = d?.meta?.duration ?? 0;
   const target = d?.targets[0] ?? "zh-Hans";
+  const indexMap = useMemo(() => new Map(cues.map((c, i) => [c.id, i + 1])), [cues]);
+  const counts = useMemo(
+    () => Object.fromEntries(FILTERS.map(([f]) => [f, cues.filter(FILTER_TEST[f]).length])) as Record<Filter, number>,
+    [cues],
+  );
+  const visible = useMemo(() => cues.filter(FILTER_TEST[filter]), [cues, filter]);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const multiSet = useMemo(() => new Set(multiSel), [multiSel]);
+  // 清理多选里已经不存在的字幕 ID（如删除、撤销插入或重新加载后）
+  useEffect(() => {
+    setMultiSel((prev) => {
+      if (!prev.length) return prev;
+      const next = prev.filter((id) => indexMap.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [indexMap]);
 
   const select = useCallback((id: string, seek = true) => {
     setSel(id);
@@ -245,14 +272,16 @@ export function EditorPage() {
     }
     select(id);
   }, [sel, select]);
+  const onRowClick = useCallback((id: string, e: React.MouseEvent) => clickRow(id, e, visibleRef.current), [clickRow]);
   // 结构修改（拆分 / 合并 / 插入 / 撤销 / 重做）：做完只换掉变了的条目（来源变了才整个重读），选中结果条目
-  const edit = useCallback(async (fn: () => Promise<EditResult>, msg?: string) => {
+  const edit = useCallback(async (fn: () => Promise<EditResult>, msg?: string): Promise<boolean> => {
     try {
       const r = await fn();
       await s.applyEdit(r);
       if (r.cue) setSel(r.cue.id);
       if (msg) s.toast(msg);
-    } catch (e) { if (!isCancelledError(e)) s.setError((e as Error).message); }
+      return true;
+    } catch (e) { if (!isCancelledError(e)) s.setError((e as Error).message); return false; }
   }, [s]);
   // 按 cue.id 缓存单条重译 / 重听的进行中状态与结果，避免切换字幕或开启「选中跟随播放」时状态丢失
   const [altsMap, setAltsMap] = useState<Record<string, { orig: string; tr: string }[] | "loading">>({});
@@ -368,6 +397,8 @@ export function EditorPage() {
 
   // 播放倍速：记在本机，下次打开还是这个速度
   const [playing, setPlaying] = useState(false);
+  const playingRef = useRef(playing);
+  playingRef.current = playing;
   const [layout, setLayoutState] = useState(loadLayout);
   const setLayout = useCallback((v: Layout | ((l: Layout) => Layout)) => {
     setLayoutState((l) => {
@@ -458,13 +489,19 @@ export function EditorPage() {
     setFollowState(v);
     try { localStorage.setItem(FOLLOW_KEY, v ? "1" : "0"); } catch { /* 存不了就只在这次有效 */ }
   }, []);
+  const lastFollowTime = useRef<number | null>(null);
   useEffect(() => {
-    if (!follow) return;
+    if (!follow) { lastFollowTime.current = null; return; }
+    // 仅在播放头时间真正变化时跟随：避免删除/编辑导致 cues 引用变化时误把选中抢回上一句
+    if (lastFollowTime.current === time) return;
+    lastFollowTime.current = time;
+    if (multiSelRef.current.length > 1) return;
     const el = document.activeElement as HTMLElement | null;
     if (isRealTextInput(el) || el?.classList?.contains("tm")) return;
     // 播放头还在选中那条的时间里就不换：重叠的几条里点了短的那条，不被抢回到同时在播的长的那条
     // （选中的那条不在当前筛选里、或者跳过去落点早了一点点，以前都会被换掉）
-    const cur = sel ? cues.find((c) => c.id === sel) : null;
+    const curId = selRef.current;
+    const cur = curId ? cues.find((c) => c.id === curId) : null;
     if (cur && time >= cur.start - 0.05 && time < cur.end) return;
     const here = cues.filter((c) => FILTER_TEST[filter](c) && time >= c.start && time < c.end);
     if (!here.length) return;
@@ -483,16 +520,64 @@ export function EditorPage() {
          to === "flag" ? `已标记 #${all.indexOf(here) + 1}「${here.orig.text.replace(/[｜\n]/g, " ").slice(0, 12)}」（再按 M 取消）` : `已取消 #${all.indexOf(here) + 1} 的标记`);
   }, [s, sel, edit]);
 
-  // Delete：删掉选中的这一条（Ctrl+Z 可撤销），选中移到列表里的下一条
+  // 删除指定字幕（单条或批量，Ctrl+Z 一步撤销）：
+  // 移到最后一条被删除字幕的后一句；没有下一句则取剩余列表的最后一句。暂停态同步 seek 到目标句，避免残留时间点误拉回。
+  const deleteIds = useCallback(async (rawIds: string[]) => {
+    if (!s.pid || deletingRef.current || batchBusy) return;
+    const all = cuesRef.current;
+    const byId = new Map(all.map((c) => [c.id, c]));
+    const ids = [...new Set(rawIds.filter((id) => byId.has(id)))];
+    if (!ids.length) return;
+    const delSet = new Set(ids);
+    const shown = all.filter((c) => FILTER_TEST[filter](c) || delSet.has(c.id));
+    let lastDelIdx = -1;
+    for (let i = 0; i < shown.length; i++) {
+      if (delSet.has(shown[i].id)) lastDelIdx = i;
+    }
+    let next: Cue | undefined;
+    if (lastDelIdx >= 0) {
+      for (let i = lastDelIdx + 1; i < shown.length; i++) {
+        if (!delSet.has(shown[i].id)) { next = shown[i]; break; }
+      }
+    }
+    if (!next) {
+      const remaining = shown.filter((c) => !delSet.has(c.id));
+      next = remaining[remaining.length - 1];
+    }
+    const first = byId.get(ids[0])!;
+    const msg = ids.length > 1
+      ? `已删除 ${ids.length} 条字幕（Ctrl+Z 撤销）`
+      : `已删除「${first.orig.text.replace(/[｜\n]/g, " ").slice(0, 12)}」（Ctrl+Z 撤销）`;
+    deletingRef.current = true;
+    setDeleting(true);
+    try {
+      const ok = await edit(
+        () => (ids.length > 1
+          ? api.batchEditCues(s.pid!, ids, { delete: true })
+          : api.editCue(s.pid!, ids[0], { delete: true })),
+        msg,
+      );
+      if (!ok) return;
+      setDroppedPreview((prev) => new Set([...prev, ...ids]));
+      setMultiSel([]);
+      setBatchNoteOpen(false);
+      setSongAlignOpen(false);
+      const nextId = next ? next.id : null;
+      selRef.current = nextId;
+      setSel(nextId);
+      if (next && !playingRef.current) {
+        player.current?.seek(next.start + Math.min(0.5, (next.end - next.start) / 3));
+      }
+    } finally {
+      deletingRef.current = false;
+      setDeleting(false);
+    }
+  }, [s.pid, batchBusy, edit, filter]);
+  // Delete / Cmd+Backspace：删掉多选或当前选中的字幕
   const deleteSel = useCallback(() => {
-    const shown = cuesRef.current.filter((c) => FILTER_TEST[filter](c) || c.id === sel);
-    const i = shown.findIndex((c) => c.id === sel);
-    if (i < 0 || !s.pid) return;
-    const c = shown[i], next = shown[i + 1] ?? shown[i - 1];
-    edit(() => api.editCue(s.pid!, c.id, { delete: true }),
-         `已删除「${c.orig.text.replace(/[｜\n]/g, " ").slice(0, 12)}」（Ctrl+Z 撤销）`)
-      .then(() => { if (next) setSel(next.id); });
-  }, [s, sel, edit, filter]);
+    const ids = multiSelRef.current.length > 1 ? multiSelRef.current : (selRef.current ? [selRef.current] : []);
+    if (ids.length) void deleteIds(ids);
+  }, [deleteIds]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -565,12 +650,10 @@ export function EditorPage() {
   if (!d) return <div className="empty">加载中…</div>;
   if (!cues.length) return <div className="empty">还没有字幕。先在「处理」里运行一次（右上角 ▶ 运行）。</div>;
 
-  const matches = (c: Cue) => FILTER_TEST[filter](c);
-  const counts = Object.fromEntries(FILTERS.map(([f]) => [f, cues.filter(FILTER_TEST[f]).length])) as Record<Filter, number>;
-
   const current = new Set(cues.filter((c) => time >= c.start && time < c.end).map((c) => c.id));
   const activeSongDiffs = cues.filter((c) => current.has(c.id) && songSubDiffOrig(c) !== null);
-  const selected = cues.find((c) => c.id === sel) ?? null;
+  const selectedIdx = sel ? (indexMap.get(sel) ?? 0) - 1 : -1;
+  const selected = selectedIdx >= 0 ? cues[selectedIdx] : null;
 
   return (
     <div className="editor" ref={edRef} style={{ "--pvh": `${room > 0 ? videoHeight(room, layout.vs) : 300}px` } as React.CSSProperties}>
@@ -579,7 +662,7 @@ export function EditorPage() {
         const ae = document.activeElement as HTMLElement | null;
         if (ae && ae !== document.body) ae.blur?.();
       }}>
-        <Player ref={player} preview={preview} boxes={showBoxes ? d.ocr : undefined} onTime={onTime} rate={rate} onPlaying={setPlaying}
+        <Player ref={player} preview={shownPreview} boxes={showBoxes ? d.ocr : undefined} onTime={onTime} rate={rate} onPlaying={setPlaying}
                 onMoveSub={(cid, pos) => { setSel(cid); edit(() => api.editCue(s.pid!, cid, { pos }), "位置已保存（右栏可以恢复自动）"); }}
                 onPickSub={setSel} onOcrAvoid={setOcrAvoid}
                 overlay={activeSongDiffs.length > 0 ? (
@@ -626,7 +709,7 @@ export function EditorPage() {
                 target={target} peaks={peaks} selected={sel} hint={hint} onSeek={(t) => player.current?.seek(t)} onSelect={(id, at) => { if (at === undefined) select(id); else { select(id, false); player.current?.seek(at); } }}
                 onSegSwap={(id, a, b) => edit(() => api.cuePieces(s.pid!, id, { action: "swap", seg: a, with: b }), "已交换两段的顺序")}
                 onSegSplit={(id, k) => edit(() => api.cuePieces(s.pid!, id, { action: "split", at: k }), "已拆成两条字幕")}
-                onCueTime={(id, t) => edit(() => api.editCue(s.pid!, id, t), "时间已保存")}
+                onCueTime={async (id, t) => { await edit(() => api.editCue(s.pid!, id, t), "时间已保存"); }}
                 onCueSplit={(id, at) => edit(() => api.splitCue(s.pid!, id, at), "已拆成两条")}
                 onCueCut={(id, t) => edit(() => api.cuePieces(s.pid!, id, { action: "cut", t }), "已分成两段")}
                 onSourceCue={(c: Candidate) => {
@@ -761,7 +844,7 @@ export function EditorPage() {
                 <div className="hk-row"><span>倍速慢一档 / 快一档</span><code>[  ]</code></div>
                 <div className="hk-row"><span>标记 / 取消标记待查</span><code>M</code></div>
                 <div className="hk-row"><span>区间多选 / 逐条多选</span><code>Shift / Ctrl + 点击</code></div>
-                <div className="hk-row"><span>删除选中字幕</span><code>Delete / Ctrl+Backspace</code></div>
+                <div className="hk-row"><span>删除选中字幕（支持多选）</span><code>Delete / Ctrl+Backspace</code></div>
                 <div className="hk-row"><span>退出打字框焦点</span><code>Esc / 点画面或时间轴</code></div>
               </div>
             )}
@@ -813,7 +896,12 @@ export function EditorPage() {
                 <option value="end">右对齐（竖排：底对齐）</option>
               </select>
               <span className="sp" />
-              <button className="btn sm ghost" disabled={batchBusy} onClick={() => { setMultiSel([]); setBatchNoteOpen(false); }}>取消多选</button>
+              <button type="button" className="btn sm ghost dim-danger" disabled={batchBusy || deleting}
+                      title="删除选中的多条字幕（快捷键 Delete 或 Ctrl/Cmd+Backspace，Ctrl+Z 可一步撤销）"
+                      onClick={(e) => { e.currentTarget.blur(); void deleteSel(); }}>
+                {deleting ? "删除中…" : `删除 (${multiSel.length})`}
+              </button>
+              <button className="btn sm ghost" disabled={batchBusy || deleting} onClick={() => { setMultiSel([]); setBatchNoteOpen(false); }}>取消多选</button>
             </div>
             {batchNoteOpen && (
               <div className="batchnote">
@@ -862,34 +950,12 @@ export function EditorPage() {
         }}>
           <table className="tb"><thead><tr><th /><th>#</th><th>时间</th><th>类型</th><th>来源</th><th>原文</th><th>译文</th><th>问题</th></tr></thead>
             <tbody>
-              {(() => {
-                const visible = cues.filter(matches);
-                const multiSet = new Set(multiSel);
-                return visible.map((c) => {
-                  const sdOrig = songSubDiffOrig(c);
-                  const shownFlags = sdOrig === null ? c.flags.filter((f) => f !== "song_sub_diff") : c.flags;
-                  return (
-                    <tr key={c.id} data-id={c.id} className={`${c.id === sel ? "sel" : ""} ${multiSet.has(c.id) ? "multi" : ""} ${current.has(c.id) ? "cur" : ""} ${c.id === hint ? "hint" : ""} ${c.id === flash ? "flash" : ""} ${sdOrig !== null ? "song-diff" : ""}`} onClick={(e) => clickRow(c.id, e, visible)}>
-                      <td><span className={`dot ${c.review}`} /></td><td className="dim">{cues.indexOf(c) + 1}</td>
-                      <td className="t">{fmt(c.start)} → {fmt(c.end)}</td><td className="typ">{TYPE_LBL[c.type] ?? c.type}</td>
-                      <td>
-                        {c.sources.map((x) => <span key={x} className={`badge b-${x[0]}`} style={{ marginRight: 3 }}>{SRC_LBL[x[0]]}</span>)}
-                        {sdOrig !== null ? (
-                          <span className="badge b-sdiff" title={`已由歌词库替换，与原字幕不同${sdOrig ? `\n原字幕：${sdOrig}` : ""}`}>♪ 改字</span>
-                        ) : c.song_ref ? (
-                          <span className="badge b-song" title={`已套用歌曲库《${c.song_ref.title}》`}>♪ 词库</span>
-                        ) : null}
-                      </td>
-                      <td className="ja">{c.speaker && (
-                        <b className="spk-tag click" style={{ background: spkColor(c.speaker) }}
-                           title={`说话人「${c.speaker}」— 点击改名、批量合并或录入作品声纹库`}
-                           onClick={(e) => { e.stopPropagation(); setSpeakerTarget(c); }}>{c.speaker}</b>
-                      )}<Pieces cue={c} text={c.orig.text} /></td><td><Pieces cue={c} text={c.tr[target]?.text ?? ""} /></td>
-                      <td className="fl">{shownFlags.map((f) => FLAG_LBL[f] ?? f).join(" · ")}</td>
-                    </tr>
-                  );
-                });
-              })()}
+              {visible.map((c) => (
+                <CueRow key={c.id} cue={c} num={indexMap.get(c.id) ?? 0} target={target}
+                        isSel={c.id === sel} isMulti={multiSet.has(c.id)} isCur={current.has(c.id)}
+                        isHint={c.id === hint} isFlash={c.id === flash}
+                        onClick={onRowClick} onEditSpeaker={setSpeakerTarget} />
+              ))}
             </tbody></table>
         </div>
       </div>
@@ -985,16 +1051,16 @@ export function EditorPage() {
           }}
         />
       )}
-      {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show, selected.parts_layout, selected.speaker ?? ""])} cue={selected} index={cues.indexOf(selected)} onStep={step}
-                               time={time} prev={cues[cues.indexOf(selected) - 1]} next={cues[cues.indexOf(selected) + 1]} target={target} onHint={setHint}
+      {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show, selected.parts_layout, selected.speaker ?? ""])} cue={selected} index={selectedIdx} onStep={step}
+                               time={time} prev={cues[selectedIdx - 1]} next={cues[selectedIdx + 1]} target={target} onHint={setHint}
                                panels={panels} onTogglePanel={togglePanel}
                                onEditSpeaker={() => setSpeakerTarget(selected)}
                                alts={altsMap[selected.id] ?? null}
                                heard={heardMap[selected.id] ?? null}
                                onClearAlts={() => setAltsMap((m) => { const n = { ...m }; delete n[selected.id]; return n; })}
                                onClearHeard={() => setHeardMap((m) => { const n = { ...m }; delete n[selected.id]; return n; })}
-                               onRetranslate={(instr) => runRetranslate(selected, cues.indexOf(selected), instr)}
-                               onRelisten={(instr) => runRelisten(selected, cues.indexOf(selected), instr)}
+                               onRetranslate={(instr) => runRetranslate(selected, selectedIdx, instr)}
+                               onRelisten={(instr) => runRelisten(selected, selectedIdx, instr)}
                                onSplit={() => edit(() => api.splitCue(s.pid!, selected.id, time), "已拆成两条")}
                                onPieces={(body) => edit(() => api.cuePieces(s.pid!, selected.id, body),
                                  body.action === "join" ? "已合成一段" : body.action === "cut" ? "已分成两段"
@@ -1003,13 +1069,44 @@ export function EditorPage() {
                                    : body.action === "layout" ? "已更改这一段的版式"
                                    : body.action === "type" ? (["info", "name", "title"].includes(body.type ?? "") ? "这一段已拆成单独的说明" : "已更改这一段的类型")
                                    : body.at === "all" ? "已全部拆成单独的字幕" : "已拆成两条字幕")}
-                               onMergeUp={() => { const p = cues[cues.indexOf(selected) - 1]; setHint(null); edit(() => api.mergeNext(s.pid!, p.id), `已和上面的 #${cues.indexOf(selected)} 合并`); }}
-                               onMergeDown={() => { setHint(null); edit(() => api.mergeNext(s.pid!, selected.id), `已和下面的 #${cues.indexOf(selected) + 2} 合并`); }} />
+                               onMergeUp={() => { const p = cues[selectedIdx - 1]; setHint(null); edit(() => api.mergeNext(s.pid!, p.id), `已和上面的 #${selectedIdx} 合并`); }}
+                               onMergeDown={() => { setHint(null); edit(() => api.mergeNext(s.pid!, selected.id), `已和下面的 #${selectedIdx + 2} 合并`); }}
+                               onDelete={() => void deleteIds([selected.id])} deleting={deleting} />
           : <div className="isec dim">点时间轴或列表里的一条字幕，在这里对照来源、修改原文 / 译文 / 读音。</div>}
       </aside>
     </div>
   );
 }
+
+const CueRow = memo(function CueRow({ cue: c, num, target, isSel, isMulti, isCur, isHint, isFlash, onClick, onEditSpeaker }: {
+  cue: Cue; num: number; target: string;
+  isSel: boolean; isMulti: boolean; isCur: boolean; isHint: boolean; isFlash: boolean;
+  onClick: (id: string, e: React.MouseEvent) => void;
+  onEditSpeaker: (c: Cue) => void;
+}) {
+  const sdOrig = songSubDiffOrig(c);
+  const shownFlags = sdOrig === null ? c.flags.filter((f) => f !== "song_sub_diff") : c.flags;
+  return (
+    <tr data-id={c.id} className={`${isSel ? "sel" : ""} ${isMulti ? "multi" : ""} ${isCur ? "cur" : ""} ${isHint ? "hint" : ""} ${isFlash ? "flash" : ""} ${sdOrig !== null ? "song-diff" : ""}`} onClick={(e) => onClick(c.id, e)}>
+      <td><span className={`dot ${c.review}`} /></td><td className="dim">{num}</td>
+      <td className="t">{fmt(c.start)} → {fmt(c.end)}</td><td className="typ">{TYPE_LBL[c.type] ?? c.type}</td>
+      <td>
+        {c.sources.map((x) => <span key={x} className={`badge b-${x[0]}`} style={{ marginRight: 3 }}>{SRC_LBL[x[0]]}</span>)}
+        {sdOrig !== null ? (
+          <span className="badge b-sdiff" title={`已由歌词库替换，与原字幕不同${sdOrig ? `\n原字幕：${sdOrig}` : ""}`}>♪ 改字</span>
+        ) : c.song_ref ? (
+          <span className="badge b-song" title={`已套用歌曲库《${c.song_ref.title}》`}>♪ 词库</span>
+        ) : null}
+      </td>
+      <td className="ja">{c.speaker && (
+        <b className="spk-tag click" style={{ background: spkColor(c.speaker) }}
+           title={`说话人「${c.speaker}」— 点击改名、批量合并或录入作品声纹库`}
+           onClick={(e) => { e.stopPropagation(); onEditSpeaker(c); }}>{c.speaker}</b>
+      )}<Pieces cue={c} text={c.orig.text} /></td><td><Pieces cue={c} text={c.tr[target]?.text ?? ""} /></td>
+      <td className="fl">{shownFlags.map((f) => FLAG_LBL[f] ?? f).join(" · ")}</td>
+    </tr>
+  );
+});
 
 /** 用“｜”分段的字幕：每段一行显示（输出时每段单独一屏）。 */
 function Pieces({ cue, text }: { cue: Cue; text: string }) {
@@ -1025,7 +1122,7 @@ type PieceAction = { action: "split" | "join"; at: number | "all" } | { action: 
 
 const splitBars = (text: string) => text.split("｜").filter((p) => p.trim());
 
-function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panels, onTogglePanel, onEditSpeaker, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onMergeUp, onMergeDown }: {
+function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panels, onTogglePanel, onEditSpeaker, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onMergeUp, onMergeDown, onDelete, deleting }: {
   cue: Cue; index: number; onStep: (d: number) => void; time: number; prev?: Cue; next?: Cue; target: string;
   onHint: (id: string | null) => void;
   panels: InspectorPanels; onTogglePanel: (k: keyof InspectorPanels) => void;
@@ -1036,6 +1133,7 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panel
   onRetranslate: (instruction: string) => void; onRelisten: (instruction: string) => void;
   onSplit: () => void; onPieces: (body: PieceAction) => void;
   onMergeUp: () => void; onMergeDown: () => void;
+  onDelete: () => void; deleting: boolean;
 }) {
   // 合并按钮的提示：和哪一条合并、合并后的时间和文字
   const mergeTip = (a: Cue, b: Cue) =>
@@ -1082,12 +1180,12 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panel
   useEffect(() => { setOutlineDraft(null); }, [cue.id, cue.style_override?.outline]);
   const [pop, setPop] = useState<{ wi: number; si: number; x: number; y: number; value: string } | null>(null);
   const ocrSrc: FusedItem["src"] = ["info", "name", "title"].includes(cue.type) ? "info" : "telop";
-  const items: Record<string, FusedItem> = {
+  const items: Record<string, FusedItem> = useMemo(() => ({
     ...Object.fromEntries(d.subs.map((c) => [c.id, { ...c, src: "subs" as const }])),
     ...Object.fromEntries(d.ocr.map((c) => [c.id, { ...c, src: ocrSrc, ocr_score: c.score }])),
     ...Object.fromEntries(d.asr.map((c) => [c.id, { ...c, src: "asr" as const }])),
     ...Object.fromEntries(d.fused.items.map((it) => [it.id, it])),
-  };
+  }), [d.subs, d.ocr, d.asr, d.fused.items, ocrSrc]);
   const words: Word[] = d.tokens[cue.id]?.orig ?? [];
   const curSeg = segs.findIndex(([a, b]) => time >= a && time < b);
   const canCut = curSeg >= 0 && time > segs[curSeg][0] + 0.2 && time < segs[curSeg][1] - 0.2;
@@ -1695,9 +1793,9 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, panel
                 onClick={(e) => { e.currentTarget.blur(); onMergeDown(); }}
                 onMouseEnter={() => next && onHint(next.id)} onMouseLeave={() => onHint(null)}>↓ 合并 #{index + 2}</button>
         <span className="sp" />
-        <button type="button" className="btn sm ghost dim-danger" disabled={busy}
+        <button type="button" className="btn sm ghost dim-danger" disabled={busy || deleting}
                 title="删掉这一条（快捷键 Delete 或 Cmd/Ctrl+Backspace，Cmd/Ctrl+Z 可撤销）"
-                onClick={(e) => { e.currentTarget.blur(); patch({ delete: true }, "已删除（Ctrl/Cmd+Z 可撤销）"); }}>删除</button>
+                onClick={(e) => { e.currentTarget.blur(); onDelete(); }}>删除</button>
       </div>
 
       {pop && (
