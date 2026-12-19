@@ -263,6 +263,35 @@ def test_roformer_streams_without_seams_or_edge_attenuation(tmp_path, monkeypatc
     assert min(rms) > 0.92 * max(rms) and max(rms) > 0.05
 
 
+def test_roformer_disables_ort_mem_pattern(monkeypatch):
+    import onnxruntime
+
+    from nyasub import gpu as gpu_mod
+
+    seen = []
+
+    class _CapSess:
+        def __init__(self, path, providers=None, sess_options=None):
+            seen.append((providers, sess_options))
+
+        def get_providers(self):
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+        def get_inputs(self):
+            class _Inp:
+                name = "mix"
+            return [_Inp()]
+
+    monkeypatch.setattr(gpu_mod, "ocr_ready", lambda: True)
+    monkeypatch.setattr(onnxruntime, "InferenceSession", _CapSess)
+    rf = vocals._RoFormer("Mel_Band_RoFormer.onnx", gpu=True)
+    assert rf.backend == "CUDA" and rf.on_gpu is True
+    assert len(seen) == 1
+    providers, so = seen[0]
+    assert isinstance(providers[0], tuple) and providers[0][0] == "CUDAExecutionProvider"
+    assert so is not None and so.enable_mem_pattern is False
+
+
 # ---------------- 配置指纹兼容性与切换生效 ----------------
 
 

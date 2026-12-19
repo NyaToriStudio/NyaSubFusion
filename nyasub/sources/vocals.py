@@ -130,7 +130,7 @@ def ensure_model(model_id: str | None = None, hf_endpoint: str = "") -> Path:
     raise RuntimeError(f"下载人声分离模型（{spec['name']}）失败：{err}")
 
 
-def _make_ort_session(path, gpu: bool = False, allow_coreml: bool = True):
+def _make_ort_session(path, gpu: bool = False, allow_coreml: bool = True, enable_mem_pattern: bool = True):
     import onnxruntime as ort
 
     from .. import gpu as gpu_mod
@@ -144,13 +144,22 @@ def _make_ort_session(path, gpu: bool = False, allow_coreml: bool = True):
         cache_dir = env.home() / "cache" / "coreml"
         cache_dir.mkdir(parents=True, exist_ok=True)
         providers = [("CoreMLExecutionProvider", {"ModelCacheDirectory": str(cache_dir)}), *providers[1:]]
+    kwargs = {}
+    if not enable_mem_pattern:
+        # 大激活模型（如 Mel-Band RoFormer 含 1.23 GB 未融合注意力矩阵）开启 mem_pattern 时，
+        # Run 0 在 BFC arena 分配 ~10 GB 后，Run 1 会再叠加申请一整块静态 pattern 缓冲，
+        # 导致 16 GB 显卡溢出到 Windows WDDM 共享内存（PCIe 换页），耗时暴涨 ~17x；
+        # 关闭 mem_pattern 仍保留 enable_mem_reuse 与 arena 块复用，数值与原版完全等价。
+        so = ort.SessionOptions()
+        so.enable_mem_pattern = False
+        kwargs["sess_options"] = so
     try:
-        sess = ort.InferenceSession(str(path), providers=providers)
+        sess = ort.InferenceSession(str(path), providers=providers, **kwargs)
     except Exception as e:
         if not gpu:
             raise
         log(f"人声分离硬件加速加载失败（{e}），改用 CPU")
-        sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+        sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"], **kwargs)
     active = sess.get_providers()
     if "CUDAExecutionProvider" in active:
         backend = "CUDA"
@@ -209,8 +218,8 @@ class _RoFormer:
     def __init__(self, path, gpu=False, spec: dict | None = None):
         spec = spec or MODELS["mel_band_roformer"]
         # Mel-Band RoFormer 含 0 维空切片导致 CoreML 拆成 155 个子图并触发 macOS OOM 崩溃；
-        # Windows/Linux 走 CUDA，macOS 直接走 CPU。
-        self.sess, self.backend = _make_ort_session(path, gpu, allow_coreml=False)
+        # Windows/Linux 走 CUDA（关闭 mem_pattern 防 Run 1 显存翻倍溢出到共享内存），macOS 直接走 CPU。
+        self.sess, self.backend = _make_ort_session(path, gpu, allow_coreml=False, enable_mem_pattern=False)
         self.on_gpu = self.backend != "CPU"
         self.chunk = int(spec["chunk"])
         self.fade = int(spec["fade"])
