@@ -2138,7 +2138,7 @@ dependencies = [
 
 [[package]]
 name = "nyasubfusion"
-version = "0.10.0-beta.14"
+version = "0.10.0-beta.15"
 dependencies = [
  "serde_json",
  "tauri",
