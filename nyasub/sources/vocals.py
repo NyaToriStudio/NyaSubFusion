@@ -5,7 +5,7 @@
 
 可选模型：
 - kim_vocal_2（默认，MDX-Net，约 64 MB）：轻量快速，常规对话分离足够；
-- mel_band_roformer（高精，KimberleyJSN Mel-Band RoFormer ONNX，约 909 MB，MIT）：
+- mel_band_roformer（高精，KimberleyJSN Mel-Band RoFormer ONNX 融合注意力 + 混合精度 FP16，约 472 MB，MIT）：
   MUSDB18HQ SDR 10.98 级别，对重交响/摇滚/鼓点/OP·ED 歌曲和激烈哭喊的剥离更干净、误削更少。
 
 - 模型首次用时下载到 <用户数据目录>/models/；有 CUDA（Windows/Linux）或 CoreML（macOS）自动硬件加速，否则用 CPU。
@@ -44,14 +44,15 @@ MODELS = {
         "id": "mel_band_roformer",
         "name": "Mel_Band_RoFormer",
         "label": "Mel-Band RoFormer（高精 · CUDA / MLX）",
-        "desc": "新一代高精人声分离（MIT），重背景音乐、歌曲与哭喊剥离极干净（macOS 自动走 MLX Metal ~456 MB，Windows 走 ONNX CUDA ~909 MB）",
+        "desc": "新一代高精人声分离（MIT），重背景音乐、歌曲与哭喊剥离极干净（macOS 自动走 MLX Metal ~456 MB，Windows/Linux 走融合注意力 FP16 ONNX ~472 MB）",
         "kind": "roformer",
-        "size": 953292899,
-        "hf_repo": "smank/mel-band-roformer-vocals-onnx",
-        "hf_file": "melband_roformer_vocals.onnx",
+        "size": 494813618,
+        "hf_repo": "nyatori/mel-band-roformer-vocals-onnx",
+        "hf_file": "melband_roformer_vocals_fp16_fused.onnx",
         "urls": [
-            "https://hf-mirror.com/smank/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals.onnx",
-            "https://huggingface.co/smank/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals.onnx",
+            "https://hf-mirror.com/nyatori/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals_fp16_fused.onnx",
+            "https://huggingface.co/nyatori/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals_fp16_fused.onnx",
+            "https://github.com/stevennight/NyaSubFusion/releases/download/models-v1/melband_roformer_vocals_fp16_fused.onnx",
         ],
         "chunk": 352800,   # 8.0s @ 44100 Hz（固定静态输入形状，CoreML / CUDA 编译一次复用）
         "fade": 88200,     # 2.0s 升余弦交叉淡化（COLA 完美重建，步长 6.0s）

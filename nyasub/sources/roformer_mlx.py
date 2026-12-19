@@ -1,7 +1,7 @@
 """Apple Silicon 原生 MLX Metal GPU 加速的 Mel-Band RoFormer 人声分离引擎（零 PyTorch）。
 
 定位：
-- 与 Windows/Linux NVIDIA 侧的 ONNX（smank/mel-band-roformer-vocals-onnx，FP32 953 MB）同源，
+- 与 Windows/Linux NVIDIA 侧的 ONNX（nyatori/mel-band-roformer-vocals-onnx，融合注意力混合精度 FP16，472 MB）同源，
   权重来自同一个 KimberleyJSN/melbandroformer（Kim Vocal 2，MIT 协议）的官方 MLX bfloat16 转换
   （mlx-community/mel-roformer-kim-vocal-2-mlx，约 456 MB）；
 - 纯 mlx.core + mlx.nn + NumPy 实现，不引入额外重依赖（直接复用 [mlx] 可选组已装好的 mlx）；

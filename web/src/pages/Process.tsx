@@ -843,7 +843,7 @@ function AsrStep({ ctx }: { ctx: StepCtx }) {
             <select className="inp" style={{ maxWidth: 360 }} value={String(val("asr.separate_model") ?? "kim_vocal_2")} onChange={(e) => set("asr.separate_model", e.target.value)}>
               {Object.entries(SEP_MODEL_LBL).map(([k, lbl]) => <option key={k} value={k}>{lbl}</option>)}
             </select>
-            <Tip text="Kim_Vocal_2 轻量极快；Mel-Band RoFormer 对重背景音乐、OP/ED 歌曲与哭喊剥离极干净（Apple Silicon 自动走 MLX Metal 约 456 MB，Windows 走 ONNX CUDA 约 909 MB），可随时切换对照。" />
+            <Tip text="Kim_Vocal_2 轻量极快；Mel-Band RoFormer 对重背景音乐、OP/ED 歌曲与哭喊剥离极干净（Apple Silicon 自动走 MLX Metal 约 456 MB，Windows/Linux 走融合注意力 FP16 ONNX 约 472 MB），可随时切换对照。" />
           </div>
         </>)}
         {(backend === "local" || kind !== "gemini") && (<>

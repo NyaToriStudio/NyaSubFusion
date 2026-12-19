@@ -4,7 +4,7 @@
 涵盖模型：
 - qwen3_align：Qwen3-ForcedAligner 0.6B（INT8 ONNX，~913 MB）
 - mms_align：MMS-300M 1130 语种强制对齐（INT8 ONNX，~300 MB）
-- mel_band_roformer：Mel-Band RoFormer 高精人声分离（macOS MLX ~456 MB / 其余 ONNX ~909 MB）
+- mel_band_roformer：Mel-Band RoFormer 高精人声分离（macOS MLX ~456 MB / 其余融合注意力 FP16 ONNX ~472 MB）
 - kim_vocal_2：Kim_Vocal_2 轻量人声分离（ONNX，~64 MB）
 - sat_segment：SaT-3L-SM + XLM-R 神经断句（ONNX，~152 MB）
 - campp_diarize：WeSpeaker CAM++ LM 声纹分离（ONNX，~29 MB）
