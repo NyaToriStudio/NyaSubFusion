@@ -1318,8 +1318,17 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJum
   };
 
   const isInfo = ["info", "name", "title"].includes(cue.type);
+  const layouts = (s.config?.effective?.render?.layouts ?? {}) as Record<string, { placement?: string; vertical?: string }>;
+  const layoutNames = Object.keys(layouts);
+  const profs = (s.config?.effective?.render?.profiles ?? []) as Profile[];
+  const activeProf = profs.find((p) => p.enabled && p.format === "ass") ?? profs[0];
+  const mappedLayout = activeProf?.type_layouts?.[cue.type];
+  const autoLayoutLbl = mappedLayout === "off" ? "不输出" : (mappedLayout || activeProf?.default_layout || "bilingual");
+  const effLayoutName = cue.layout || (mappedLayout && mappedLayout !== "off" ? mappedLayout : activeProf?.default_layout || "bilingual");
+  const effLayoutCfg = layouts[effLayoutName];
+  const isDockLayout = effLayoutCfg?.placement === "dock" && !Array.isArray(cue.near) && !cue.pos;
   const autoNearRect = useMemo(() => {
-    if (isInfo || !cue.onscreen || cue.near === "bottom" || Array.isArray(cue.near) || cue.pos || cue.align != null) return null;
+    if (isInfo || isDockLayout || !cue.onscreen || cue.near === "bottom" || Array.isArray(cue.near) || cue.pos || cue.align != null) return null;
     const rects = cue.sources
       .map((id) => items[id]?.rect)
       .filter((r): r is [number, number, number, number] => Array.isArray(r) && r.length === 4 && r[0] < r[2] && r[1] < r[3]);
@@ -1332,16 +1341,10 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJum
       ] as [number, number, number, number];
     }
     return rects.reduce((a, b) => ((b[2] - b[0]) * (b[3] - b[1]) > (a[2] - a[0]) * (a[3] - a[1]) ? b : a));
-  }, [isInfo, cue.onscreen, cue.near, cue.pos, cue.align, cue.sources, items]);
+  }, [isInfo, isDockLayout, cue.onscreen, cue.near, cue.pos, cue.align, cue.sources, items]);
   const refRect = isInfo ? cue.rect : (Array.isArray(cue.near) ? cue.near : autoNearRect);
   const autoV = !!refRect && (refRect[3] - refRect[1]) > (refRect[2] - refRect[0]) * (d.aspect || 16 / 9) * 1.5;
-  const isVert = cue.vertical === true || (cue.vertical !== false && autoV);
-  const layouts = (s.config?.effective?.render?.layouts ?? {}) as Record<string, unknown>;
-  const layoutNames = Object.keys(layouts);
-  const profs = (s.config?.effective?.render?.profiles ?? []) as Profile[];
-  const activeProf = profs.find((p) => p.enabled && p.format === "ass") ?? profs[0];
-  const mappedLayout = activeProf?.type_layouts?.[cue.type];
-  const autoLayoutLbl = mappedLayout === "off" ? "不输出" : (mappedLayout || activeProf?.default_layout || "bilingual");
+  const isVert = cue.vertical === true || (cue.vertical !== false && (effLayoutCfg?.vertical === "vertical" || (effLayoutCfg?.vertical !== "horizontal" && autoV)));
   const guessCount = words.filter((w) => w.guess && w.segs.some((sg) => sg.length > 1)).length;
   const edits = openAutoEdits(cue);
   const flags = shownFlags(cue, edits);

@@ -118,11 +118,12 @@ def _info_spot(it, vertical, w, h, px, py, boxes):
         # 偏中竖排（外侧空余 > 18%）统一优先放外侧（避开画面中间人物）；默认侧撞到其他框时再退选另一侧。
         left_c = (9, int(x0 * px) - 10, by)
         right_c = (7, int(x1 * px) + 10, by)
-        if (x0 + x1) / 2 > 0.5:
-            first, second = (right_c, left_c) if (1 - x1) > 0.18 else (left_c, right_c)
+        on_right = (x0 + x1) / 2 > 0.5
+        outer_tight = ((1 - x1) <= 0.18) if on_right else (x0 <= 0.18)
+        if on_right:
+            first, second = (left_c, right_c) if outer_tight else (right_c, left_c)
         else:
-            first, second = (left_c, right_c) if x0 > 0.18 else (right_c, left_c)
-        cands = [first, second, (8, int((x0 + x1) / 2 * px), int(y1 * py) + 10)]
+            first, second = (right_c, left_c) if outer_tight else (left_c, right_c)
         # 同侧被同时间、同高度的另一条说明译文占住时（如并排的「作词 / 作曲」两列），沿该侧顺延排在它旁边，不飞到画面顶部正中
         same_band = [b for b in boxes
                      if _overlaps_t(it, b)
@@ -144,7 +145,13 @@ def _info_spot(it, vertical, w, h, px, py, boxes):
             rx = int(max(b["x1"] for b in hit)) + 12
             if rx + w <= px - 8:
                 right_slides.append((7, rx, by))
-        cands += (left_slides + right_slides) if (x0 + x1) / 2 > 0.5 else (right_slides + left_slides)
+        below_c = (8, int((x0 + x1) / 2 * px), int(y1 * py) + 10)
+        if outer_tight:
+            # 贴边竖排（如右侧并排的「作词 / 作曲」）：优先沿里侧顺延排在同侧相邻译文旁，不挤进狭小外侧边缝导致左右来回跳
+            inward_slides, outward_slides = (left_slides, right_slides) if on_right else (right_slides, left_slides)
+            cands = [first] + inward_slides + [second, below_c] + outward_slides
+        else:
+            cands = [first, second, below_c] + (left_slides + right_slides if on_right else right_slides + left_slides)
     else:  # 另一侧：原文在下半就放到原文下面，反之放上面
         cands = [first]
         an, x, _ = first
@@ -192,7 +199,17 @@ _VFORMS = str.maketrans({"（": "︵", "）": "︶", "(": "︵", ")": "︶", "�
                          "〈": "︿", "〉": "﹀", "…": "︙", "—": "︱", "ー": "︱", "－": "︱", "-": "︱",
                          "～": "︴", "〜": "︴", "：": "︓", ":": "︓"})
 VERTICAL_LANGS = ("zh", "ja")   # 能竖排的译文语言
-_ROW, _COL = 1.08, 1.25         # 竖排：每个字占的高度、每列占的宽度（字号的倍数）
+_ROW, _COL = 1.08, 1.30         # 竖排：每个字占的高度、每列占的宽度（字体实际方块字高 em = size * em_scale 的倍数）
+
+
+def _vsteps(st):
+    """按字体实际方块高度 em = size * em_scale 计算竖排行/列步进（同时兼容样式 spacing 微调）。
+    ASS 字号对应 WinAscent + WinDescent，直接乘原始字号会让雅黑/思源/苹方等字体字距虚宽 30%~45%。"""
+    em_px = max(8.0, st.size * fonts.metrics(st.font).em_scale)
+    spacing = float(getattr(st, "spacing", 0) or 0)
+    row_step = max(em_px * 0.95, em_px * _ROW + spacing)
+    col_step = em_px * _COL
+    return row_step, col_step
 
 
 def _trim_blanks(cells):
@@ -250,13 +267,17 @@ def _pack_vertical_parts(parts, n, max_rows):
     return cols
 
 
-def vertical_columns(text, max_rows):
+def vertical_columns(text, max_rows, prefer_cols=1):
     """说明译文竖排：按换行分列（“店主\\n杉山淑子” → 两列）；同一行里的空格保留为同列内的竖向间距（“水都 新潟” → 一列，中间空一格），
-    只有单列超过 max_rows 放不下时才拆成多列（优先在空格处拆，尽量各列均衡）；
+    以下两种情况优先在空格处拆成多列（尽量各列均衡，不留首尾空格）：
+    1) 单列超过 max_rows 放不下；
+    2) 原文明确为多列（prefer_cols >= 2），译文未打换行但含空格分段（如“鲜血直流的赤足上 黑土飞扬”对应 2 列原歌词）。
     标点换成竖排的写法，一两位的数字 / 字母放在一格里（纵中横），更长的一个一格。返回 [[每格的字]]，第一列在最右边。"""
     max_rows = max(1, int(max_rows))
+    raw_lines = [ln for ln in (text or "").replace("\\N", "\n").split("\n") if ln.strip()]
+    want_split = prefer_cols >= 2 and len(raw_lines) == 1
     cols = []
-    for line in (text or "").replace("\\N", "\n").split("\n"):
+    for line in raw_lines:
         cells = []
         for run in re.findall(r"[ \t　]+|[0-9A-Za-z]+|[^ \t　0-9A-Za-z]", line.strip()):
             if run[0].isspace():
@@ -268,10 +289,6 @@ def vertical_columns(text, max_rows):
         cells = _trim_blanks(cells)
         if not cells:
             continue
-        if len(cells) <= max_rows:
-            cols.append(cells)
-            continue
-        n = -(-len(cells) // max_rows)  # 放不下时拆成几列，各列尽量均衡（不剩下一两个字单独一列）
         parts = []
         cur = []
         for c in cells:
@@ -282,6 +299,16 @@ def vertical_columns(text, max_rows):
                 cur = []
         if cur:
             parts.append(cur)
+        if want_split and len(parts) >= 2:
+            target_n = max(-(-len(cells) // max_rows), min(int(prefer_cols), len(parts)))
+            packed = _pack_vertical_parts(parts, target_n, max_rows)
+            if packed:
+                cols += packed
+                continue
+        if len(cells) <= max_rows:
+            cols.append(cells)
+            continue
+        n = -(-len(cells) // max_rows)  # 放不下时拆成几列，各列尽量均衡（不剩下一两个字单独一列）
         packed = _pack_vertical_parts(parts, n, max_rows) if len(parts) >= n else None
         if packed:
             cols += packed
@@ -291,46 +318,49 @@ def vertical_columns(text, max_rows):
     return [c for c in cols if c]
 
 
-def _vertical(it, size, px, py, aspect=16 / 9):
-    """竖排译文的列和大小：支持单条 style_override.max_rows 手动指定单列最大字数；
-    否则按字号与画布安全高度动态放宽单列容量（兼顾原竖条高度与不同字体/字号/语言）：
-    - 竖排台词 / 歌词（telop_bound 或非 near 说明牌）：允许自由伸展至画布舒适高度（约 80% 屏高），尽量保留原列数不腰斩词句；
-    - 竖排说明牌（placement == "near"）：在原竖条高度基础上温和放宽（至少 +3 字、且保底到适中列高），避免短牌被拆碎或长说明拉成通天柱。
-    返回 (列, 宽, 高)。"""
+def _vertical(it, st, px, py, aspect=16 / 9):
+    """竖排译文的列和大小：
+    - 字距与列距按字体实际方块高度 em = size * em_scale 计算（不同字体/字号视觉松紧度一致）；
+    - 支持单条 style_override.max_rows 手动指定单列最大字数（最高优先级，不强制按原文列数拆列）；
+    - 未手动指定时，相对原竖条高度适度放宽（不限制死原高度、也不放任拉成通天单列）；
+      若原文明确为多列（orig_cols >= 2）且译文未打换行但含空格分段，优先按原文列数折列。
+    返回 (列, 宽, 高, row_step, col_step)。"""
     ov = it.get("style_override") if isinstance(it.get("style_override"), dict) else {}
-    step = max(1.0, size * _ROW)
-    canvas_rows = max(3, int((py - 40) / step))
-    safe_rows = max(3, min(canvas_rows, int((py * 0.80) / step)))
+    row_step, col_step = _vsteps(st)
+    canvas_rows = max(3, int((py - 40) / row_step))
+    safe_rows = max(3, min(canvas_rows, int((py * 0.80) / row_step)))
     manual_rows = ov.get("max_rows")
-    if isinstance(manual_rows, (int, float)) and int(manual_rows) >= 1:
-        rows = min(int(manual_rows), max(3, int((py - 24) / step)))
+    is_manual = isinstance(manual_rows, (int, float)) and int(manual_rows) >= 1
+    if is_manual:
+        rows = min(int(manual_rows), max(3, int((py - 24) / row_step)))
     else:
         ref = it.get("rect") or it.get("near")
         if ref and is_vertical(ref, aspect):
-            ref_rows = max(3, round((ref[3] - ref[1]) * py / step))
+            ref_rows = max(3, round((ref[3] - ref[1]) * py / row_step))
             if it.get("placement") == "near" and not it.get("telop_bound"):
-                rows = min(canvas_rows, ref_rows)
+                rows = min(safe_rows, max(ref_rows + 1, round(ref_rows * 1.15)))
             else:
-                rows = min(canvas_rows, max(ref_rows, safe_rows))
+                rows = min(safe_rows, max(ref_rows + 2, round(ref_rows * 1.25)))
         else:
-            rows = max(3, int((py * 0.72) / step))
+            rows = max(3, int((py * 0.72) / row_step))
     text = it.get("text") or "\n".join("\n".join(plain(l) for l in lines) for _, _, lines in it["layers"])
-    cols = vertical_columns(text, rows)
-    return cols, len(cols) * size * _COL, max((len(c) for c in cols), default=0) * size * _ROW
+    prefer_cols = 1 if is_manual else max(1, int(it.get("orig_cols") or 1))
+    cols = vertical_columns(text, rows, prefer_cols=prefer_cols)
+    return cols, len(cols) * col_step, max((len(c) for c in cols), default=0) * row_step, row_step, col_step
 
 
-def _vchars(cols, bx0, by0, w, size, valign="start"):
+def _vchars(cols, bx0, by0, w, row_step, col_step, valign="start"):
     """每个字的中心位置：[[x, y, 字]]，第一列在最右边；空字符串占位不输出，只留出列内间距。
     valign：竖排多列的列内垂直对齐（start=顶对齐 / center=垂直居中 / end=底对齐）。"""
     max_rows = max((len(c) for c in cols), default=0)
     out = []
     for i, col in enumerate(cols):
         pad = max_rows - len(col)
-        y_off = 0.0 if valign == "start" else (pad * size * _ROW / 2.0 if valign == "center" else pad * size * _ROW)
-        cx = round(bx0 + w - size * _COL * (i + 0.5))
+        y_off = 0.0 if valign == "start" else (pad * row_step / 2.0 if valign == "center" else pad * row_step)
+        cx = round(bx0 + w - col_step * (i + 0.5))
         for j, ch in enumerate(col):
             if ch:
-                out.append([cx, round(by0 + y_off + size * _ROW * (j + 0.5)), ch])
+                out.append([cx, round(by0 + y_off + row_step * (j + 0.5)), ch])
     return out
 
 
@@ -978,8 +1008,8 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
 
         if vert:
             style_name = it["layers"][0][0].style
-            size = used[style_name].size
-            cols, w, h = _vertical(it, size, px, py, aspect)
+            st = used[style_name]
+            cols, w, h, row_step, col_step = _vertical(it, st, px, py, aspect)
             if it.get("pos"):
                 an = it.get("align") or 2
                 ax, ay = it["pos"][0] * px, it["pos"][1] * py
@@ -1005,7 +1035,7 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
                 "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": False,
                 "style": style_name, "an": 7, "x": round(bx0), "y": round(by0),
                 "vbox": [round(bx0), round(by0), round(w), round(h)],
-                "vchars": _vchars(cols, bx0, by0, w, size, valign),
+                "vchars": _vchars(cols, bx0, by0, w, row_step, col_step, valign),
             })
             continue
 

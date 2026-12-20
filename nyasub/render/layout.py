@@ -286,6 +286,12 @@ def _text_align_opt(cue):
     return v if v in ("start", "center", "end") else None
 
 
+def _orig_cols(cue):
+    """原文显式行数（用于竖排多列原文配空格译文时自动对齐列数）。"""
+    raw = ((cue.get("orig") or {}).get("text") or "").replace("\\N", "\n")
+    return max(1, sum(1 for ln in raw.split("\n") if ln.strip()))
+
+
 def _source_of(cue, ly, code):
     """(文字, 注音词的键)。转写层取被转写那一层的文字。"""
     if ly.role == "original" or (ly.role == "transliteration" and ly.of == "original"):
@@ -472,7 +478,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
         return [{
             "start": cue["start"], "end": cue["end"], "kind": kind, "placement": placement,
             "layout": layout_name, "type": cue.get("type"), "cue": cue.get("id"),
-            "pos": _pos(cue), "near": eff_near, "rect": _rect(cue),
+            "pos": _pos(cue), "near": eff_near, "rect": _rect(cue), "orig_cols": _orig_cols(cue),
             "vertical": eff_v, "align": eff_align, "text_align": eff_ta, "style_override": style_ov,
             "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
             "text": first_shown,  # 没折行的（竖排时按换行分列，同行空格留为列内间距）
@@ -540,12 +546,22 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
             if not seg_near and auto_telop_near and seg_on:
                 seg_near = _resolve_ocr_near(cue, ocr_rects, span=(t0, t0 + d)) or auto_telop_near
                 seg_telop_bound = bool(seg_near)
+            raw_vtext = None
+            if len(spans) == 1:
+                first_lidx = lidxs[0]
+                for orig_idx, _, code, t_raw, _ in texts:
+                    if orig_idx == first_lidx:
+                        pk = lang.get(code)
+                        raw_vtext = pk.display(t_raw.replace("｜", " " if pk.word_based else ""), _opts(cfg, code))
+                        break
             out.append({
                 "start": round(t0, 3), "end": round(t0 + d, 3), "kind": kind, "placement": placement,
                 "layout": layout_name, "type": typ, "cue": cue.get("id"),
                 "pos": _pos(cue), "near": seg_near, "rect": _rect(cue), "telop_bound": seg_telop_bound,
+                "orig_cols": _orig_cols(cue) if len(spans) == 1 else 1,
                 "vertical": eff_v, "align": eff_align, "text_align": eff_ta, "style_override": style_ov,
                 "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
+                **({"text": raw_vtext} if raw_vtext else {}),
                 "sources": cue.get("sources", []), "onscreen": seg_on,
                 "manual_time": cue_mt, "manual_start": False, "manual_end": False,
             })

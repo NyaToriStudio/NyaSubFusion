@@ -240,3 +240,50 @@ def test_bottom_avoidance_sequential_coherence_vs_concurrent_spread():
     # 至少有一句在左右侧展开（x is not None），且所有句都留在下半屏（不叠飞到画面顶部）
     assert any(p.get("x") is not None for p in placed_conc)
     assert all(p["margin_v"] < py * 0.55 for p in placed_conc)
+
+
+def test_vertical_em_scale_spacing_and_orig_multicol_wrapping():
+    from nyasub.render import fonts
+
+    cfg = Config()
+    cfg.render.styles["main"].size = 60
+    prof = cfg.render.profiles[0]
+    ocr_rects = {
+        # 2 列错落歌词框（复现 #499：血吹く素足に\n黒土弾む）
+        "o500": {"id": "o500", "start": 10.0, "end": 16.0, "rect": [0.054, 0.172, 0.176, 0.815], "vertical": True},
+        # 较矮的 1 列竖条（400px 高），配 14 字长句不应拉成通天单列
+        "o_short": {"id": "o_short", "start": 20.0, "end": 25.0, "rect": [0.90, 0.30, 0.94, 0.67], "vertical": True},
+    }
+    cues = [
+        {"id": "q500", "start": 10.0, "end": 16.0, "type": "song", "onscreen": True, "near": ocr_rects["o500"]["rect"],
+         "sources": ["o500"], "orig": {"lang": "ja", "text": "血吹く素足に\n黒土弾む"},
+         "tr": {"zh-Hans": {"text": "鲜血直流的赤足上 黑土飞扬"}}},
+        {"id": "q500_manual", "start": 17.0, "end": 19.0, "type": "song", "onscreen": True, "near": ocr_rects["o500"]["rect"],
+         "sources": ["o500"], "style_override": {"max_rows": 16},
+         "orig": {"lang": "ja", "text": "血吹く素足に\n黒土弾む"},
+         "tr": {"zh-Hans": {"text": "鲜血直流的赤足上 黑土飞扬"}}},
+        {"id": "q_long", "start": 20.0, "end": 25.0, "type": "dialogue", "onscreen": True, "sources": ["o_short"],
+         "orig": {"lang": "ja", "text": "短い原稿"},
+         "tr": {"zh-Hans": {"text": "这句中文译文实在太长了 放一列会太高"}}},
+    ]
+    items = layout.build(cues, prof, cfg, "ja", ocr_rects=ocr_rects)
+    _, _, used, placed = ass.place(items, prof, cfg.render.styles, 16 / 9, list(ocr_rects.values()))
+    by = {p["item"]["cue"]: p for p in placed}
+
+    # 1) 竖排字距按字体实际方块高度 em = size * em_scale 计算（而非虚宽的原始 ASS 字号）
+    st = used[by["q500"]["style"]]
+    expected_dy = st.size * fonts.metrics(st.font).em_scale * ass._ROW
+    vc500 = by["q500"]["vchars"]
+    xs = sorted({x for x, _, _ in vc500}, reverse=True)
+    assert len(xs) == 2  # 原文 2 列 + 译文空格分段 → 自动折为 2 列
+    cols = ["".join(ch for x, _, ch in sorted(vc500, key=lambda t: t[1]) if x == cx) for cx in xs]
+    assert cols == ["鲜血直流的赤足上", "黑土飞扬"]
+    ys0 = sorted(y for x, y, _ in vc500 if x == xs[0])
+    assert abs((ys0[1] - ys0[0]) - expected_dy) <= 1.5
+    assert (ys0[1] - ys0[0]) < st.size * 0.95  # 显著紧于旧版 size * 1.08 (64.8px)
+
+    # 2) 手动指定 style_override.max_rows 仍拥有最高优先级，不被原文列数强拆
+    assert len({x for x, _, _ in by["q500_manual"]["vchars"]}) == 1
+
+    # 3) 中短竖条配超长单行译文：适度放宽但不拉成通天单列，自动拆成 2 列
+    assert len({x for x, _, _ in by["q_long"]["vchars"]}) == 2
