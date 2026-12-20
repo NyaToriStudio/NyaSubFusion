@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "update-hud",
+  "description": "独立更新进度悬浮窗：允许拖动与调用 HUD 进度命令",
+  "windows": ["update-hud"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging"
+  ]
+}

@@ -6,16 +6,224 @@
 //! - 内核会监视本进程（--parent-pid），壳意外退出时内核也会自己退出。
 //! - 退出时先请求内核正常关闭，3 秒后还没退就强制结束。
 
+mod updater;
+#[cfg(target_os = "macos")]
+mod updater_macos;
+#[cfg(windows)]
+mod updater_windows;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tauri::{Manager, RunEvent, Url, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, Url, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_opener::OpenerExt;
+
+struct UpdateState {
+    busy: AtomicBool,
+    cancel: Arc<AtomicBool>,
+}
+
+struct BusyGuard<'a>(&'a AtomicBool);
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+fn hud_status(hud: tauri::State<'_, updater::HudLaunchArgs>) -> updater::HudStatus {
+    updater::read_hud_status(&hud.status_path, &hud.from, &hud.to)
+}
+
+#[tauri::command]
+fn hud_close(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
+fn update_get_prefs(app: tauri::AppHandle) -> Result<updater::UpdatePrefsView, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let prefs = updater::load_prefs(&dir);
+    let blocker = updater::install_blocker();
+    Ok(updater::UpdatePrefsView {
+        channel: prefs.effective_channel(),
+        auto_check: prefs.auto_check,
+        current: updater::CURRENT.to_string(),
+        can_install: blocker.is_none(),
+        blocker: blocker.unwrap_or_default(),
+    })
+}
+
+#[tauri::command]
+fn update_set_prefs(
+    app: tauri::AppHandle,
+    channel: Option<String>,
+    auto_check: Option<bool>,
+) -> Result<updater::UpdatePrefsView, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let mut prefs = updater::load_prefs(&dir);
+    if let Some(ch_str) = channel {
+        let ch = updater::UpdateChannel::parse(&ch_str)
+            .ok_or_else(|| format!("无效的更新通道：{ch_str}"))?;
+        prefs.channel = Some(ch);
+    }
+    if let Some(ac) = auto_check {
+        prefs.auto_check = ac;
+    }
+    updater::save_prefs(&dir, &prefs)?;
+    let blocker = updater::install_blocker();
+    Ok(updater::UpdatePrefsView {
+        channel: prefs.effective_channel(),
+        auto_check: prefs.auto_check,
+        current: updater::CURRENT.to_string(),
+        can_install: blocker.is_none(),
+        blocker: blocker.unwrap_or_default(),
+    })
+}
+
+#[tauri::command]
+async fn update_check(
+    app: tauri::AppHandle,
+    channel: Option<String>,
+) -> Result<updater::UpdateCheckResult, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let prefs = updater::load_prefs(&dir);
+    let effective = match channel {
+        Some(ref s) if !s.trim().is_empty() => {
+            updater::UpdateChannel::parse(s).ok_or_else(|| format!("无效的更新通道：{s}"))?
+        }
+        _ => prefs.effective_channel(),
+    };
+    updater::check(effective).await
+}
+
+#[tauri::command]
+fn update_running_jobs(app: tauri::AppHandle) -> usize {
+    core_running_count(&app)
+}
+
+#[tauri::command]
+fn update_cancel(state: tauri::State<'_, UpdateState>) {
+    state.cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+async fn update_install(
+    app: tauri::AppHandle,
+    version: String,
+    channel: Option<String>,
+    force: Option<bool>,
+) -> Result<(), String> {
+    let up_state = app.state::<UpdateState>();
+    if up_state.busy.swap(true, Ordering::SeqCst) {
+        return Err("已有更新正在下载或安装中".into());
+    }
+    let _guard = BusyGuard(&up_state.busy);
+    up_state.cancel.store(false, Ordering::SeqCst);
+    let cancel = up_state.cancel.clone();
+
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let prefs = updater::load_prefs(&dir);
+    let effective = match channel {
+        Some(ref s) if !s.trim().is_empty() => {
+            updater::UpdateChannel::parse(s).ok_or_else(|| format!("无效的更新通道：{s}"))?
+        }
+        _ => prefs.effective_channel(),
+    };
+
+    let emit_app = app.clone();
+    let (installer_path, target_ver) =
+        updater::download_verified(&version, effective, &cancel, move |ev| {
+            let _ = emit_app.emit("nyasub-update-progress", &ev);
+        })
+        .await?;
+
+    if !force.unwrap_or(false) {
+        let running = core_running_count(&app);
+        if running > 0 {
+            return Err(format!("BUSY:{running}"));
+        }
+    }
+
+    let _ = app.emit(
+        "nyasub-update-progress",
+        updater::UpdateProgressEvent {
+            phase: "installing".into(),
+            downloaded: 0,
+            total: None,
+            percent: 100,
+            message: "校验通过，正在启动无人值守更新程序…".into(),
+        },
+    );
+
+    updater::launch_installer(&installer_path, &target_ver)?;
+
+    // 允许主程序直接退出，避免再次弹出“确认退出”对话框
+    app.state::<Core>().allow_exit.store(true, Ordering::SeqCst);
+    let exit_handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        exit_handle.exit(0);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn update_open_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let repo = updater::effective_repo();
+    let expected_prefix = format!("https://github.com/{repo}/").to_ascii_lowercase();
+    if !url.to_ascii_lowercase().starts_with(&expected_prefix) {
+        return Err("仅允许打开 NyaSubFusion GitHub 发布页面".into());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("无法打开浏览器：{e}"))
+}
+
+fn run_update_hud(hud: updater::HudLaunchArgs, mut ctx: tauri::Context) {
+    // 跳过配置中的主窗口，避免闪烁大窗口
+    ctx.config_mut().app.windows.clear();
+
+    let app = tauri::Builder::default()
+        .manage(hud)
+        .invoke_handler(tauri::generate_handler![hud_status, hud_close])
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let _ = tauri::WebviewWindowBuilder::new(
+                app,
+                "update-hud",
+                tauri::WebviewUrl::App("update-hud.html".into()),
+            )
+            .title("正在更新 NyaSubFusion")
+            .inner_size(404.0, 146.0)
+            .resizable(false)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .center()
+            .visible(true)
+            .shadow(true)
+            .build()?;
+
+            Ok(())
+        })
+        .build(ctx)
+        .expect("启动 NyaSubFusion 更新进度窗失败");
+
+    app.run(|_app, event| {
+        if let RunEvent::Exit = event {
+            updater::cleanup_hud_self();
+        }
+    });
+}
 
 #[cfg(unix)]
 extern "C" {
@@ -306,6 +514,21 @@ fn stop_core(app: &tauri::AppHandle) {
 }
 
 pub fn run() {
+    // 优先处理独立更新器 / 版本探针 CLI 参数（命中后直接退出，不初始化 GUI）
+    updater::maybe_handle_cli();
+
+    // 独立悬浮更新进度窗（脱离主应用包运行，在主应用退出与重启期间持续显示进度）
+    let ctx = tauri::generate_context!();
+    if let Some(hud) = updater::parse_hud_args() {
+        run_update_hud(hud, ctx);
+        return;
+    }
+
+    // 正在执行无人值守替换时，避免用户误点图标与更新器争抢单实例锁或文件句柄
+    if updater::is_update_in_progress() {
+        return;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             // 已经开着：把窗口拉到前面
@@ -323,6 +546,19 @@ pub fn run() {
             allow_exit: AtomicBool::new(false),
             confirming_exit: AtomicBool::new(false),
         })
+        .manage(UpdateState {
+            busy: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
+        .invoke_handler(tauri::generate_handler![
+            update_get_prefs,
+            update_set_prefs,
+            update_check,
+            update_running_jobs,
+            update_cancel,
+            update_install,
+            update_open_url,
+        ])
         .setup(|app| {
             start_core(app.handle().clone());
             Ok(())
@@ -334,7 +570,7 @@ pub fn run() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(ctx)
         .expect("启动 NyaSubFusion 失败")
         .run(|app, event| match event {
             RunEvent::ExitRequested { api, .. } => {

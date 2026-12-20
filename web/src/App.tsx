@@ -10,6 +10,7 @@ import { SeriesPage, type SeriesTab } from "./pages/Series";
 import { SettingsPage } from "./pages/Settings";
 import { useUndoKeys } from "./doc";
 import { useStore } from "./store";
+import { initAutoUpdateCheck, useAppUpdate } from "./updater";
 import { STAGE_LBL } from "./util";
 
 // 左栏只放应用级的：库 · 任务 · 设置。打开一集以后，这一集的工作在页内标签里切换（处理 · 审校 · 输出 · 资料）。
@@ -34,7 +35,9 @@ function initial(): [View, EpTab] {
 
 export default function App() {
   const s = useStore();
+  const up = useAppUpdate();
   useUndoKeys(s.toast);
+  useEffect(() => { initAutoUpdateCheck(); }, []);
   useEffect(() => { document.title = s.appVersion ? `NyaSubFusion v${s.appVersion}` : "NyaSubFusion"; }, [s.appVersion]);
   const [view, setView] = useState<View>(() => initial()[0]);
   const [tab, setTab] = useState<EpTab>(() => initial()[1]);
@@ -88,6 +91,22 @@ export default function App() {
           ) : null}
         </div>
         <div className="sp" />
+        {up.result?.latest && (
+          <>
+            <span
+              className="chip acc"
+              style={{ cursor: "pointer" }}
+              title={`发现新版本 v${up.result.latest}，点击前往「设置 → 软件更新」`}
+              onClick={() => {
+                setView("settings");
+                window.setTimeout(() => document.getElementById("app-update-card")?.scrollIntoView({ behavior: "smooth", block: "center" }), 60);
+              }}
+            >
+              ↑ 新版本 v{up.result.latest}
+            </span>
+            <span className="top-sep" />
+          </>
+        )}
         {s.running && (
           <>
             <span className="chip acc" style={{ cursor: "pointer" }} title="点击查看当前运行进度" onClick={() => setView("ep")}>● {runText}</span>
@@ -103,8 +122,9 @@ export default function App() {
           </button>
         ))}
         <div className="sp" />
-        <button className={view === "settings" ? "on" : ""} onClick={() => setView("settings")}>
+        <button className={view === "settings" ? "on" : ""} onClick={() => setView("settings")} style={{ position: "relative" }}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">{SETTINGS_ICON}</svg>设置
+          {up.result?.latest && <span className="nav-dot" title={`有新版本 v${up.result.latest}`} />}
         </button>
       </nav>
       <main className={`main${view === "ep" ? " ep-main" : ""}`}>

@@ -4,6 +4,7 @@ import { api, isCancelledError } from "../api";
 import { GpuComponents } from "../components/GpuComponents";
 import { LocalModels } from "../components/LocalModels";
 import { ModelPicker } from "../components/ModelPicker";
+import { UpdateCard } from "../components/UpdateCard";
 import { useStore } from "../store";
 import type { Cfg, EndpointSummary, ModelOption, PresetInfo, Provider, ProviderKind, Settings, Style } from "../types";
 import { deepGet, setIn } from "../util";
@@ -386,6 +387,8 @@ export function SettingsPage({ onEditPreset }: { onEditPreset: (id: string) => v
       </div>
       <div className="gap" />
       <UiCard />
+      <div className="gap" />
+      <UpdateCard />
       <div className="gap" />
       <div className="card">
         <h3>下载</h3>

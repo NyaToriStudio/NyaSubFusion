@@ -247,8 +247,41 @@ export interface ComponentStatus {
 
 // 桌面壳（Tauri）注入的全局对象；在浏览器里运行时不存在
 export interface TauriGlobal {
+  core?: { invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
   dialog: { open: (o: { multiple?: boolean; directory?: boolean; filters?: { name: string; extensions: string[] }[] }) => Promise<string | string[] | null> };
-  event: { listen: (name: string, cb: (e: { payload: { paths?: string[] } }) => void) => Promise<() => void> };
+  event: { listen: <T = { paths?: string[] }>(name: string, cb: (e: { payload: T }) => void) => Promise<() => void> };
+}
+
+export type UpdateChannel = "stable" | "beta";
+
+export interface UpdatePrefsView {
+  channel: UpdateChannel;
+  autoCheck: boolean;
+  current: string;
+  canInstall: boolean;
+  blocker: string;
+}
+
+export interface UpdateCheckResult {
+  current: string;
+  latest: string | null;
+  notes: string;
+  publishedAt: string;
+  url: string;
+  canInstall: boolean;
+  reason: string;
+  channel: UpdateChannel;
+  assetName: string;
+  assetSize: number;
+  isPrerelease: boolean;
+}
+
+export interface UpdateProgressEvent {
+  phase: "checking" | "downloading" | "verifying" | "installing" | string;
+  downloaded: number;
+  total: number | null;
+  percent: number;
+  message: string;
 }
 
 export interface Term {

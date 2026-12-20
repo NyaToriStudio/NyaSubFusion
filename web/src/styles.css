@@ -704,3 +704,8 @@ table.tb { width: 100%; border-collapse: collapse }
 .sdiff-box-orig { margin-top: 4px; color: var(--tx); font-size: 12.5px; word-break: break-word; opacity: 0.92 }
 .sdiff-box-reason { margin-top: 3px; color: var(--tx); font-size: 11.5px; opacity: 0.8 }
 .sdiff-box-refs { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px; align-items: center }
+
+/* 软件更新 */
+.upd-box { margin-top: 10px; padding: 10px 12px; border-radius: 7px; background: var(--bg2); border: 1px solid var(--line2) }
+.upd-notes { margin: 8px 0 0; padding: 8px 10px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); max-height: 220px; overflow: auto; font: 12px/1.55 var(--ui); color: var(--tx2); white-space: pre-wrap; word-break: break-word }
+.nav-dot { position: absolute; right: 12px; top: 8px; width: 7px; height: 7px; border-radius: 50%; background: var(--acc); box-shadow: 0 0 0 2px var(--bg2) }

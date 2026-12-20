@@ -39,6 +39,7 @@
       "webviewInstallMode": { "type": "downloadBootstrapper" },
       "nsis": {
         "installMode": "currentUser",
+        "template": "windows/installer.nsi",
         "languages": ["SimpChinese", "English"],
         "displayLanguageSelector": false,
         "compression": "lzma"
