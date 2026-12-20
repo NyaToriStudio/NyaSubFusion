@@ -502,6 +502,7 @@ def test_avoid_zone_shifts_bottom_subtitle_and_keeps_inner_info_label():
     """手动避让区（如右下角地图图例）：底部旁白自动向左微挪让开地图（不顶飞到画面上方），
     地图内部自带的说明标签（八甲田山）仍留在原字旁不被外层避让区踢走。"""
     cfg = config.Config()
+    cfg.render.styles["sub"].size = 55.0  # 与实际双语字幕一致，跨平台字体度量下均明确侵入右下角地图
     prof = cfg.render.profiles[0]
     cues = [
         {"id": "q47", "start": 252.0, "end": 266.7, "type": "info", "onscreen": True, "sources": ["o37"],
