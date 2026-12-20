@@ -110,10 +110,10 @@ def _info_spot(it, vertical, w, h, px, py, boxes):
     x0, y0, x1, y1 = it["rect"]
     first = info_pos(it["rect"], vertical, px, py)
     if vertical:
-        # 竖排译文比原竖条矮时，在原竖条高度范围内垂直居中（视觉更对齐）；
-        # 一样高或手动拉高（max_rows）超出原竖条底边时，顺势上移对齐画布底边安全区，避免因底部越界被迫飞到画面顶部正中
+        # 围绕原竖条中心垂直对称居中（无论译文略矮还是略高于原竖条，视觉中心均与原竖条对齐），
+        # 超出上下画布安全区时再顺势回退钳制，避免底部越界被迫飞到画面顶部正中
         ref_y0, ref_h = y0 * py, (y1 - y0) * py
-        by = int(max(12.0, min(py - h - 12.0, ref_y0 + max(0.0, (ref_h - h) / 2))))
+        by = int(max(12.0, min(py - h - 12.0, ref_y0 + (ref_h - h) / 2)))
         # 方向一致性优先（与横排规则对称）：贴边竖排（外侧空余 <= 18%）统一优先放里侧，避免同组 1 列/2 列左右来回跳；
         # 偏中竖排（外侧空余 > 18%）统一优先放外侧（避开画面中间人物）；默认侧撞到其他框时再退选另一侧。
         left_c = (9, int(x0 * px) - 10, by)
@@ -293,17 +293,27 @@ def vertical_columns(text, max_rows):
 
 def _vertical(it, size, px, py, aspect=16 / 9):
     """竖排译文的列和大小：支持单条 style_override.max_rows 手动指定单列最大字数；
-    否则贴着竖条时一列最多和原来的竖条一样高（至少 3 个字），再否则按画面高度算。返回 (列, 宽, 高)。"""
+    否则按字号与画布安全高度动态放宽单列容量（兼顾原竖条高度与不同字体/字号/语言）：
+    - 竖排台词 / 歌词（telop_bound 或非 near 说明牌）：允许自由伸展至画布舒适高度（约 80% 屏高），尽量保留原列数不腰斩词句；
+    - 竖排说明牌（placement == "near"）：在原竖条高度基础上温和放宽（至少 +3 字、且保底到适中列高），避免短牌被拆碎或长说明拉成通天柱。
+    返回 (列, 宽, 高)。"""
     ov = it.get("style_override") if isinstance(it.get("style_override"), dict) else {}
+    step = max(1.0, size * _ROW)
+    canvas_rows = max(3, int((py - 40) / step))
+    safe_rows = max(3, min(canvas_rows, int((py * 0.80) / step)))
     manual_rows = ov.get("max_rows")
     if isinstance(manual_rows, (int, float)) and int(manual_rows) >= 1:
-        rows = min(int(manual_rows), max(3, int((py - 24) / (size * _ROW))))
+        rows = min(int(manual_rows), max(3, int((py - 24) / step)))
     else:
         ref = it.get("rect") or it.get("near")
         if ref and is_vertical(ref, aspect):
-            rows = max(3, min(round((ref[3] - ref[1]) * py / (size * _ROW)), int((py - 40) / (size * _ROW))))
+            ref_rows = max(3, round((ref[3] - ref[1]) * py / step))
+            if it.get("placement") == "near" and not it.get("telop_bound"):
+                rows = min(canvas_rows, ref_rows)
+            else:
+                rows = min(canvas_rows, max(ref_rows, safe_rows))
         else:
-            rows = max(3, int((py * 0.72) / (size * _ROW)))
+            rows = max(3, int((py * 0.72) / step))
     text = it.get("text") or "\n".join("\n".join(plain(l) for l in lines) for _, _, lines in it["layers"])
     cols = vertical_columns(text, rows)
     return cols, len(cols) * size * _COL, max((len(c) for c in cols), default=0) * size * _ROW
@@ -403,8 +413,11 @@ def slide_x(item, boxes, base, w, height, px, py):
 
 
 def _dock_stack(an, w, h, px, py, boxes, item, margin_h=46, margin_v=46):
-    """九宫格停靠定位 + 同停靠区时间重叠时自动纵向顺延叠放（顶部/中部往下叠，底部往上叠）。"""
+    """九宫格停靠定位 + 同停靠区时间重叠时自动纵向顺延叠放（顶部/中部往下叠，底部往上叠）。
+    遇到高瘦/竖排画面字（tall=True）时，避免把顶部/底部停靠字幕整块踢飞到画面另一端：
+    先尝试沿画面内侧横向避让，放不下时跳过该 tall 障碍不再纵向越界顺延。"""
     x, y, bx0, by0 = _dock_pos(an, w, h, px, py, margin_h=margin_h, margin_v=margin_v)
+    col = (an - 1) % 3
     for _ in range(6):
         hits = [
             b for b in boxes
@@ -414,14 +427,32 @@ def _dock_stack(an, w, h, px, py, boxes, item, margin_h=46, margin_v=46):
         ]
         if not hits:
             break
+        tall_hits = [b for b in hits if b.get("tall")]
+        normal_hits = [b for b in hits if not b.get("tall")]
+        if tall_hits and not normal_hits:
+            # 仅撞到竖排/高瘦侧边硬字幕：顶/底左停靠尝试右移避开，顶/底右停靠尝试左移避开，绝不纵向跨屏踢飞
+            if col == 0:
+                nbx0 = max(b["x1"] for b in tall_hits) + 12
+                if nbx0 + w <= px - 8 and nbx0 > bx0 + 0.5:
+                    bx0, x = nbx0, nbx0
+                    continue
+            elif col == 2:
+                nbx0 = min(b["x0"] for b in tall_hits) - 12 - w
+                if nbx0 >= 8 and nbx0 < bx0 - 0.5:
+                    bx0, x = nbx0, nbx0 + w
+                    continue
+            break
+        use_hits = normal_hits or hits
         if an <= 3:
-            nby0 = max(8.0, min(b["top"] for b in hits) - 10 - h)
+            nby0 = max(8.0, min(b["top"] for b in use_hits) - 10 - h)
             if abs(nby0 - by0) < 0.5:
                 break
             by0 = nby0
             y = by0 + h
         else:
-            nby0 = min(py - h - 8.0, max(b["bottom"] for b in hits) + 10)
+            nby0 = min(py - h - 8.0, max(b["bottom"] for b in use_hits) + 10)
+            if an >= 7 and nby0 > py * 0.45 and tall_hits:
+                break
             if abs(nby0 - by0) < 0.5:
                 break
             by0 = nby0
@@ -493,8 +524,26 @@ def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_tel
     x0, y0, x1, y1 = ref_rect
     rx0, ry0, rx1, ry1 = x0 * px, y0 * py, x1 * px, y1 * py
     rcx, rcy = (rx0 + rx1) / 2, (ry0 + ry1) / 2
-    # 手动避让区（如角落地图）内自带的说明标签（如地图里的「八甲田山」）仍贴在原字旁，不被外层地图避让区踢走
-    boxes = [b for b in boxes if not (b.get("zone") and b["x0"] <= rcx <= b["x1"] and b["top"] <= rcy <= b["bottom"])]
+    # 1) 手动避让区（如角落地图）内自带的说明标签仍贴在原字旁，不被外层地图避让区踢走；
+    # 2) 与当前 ref_rect 同位置的上一句/下一句硬字幕淡出/淡入短尾影（<=0.5s，且自身是原画面硬字幕而非已排中文字幕）
+    #    不应把整条 5~7 秒的译文平推出一大截空隙。
+    def _is_fading_same_spot_hardsub(b):
+        if b.get("zone") or b.get("min_ov", _HARDSUB_OVERLAP_TH) < _HARDSUB_OVERLAP_TH:
+            return False
+        if not (b["x1"] > rx0 and b["x0"] < rx1 and b["bottom"] > ry0 and b["top"] < ry1):
+            return False
+        ov = min(it["end"], b["end"]) - max(it["start"], b["start"])
+        if not (0 < ov <= 0.5):
+            return False
+        return (b["start"] < it["start"] - 0.3 and b["end"] < it["end"] - 0.3) or (
+            b["start"] > it["start"] + 0.3 and b["end"] > it["end"] + 0.3
+        )
+
+    boxes = [
+        b for b in boxes
+        if not (b.get("zone") and b["x0"] <= rcx <= b["x1"] and b["top"] <= rcy <= b["bottom"])
+        and not _is_fading_same_spot_hardsub(b)
+    ]
     if vertical:
         an, x, y, bx0, by0 = _info_spot(dict(it, rect=ref_rect), True, w, h, px, py, boxes)
         bx0, by0 = _clamp_box(bx0, by0, w, h, px, py)
@@ -626,19 +675,20 @@ def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_tel
     return an, int(round(x)), int(round(y)), bx0, by0
 
 
-def _slot_bottom(it, w, h, px, py, boxes, base=46, rows=None):
+def _slot_bottom(it, w, h, px, py, boxes, base=46, rows=None, allow_shift_x=True, prefer_side=0):
     """2D 自由槽位排布（纯声道底部台词）：
     A. 默认底边 (mv=base)
     B. 障碍物下方空槽（微沉贴底 mv in [12..base]，充分利用画面字下方空位而不是盲目翻越）
-    C. 底部同高度左右微挪（|dx| <= 0.24*px）
+    C. 底部同高度左右微挪（|dx| <= 0.24*px；大跨度侧移成本高于温和居中上抬，但低于多句并发堆塔，
+       既防止单句/顺序句随意飞角落，又保留 3~4 句并发时向左右展开不叠高塔的能力）
     D. 障碍物之间或离底边最近的上方空槽（可搭配轻微左右微挪）
-    返回 (an, x_or_None, y_or_None, mv, bx0, by0)。"""
+    返回 (an, x_or_None, y_or_None, mv, bx0, by0, used_fallback)。"""
     cx0 = px / 2
     bx0_def = cx0 - w / 2
     by0_def = py - base - h
     col_a = _col_align(2, it.get("text_align"))
     if not _hits_rows(boxes, it, rows, bx0_def, by0_def, w, h, col_align=col_a, pad_x=16, pad_y=0):
-        return 2, None, None, base, bx0_def, by0_def
+        return 2, None, None, base, bx0_def, by0_def, False
 
     cands = []
 
@@ -652,6 +702,16 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46, rows=None):
         y = int(round(by0 + h)) if explicit_x else None
         cands.append((cost, 2, x, y, mv, bx0, by0))
         return True
+
+    def _side_cost(dx, cx_cand, hit_list, mv_try, lift=0.0, mid_pen=0.0):
+        has_tall = any(b.get("tall") for b in hit_list)
+        if not has_tall and dx > px * 0.14:
+            base_c = 35.0 + dx * 0.65
+        else:
+            base_c = 25.0 + dx * 0.35
+        side = -1 if cx_cand < cx0 else 1
+        side_bonus = -20.0 if (prefer_side and side == prefer_side) else (20.0 if prefer_side else 0.0)
+        return base_c + side_bonus + lift * 1.0 + max(0.0, base - mv_try) * 0.6 + mid_pen
 
     conc = [b for b in boxes if _overlaps_t(it, b)]
 
@@ -668,19 +728,21 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46, rows=None):
                     break
 
     # C. 底部左右微挪
-    for mv_try in (base, 20):
-        by0_try = py - mv_try - h
-        band_hits = [b for b in conc if b["bottom"] > by0_try and b["top"] < by0_try + h]
-        if not band_hits:
-            try_slot(bx0_def, by0_try, cost=(base - mv_try) * 0.6, explicit_x=False)
-            continue
-        center_hits = [b for b in band_hits if b["x1"] > bx0_def - 16 and b["x0"] < bx0_def + w + 16]
-        if center_hits:
-            for cx_cand in (min(b["x0"] for b in center_hits) - 20 - w / 2,
-                            max(b["x1"] for b in center_hits) + 20 + w / 2):
-                dx = abs(cx_cand - cx0)
-                if dx <= px * 0.24:
-                    try_slot(cx_cand - w / 2, by0_try, cost=25 + dx * 0.35 + (base - mv_try) * 0.6, explicit_x=True)
+    if allow_shift_x:
+        for mv_try in (base, 20):
+            by0_try = py - mv_try - h
+            band_hits = [b for b in conc if b["bottom"] > by0_try and b["top"] < by0_try + h]
+            if not band_hits:
+                try_slot(bx0_def, by0_try, cost=(base - mv_try) * 0.6, explicit_x=False)
+                continue
+            center_hits = [b for b in band_hits if b["x1"] > bx0_def - 16 and b["x0"] < bx0_def + w + 16]
+            if center_hits:
+                for cx_cand in (min(b["x0"] for b in center_hits) - 20 - w / 2,
+                                max(b["x1"] for b in center_hits) + 20 + w / 2):
+                    dx = abs(cx_cand - cx0)
+                    if dx <= px * 0.24:
+                        try_slot(cx_cand - w / 2, by0_try,
+                                 cost=_side_cost(dx, cx_cand, center_hits, mv_try), explicit_x=True)
 
     # D. 障碍物之间 / 离底边最近的上方空槽（跳过高瘦/竖排障碍物，不为了侧边竖条把台词踢上天）
     non_tall = [b for b in conc if not b.get("tall")]
@@ -693,21 +755,118 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46, rows=None):
         mid_pen = 180 if by0_try < py * 0.45 else (60 if by0_try < py * 0.60 else 0)
         if try_slot(bx0_def, by0_try, cost=40 + lift * 1.0 + mid_pen, explicit_x=False):
             continue
-        hs = [b for b in conc if b["bottom"] > by0_try and b["top"] < by0_try + h
-              and b["x1"] > bx0_def - 16 and b["x0"] < bx0_def + w + 16]
-        if hs:
-            for cx_cand in (min(b["x0"] for b in hs) - 20 - w / 2,
-                            max(b["x1"] for b in hs) + 20 + w / 2):
-                dx = abs(cx_cand - cx0)
-                if dx <= px * 0.22:
-                    try_slot(cx_cand - w / 2, by0_try, cost=55 + lift * 1.0 + dx * 0.35 + mid_pen, explicit_x=True)
+        if allow_shift_x:
+            hs = [b for b in conc if b["bottom"] > by0_try and b["top"] < by0_try + h
+                  and b["x1"] > bx0_def - 16 and b["x0"] < bx0_def + w + 16]
+            if hs:
+                for cx_cand in (min(b["x0"] for b in hs) - 20 - w / 2,
+                                max(b["x1"] for b in hs) + 20 + w / 2):
+                    dx = abs(cx_cand - cx0)
+                    if dx <= px * 0.22:
+                        try_slot(cx_cand - w / 2, by0_try,
+                                 cost=20 + _side_cost(dx, cx_cand, hs, mv_try, lift=lift, mid_pen=mid_pen),
+                                 explicit_x=True)
 
     if cands:
         cands.sort(key=lambda c: c[0])
         _, an, x, y, mv, bx0, by0 = cands[0]
-        return an, x, y, mv, bx0, by0
+        return an, x, y, mv, bx0, by0, False
     # 满屏无任何空槽时（例如从底滚到顶的全屏演职员表）：回退至默认底边，避免乱跳或撞顶边
-    return 2, None, None, base, bx0_def, by0_def
+    return 2, None, None, base, bx0_def, by0_def, True
+
+
+def _place_bottom_queue(queue, px, py, boxes, margin_v, placed):
+    """批量排布纯声道底部台词，引入顺序序列一致性：
+    - 真正同时出现的并发台词（如 2~4 人同时说话）各自自由 2D 排布（左右展开防堆高塔）；
+    - 避让同一批静态画面障碍的顺序连续句（特别是同一条字幕拆出的多屏、或间隔 <=1.5s 的前后两句），
+      若逐条独立排布会导致“忽侧忽上”或“忽左忽右”跳动，优先统一居中上抬（在舒适高度内），否则统一保持同侧。"""
+    if not queue:
+        return
+
+    def _emit(entry, res):
+        it, kind, placement, ass_layer, rows, ruby, w, h = entry
+        an_b, x_b, y_b, mv, bx0, by0, _ = res
+        if x_b is not None:
+            an_b, x_b, y_b = _apply_text_align(an_b, x_b, y_b, bx0, w, it.get("text_align"))
+            placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
+                           "margin_v": mv, "rows": rows, "ruby": ruby, "an": an_b, "x": x_b, "y": y_b})
+        elif it.get("text_align") and it.get("text_align") != "center":
+            an_b, x_b, y_b = _apply_text_align(2, px / 2, py - mv, px / 2 - w / 2, w, it.get("text_align"))
+            placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
+                           "margin_v": mv, "rows": rows, "ruby": ruby, "an": an_b, "x": x_b, "y": y_b})
+        else:
+            placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
+                           "margin_v": mv, "rows": rows, "ruby": ruby})
+        boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
+
+    def _def_obs(entry):
+        it, _, _, _, rows, _, w, h = entry
+        col_a = _col_align(2, it.get("text_align"))
+        return {id(b) for b in _hits_rows(boxes, it, rows, px / 2 - w / 2, py - margin_v - h, w, h,
+                                          col_align=col_a, pad_x=16, pad_y=0)}
+
+    # 预判每条底部台词是否与其他底部台词并发（时间重叠 > 0.05s）
+    n = len(queue)
+    is_conc = [False] * n
+    for i in range(n):
+        ti = queue[i][0]
+        for j in range(i + 1, n):
+            tj = queue[j][0]
+            if tj["start"] >= ti["end"] - 0.05:
+                break
+            is_conc[i] = is_conc[j] = True
+
+    def_hits = [_def_obs(e) for e in queue]
+    i = 0
+    while i < n:
+        if is_conc[i] or not def_hits[i]:
+            e = queue[i]
+            res = _slot_bottom(e[0], e[6], e[7], px, py, boxes, base=margin_v, rows=e[4])
+            _emit(e, res)
+            i += 1
+            continue
+        # 收集避让同一静态障碍的顺序非并发链（相邻间隔 <= 1.5s 或同一 cue 拆出的多屏）
+        j = i + 1
+        while j < n and not is_conc[j] and def_hits[j]:
+            prev_it, cur_it = queue[j - 1][0], queue[j][0]
+            gap = cur_it["start"] - prev_it["end"]
+            same_cue = bool(prev_it.get("cue") and prev_it.get("cue") == cur_it.get("cue"))
+            if (gap <= 1.5 or same_cue) and (def_hits[j - 1] & def_hits[j]):
+                j += 1
+            else:
+                break
+        chain = queue[i:j]
+        i = j
+        if len(chain) == 1:
+            e = chain[0]
+            res = _slot_bottom(e[0], e[6], e[7], px, py, boxes, base=margin_v, rows=e[4])
+            _emit(e, res)
+            continue
+
+        # 独立求解该顺序链，检查是否出现“忽侧忽上”或“左右来回跳”
+        indep = [_slot_bottom(e[0], e[6], e[7], px, py, boxes, base=margin_v, rows=e[4]) for e in chain]
+        modes = [0 if r[1] is None else (-1 if r[1] < px / 2 else 1) for r in indep]
+        chosen = indep
+        if len(set(modes)) > 1:
+            # 1) 优先尝试整链统一居中上抬（每条均无回退碰撞且不侵入中屏人脸带 by0 >= 0.45*py）
+            centered = [_slot_bottom(e[0], e[6], e[7], px, py, boxes, base=margin_v, rows=e[4], allow_shift_x=False)
+                        for e in chain]
+            if all((not r[6]) and r[5] >= py * 0.45 for r in centered):
+                chosen = centered
+            else:
+                # 2) 无法统一居中上抬时（例如高框/角落地图），尝试统一保持同一侧，避免左右来回跳
+                side_opts = []
+                for side in (-1, 1):
+                    cand = [_slot_bottom(e[0], e[6], e[7], px, py, boxes, base=margin_v, rows=e[4], prefer_side=side)
+                            for e in chain]
+                    c_modes = [0 if r[1] is None else (-1 if r[1] < px / 2 else 1) for r in cand]
+                    if all(not r[6] for r in cand) and len(set(c_modes)) < len(set(modes)):
+                        side_opts.append((len(set(c_modes)), sum(abs((r[1] or px / 2) - px / 2) for r in cand), cand))
+                if side_opts:
+                    side_opts.sort(key=lambda x: (x[0], x[1]))
+                    chosen = side_opts[0][2]
+        for e, res in zip(chain, chosen):
+            _emit(e, res)
 
 
 _STYLE_OV_KEYS = ("size_scale", "color", "outline", "shadow", "box", "box_color", "box_opacity", "font")
@@ -806,6 +965,7 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
         return (rank, it["start"])
 
     placed = []
+    bottom_queue = []
     for it in sorted(items, key=_order_key):
         placement = it.get("placement") or ("near" if it.get("kind") == "info" else "bottom")
         ass_layer = it.get("ass_layer", 1 if placement == "near" else 0)
@@ -837,7 +997,8 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
                 mv = avoid_margin(it, boxes, margin_v, px / 2 - w / 2, px / 2 + w / 2, h, py)
                 bx0, by0 = _clamp_box((px - w) / 2, py - mv - h, w, h, px, py)
             if profile.avoid_hardsub or placement != "near":
-                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
+                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h,
+                                  tall=(h > py * 0.35 and w < px * 0.35), min_ov=_SUB_OVERLAP_TH))
             valign = it.get("text_align") or "start"
             placed.append({
                 "kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
@@ -863,7 +1024,8 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
                            "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
             if profile.avoid_hardsub or placement != "near":
-                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
+                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h,
+                                  tall=(h > py * 0.35 and w < px * 0.35), min_ov=_SUB_OVERLAP_TH))
             continue
 
         if it.get("align"):  # 九宫格停靠（来自版式 placement="dock" 或单条手动指定），同停靠区重叠自动顺延叠放
@@ -873,7 +1035,8 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
                            "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
             if profile.avoid_hardsub or placement != "near":
-                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
+                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h,
+                                  tall=(h > py * 0.35 and w < px * 0.35), min_ov=_SUB_OVERLAP_TH))
             continue
 
         if ref_rect:  # 画面附着层：贴着原画面字框（info 说明或自动/手动绑定的 telop 硬字幕台词）
@@ -885,7 +1048,8 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
             placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
                            "margin_v": round(py - (by0 + h)), "rows": rows, "ruby": ruby, "an": an, "x": x, "y": y})
             if profile.avoid_hardsub or placement != "near":
-                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
+                boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h,
+                                  tall=(h > py * 0.35 and w < px * 0.35), min_ov=_SUB_OVERLAP_TH))
             continue
 
         if placement == "near":  # near 版式但没有画面框：退回到画面顶部正中（支持多条叠加）
@@ -897,20 +1061,9 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
                 boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
             continue
 
-        # 纯声道底部台词：2D 自由槽位排布（默认底边 → 障碍物下方微沉 → 左右微挪 → 空闲缝隙/上方 → 顶边兜底）
-        an_b, x_b, y_b, mv, bx0, by0 = _slot_bottom(it, w, h, px, py, boxes, base=margin_v, rows=rows)
-        if x_b is not None:
-            an_b, x_b, y_b = _apply_text_align(an_b, x_b, y_b, bx0, w, it.get("text_align"))
-            placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
-                           "margin_v": mv, "rows": rows, "ruby": ruby, "an": an_b, "x": x_b, "y": y_b})
-        elif it.get("text_align") and it.get("text_align") != "center":
-            an_b, x_b, y_b = _apply_text_align(2, px / 2, py - mv, px / 2 - w / 2, w, it.get("text_align"))
-            placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
-                           "margin_v": mv, "rows": rows, "ruby": ruby, "an": an_b, "x": x_b, "y": y_b})
-        else:
-            placed.append({"kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
-                           "margin_v": mv, "rows": rows, "ruby": ruby})
-        boxes.append(_box(it["start"], it["end"], bx0, bx0 + w, by0, by0 + h, min_ov=_SUB_OVERLAP_TH))
+        # 纯声道底部台词：汇入底部队列统一做顺序一致性 + 2D 自由槽位排布
+        bottom_queue.append((it, kind, placement, ass_layer, rows, ruby, w, h))
+    _place_bottom_queue(bottom_queue, px, py, boxes, margin_v, placed)
     return px, py, used, placed
 
 

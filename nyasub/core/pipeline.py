@@ -1942,6 +1942,11 @@ class Run:
                 styled = self.proj.media(f"embedded_sub_{src[1]['sub_index']}_styled.{_slug(font)}.ass")
                 if not styled.exists():
                     media.extract_arib_styled(str(self.proj.video), src[1], str(styled), font)
+                elif self.proj.video.exists():
+                    from ..sources import arib_drcs
+
+                    arib_drcs.patch_ass_drcs(str(self.proj.video), src[1], str(styled),
+                                             skip_offset=src[1].get("skip_offset") or 0.0)
                 n = broadcast.shift_ass(str(styled), str(out), offset)
         except Exception as e:  # 不影响别的输出
             log(f"广播字幕原样没有输出：{e}")

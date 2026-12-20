@@ -179,6 +179,44 @@ def _trim_sequential_speech(bottom, fixed):
             break
 
 
+def _fixed_track_region(it):
+    """固定层（dock / 竖排 / 绑定画面字）在画布上的粗略占用区，用于判定两条顺序字幕是否占据同一位置。"""
+    if it.get("near"):
+        return it["near"]
+    if it.get("pos"):
+        px_n, py_n = it["pos"]
+        return [max(0.0, px_n - 0.16), max(0.0, py_n - 0.16), min(1.0, px_n + 0.16), min(1.0, py_n + 0.16)]
+    return None
+
+
+def _trim_sequential_fixed(fixed):
+    """修剪固定层顺序流（如连续歌词 dock align=7、同侧竖排/绑定画面字序列）首尾 <=0.8s 的淡出尾影重叠。
+    只作用于 kind != 'info'（不碰说明牌/人名条），且仅当两条属于同一停靠位或同一画面重叠区域、
+    后句起止明显晚于前句、前句非 manual_end 时修剪，不误伤真正长时间并发的双轨歌词或双人对话。"""
+    seq = [it for it in fixed if it.get("kind") != "info"]
+    seq.sort(key=lambda x: (x["start"], x["end"]))
+    for i, a in enumerate(seq):
+        if a.get("manual_end"):
+            continue
+        ra = _fixed_track_region(a)
+        a_dock = a.get("align") if (a.get("align") is not None and not a.get("near") and not a.get("pos")) else None
+        for b in seq[i + 1:]:
+            if b["start"] >= a["end"]:
+                break
+            ov_t = min(a["end"], b["end"]) - max(a["start"], b["start"])
+            if not (0 < ov_t <= 0.8 and b["start"] > a["start"] + 0.3 and b["end"] > a["end"] + 0.3):
+                continue
+            rb = _fixed_track_region(b)
+            b_dock = b.get("align") if (b.get("align") is not None and not b.get("near") and not b.get("pos")) else None
+            same_dock = a_dock is not None and a_dock == b_dock
+            same_region = ra is not None and rb is not None and _rects_overlap(ra, rb)
+            same_song = a.get("type") == "song" and b.get("type") == "song"
+            if not (same_dock or same_region or same_song):
+                continue
+            a["end"] = b["start"]
+            break
+
+
 def build(cues, profile, cfg, src_code, tokens=None, ocr_rects=None):
     """tokens：{cue_id: {"orig": 注音词, "tr": {语言: 注音词}}}，来自 annotate 步骤；没有就不注音。
     ocr_rects：{oid: {"start", "end", "rect", ...}}，传入时为 onscreen 台词自动绑定对应画面字框。"""
@@ -198,6 +236,7 @@ def build(cues, profile, cfg, src_code, tokens=None, ocr_rects=None):
     fixed = [m for m in all_items if is_fixed(m)]
     bottom = _resolve_overlaps([m for m in all_items if not is_fixed(m)], merge=profile.simultaneous == "merge")
     _trim_sequential_speech(bottom, fixed)
+    _trim_sequential_fixed(fixed)
     speech_blockers = [
         m for m in fixed
         if (reg := _fixed_speech_region(m)) is not None and _rects_overlap(_BOTTOM_SPEECH_BAND, reg)

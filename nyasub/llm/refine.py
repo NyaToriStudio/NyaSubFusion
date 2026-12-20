@@ -250,10 +250,13 @@ def box_at(e, t):
 # ---------------- 整帧复核 ----------------
 
 
+_MOMENT_EDGE_PAD = 0.30  # 换句交界处的淡入/淡出安全垫：避免在上一句刚消失或下一句刚显现的过渡帧上共用整帧
+
+
 def _moment_clear(e, b, m, todo):
-    """时刻 m 同一位置不能还叠着另一条字（换句交界处的那零点几秒）：共用那一帧会读到上一句的字。"""
+    """时刻 m 同一位置不能还叠着另一条字（含换句交界处 ±0.30s 过渡带）：共用临界帧容易读到上一句的淡出残影。"""
     for o in todo:
-        if o is e or not (o["start"] <= m <= o["end"]) or _together(e, o):
+        if o is e or not (o["start"] - _MOMENT_EDGE_PAD <= m <= o["end"] + _MOMENT_EDGE_PAD) or _together(e, o):
             continue
         ob = box_at(o, m) or o.get("crop_rect") or o["rect"]
         if overlap(b, ob) >= MATCH:
@@ -261,21 +264,33 @@ def _moment_clear(e, b, m, todo):
     return True
 
 
+def _moment_inside_safe(e, m):
+    """复用已有时刻 m 时，必须落在 e 已稳定显现的安全区间内（避开首尾淡入/淡出边缘），
+    或本身就是 e 自己的实测采样时刻 snap_t（保证同生同灭的多行字幕仍可共用同一帧）。"""
+    st = e.get("snap_t")
+    if st is not None and abs(m - st) < 0.05:
+        return True
+    dur = e["end"] - e["start"]
+    if dur >= 0.6:
+        pad = min(0.15, dur * 0.2)
+        if m < e["start"] + pad or m > e["end"] - pad:
+            return False
+    if st is not None and (st - e["start"]) >= 0.5 and m < st - 0.15:
+        return False
+    return True
+
+
 def plan_moments(todo):
-    """给每处字定一个画面时刻：按截图时刻排，前面已有的时刻里它也在画面上（框对得上且同一位置没叠着另一条字）
-    就共用那一帧，否则用自己的截图时刻。渐显完成的字幕（snap_t 明显晚于 start）不复用早于 snap_t 的帧。
-    返回 {时刻: [在这一刻复核的字]}。"""
+    """给每处字定一个画面时刻：按截图时刻排，前面已有的时刻里它已稳定在画面上（框对得上、不在首尾过渡边、
+    且同一位置没叠着另一条字）就共用那一帧，否则用自己的截图时刻。返回 {时刻: [在这一刻复核的字]}。"""
     moments = {}
     for e in sorted(todo, key=lambda e: (_snap_t(e), e["start"])):
-        st = e.get("snap_t")
-        late_reveal = st is not None and (st - e["start"]) >= 0.5
         t = next((m for m in moments
-                  if (not late_reveal or m >= st - 0.15)
+                  if _moment_inside_safe(e, m)
                   and (b := box_at(e, m)) is not None and _moment_clear(e, b, m, todo)), None)
         if t is None:
             t = _snap_t(e)
-            moments[t] = []
-        moments[t].append(e)
+        moments.setdefault(t, []).append(e)
     return moments
 
 
@@ -588,6 +603,10 @@ def _keep_local(first, close, local):
         used.add(j)
         at = j
         out.append((j, m if how != "local" and ok(m) else lines[j]))
+    # 零交集不变量：高置信度本地字幕与模型读出的内容没有任何一行对得上时（典型为换句过渡帧/错配），
+    # 严禁把两句毫不相干的话硬拼在一起，直接保留本地结果。
+    if not used and sum(len(fl) for fl in folded) >= 3:
+        return "\n".join(lines)
     out += [(k, ln) for k, ln in enumerate(lines) if k not in used]  # 模型没读到的本地行照留
     return "\n".join(t for _, t in sorted(out, key=lambda x: x[0]))
 

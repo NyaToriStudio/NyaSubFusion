@@ -168,7 +168,7 @@ def extract_audio(path, out_wav):
 
 
 def extract_sub_stream(path, sub, out_path):
-    """把内封文本字幕抽成 .ass。ARIB 字幕用 libaribcaption 解码。"""
+    """把内封文本字幕抽成 .ass。ARIB 字幕用 libaribcaption 解码，含「〓」时按需还原 DRCS 点阵外字。"""
     _need("ffmpeg")
     cmd = ["ffmpeg", "-y", "-v", "error"]
     if sub["codec"] == "arib_caption":
@@ -177,11 +177,16 @@ def extract_sub_stream(path, sub, out_path):
         cmd += ["-skip_initial_bytes", str(int(sub["skip_bytes"]))]
     cmd += ["-i", path, "-map", f"0:s:{sub['sub_index']}", "-c:s", "ass", out_path]
     subprocess.run(cmd, check=True)
-    _shift_ass(out_path, sub.get("skip_offset") or 0.0)
+    skip_off = sub.get("skip_offset") or 0.0
+    _shift_ass(out_path, skip_off)
+    if sub["codec"] == "arib_caption":
+        from . import arib_drcs
+
+        arib_drcs.patch_ass_drcs(str(path), sub, str(out_path), skip_offset=skip_off)
 
 
 def extract_arib_styled(path, sub, out_path, font=""):
-    """ARIB 字幕（arib_caption）按原样转成 ASS：位置、颜色、背景、振假名都保留（libaribcaption）。"""
+    """ARIB 字幕（arib_caption）按原样转成 ASS：位置、颜色、背景、振假名都保留（libaribcaption），含「〓」时按需还原 DRCS 外字。"""
     _need("ffmpeg")
     cmd = ["ffmpeg", "-y", "-v", "error", "-fix_sub_duration", "-c:s", "libaribcaption", "-sub_type", "ass"]
     if font:
@@ -190,7 +195,11 @@ def extract_arib_styled(path, sub, out_path, font=""):
         cmd += ["-skip_initial_bytes", str(int(sub["skip_bytes"]))]
     cmd += ["-i", path, "-map", f"0:s:{sub['sub_index']}", "-c:s", "ass", out_path]
     subprocess.run(cmd, check=True)
-    _shift_ass(out_path, sub.get("skip_offset") or 0.0)
+    skip_off = sub.get("skip_offset") or 0.0
+    _shift_ass(out_path, skip_off)
+    from . import arib_drcs
+
+    arib_drcs.patch_ass_drcs(str(path), sub, str(out_path), skip_offset=skip_off)
 
 
 def dump_data_stream(path, index, out_path, probe_bytes=0, max_seconds=900):
