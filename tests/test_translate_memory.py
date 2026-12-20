@@ -54,3 +54,15 @@ def test_translation_uses_generated_summary_as_background():
 
     prompt = translate_system(get("ja"), get("zh-Hans"), "本集概要：节目介绍传统食物", {})
     assert "本集概要：节目介绍传统食物" in prompt
+
+
+def test_translation_context_preserves_project_context_and_summary():
+    from nyasub.llm.translate import _translation_context
+
+    merged = _translation_context("纪录片正式风格，人名条省略先生后缀", "本集讲述八甲田豪雪。")
+    assert "纪录片正式风格，人名条省略先生后缀" in merged
+    assert "本集讲述八甲田豪雪。" in merged
+    # 幂等：重复传入已合并文本不会重复拼接
+    assert _translation_context(merged, "本集讲述八甲田豪雪。") == merged
+    assert _translation_context("", "只有概要") == "只有概要"
+    assert _translation_context("只有节目说明", "") == "只有节目说明"

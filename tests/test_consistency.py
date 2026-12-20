@@ -100,3 +100,10 @@ def test_group_order_same_in_every_process():
     outs = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
                            env={**__import__("os").environ, "PYTHONHASHSEED": str(seed)}).stdout for seed in (1, 2, 3, 4)}
     assert len(outs) == 1
+
+
+def test_consistency_system_prompt_guards_against_minor_register_diffs():
+    from nyasub.llm.consistency import _system
+
+    sys_prompt = _system(lang.get("ja"), lang.get("en"), "Summary")
+    assert "实质差异" in sys_prompt and "语体差异" in sys_prompt and "不要为了字面完全一致而机械删改" in sys_prompt

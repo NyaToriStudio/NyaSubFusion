@@ -600,10 +600,20 @@ def learn_terms(glossary, res):
         glossary["terms"] = merge_terms(glossary["terms"], learned)
 
 
+def _translation_context(project_context: str, summary: str) -> str:
+    """合并用户写的节目说明（风格、称呼约定等）与本集概要，避免生成概要后把用户节目说明覆盖丢掉。"""
+    base = (project_context or "").strip()
+    ep = (summary or "").strip()
+    if base and ep and ep not in base:
+        return f"{base}\n\n本集概要：{ep}"
+    return base or ep
+
+
 def translate_chunks(llm, cues, glossary, cfg, src, tgt, tgt_code, frames=None):
     """普通翻译：整理好的字幕按时间分段，一段一段翻（带前文译文、译文记忆、画面），可以把相邻几条合成一条翻。
     这一集新定下的译名记进 glossary["terms"]。返回翻好的字幕（没翻到的留着空译文，之后补翻）。"""
-    system = prompts.translate_system(src, tgt, glossary.get("summary", ""), cfg.render.lang_options.get(tgt_code, {}))
+    system = prompts.translate_system(src, tgt, _translation_context(cfg.project.context, glossary.get("summary", "")),
+                                      cfg.render.lang_options.get(tgt_code, {}))
     ask = Asker(llm, frames)
     chunks = chunk_items(cues, cfg.llm.chunk_seconds, cfg.llm.chunk_max_items)
     done = []
@@ -642,7 +652,7 @@ def translate_api(cues, glossary, items, cfg, cache_dir, src_code, known_terms, 
     tgt = lang.get(tgt_code)
     n_before = len(cues)
     translation_cfg = cfg.model_copy(deep=True)
-    translation_cfg.project.context = (glossary.get("summary") or cfg.project.context or "").strip()
+    translation_cfg.project.context = _translation_context(cfg.project.context, glossary.get("summary", ""))
     fix_terms(llm, glossary["terms"], src, tgt, translation_cfg.project.context)  # 整理时定的译法夹着原文的（旧工程的整理结果）先改好再翻
     fixed = {t.get("src"): t for t in glossary["terms"]}
     known_terms = [fixed.get(t.get("src"), t) for t in known_terms or []]  # 分组翻按作品术语表重排术语，用改好的那份

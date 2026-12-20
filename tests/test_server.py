@@ -452,3 +452,37 @@ def test_batch_delete_fast_path_and_undo(client, sample):
     assert undo["patch"]["sources_changed"] is False
     assert [c["id"] for c in client.get(f"/api/projects/{pid}/data").json()["cues"]] == before
     assert "删除" in undo["changed"]["what"] and "2" in undo["changed"]["what"]
+
+
+def test_avoid_zones_api_and_undo(client, sample):
+    """手动避让区 API：新增、修改、删除、预览生效、撤销恢复。"""
+    pid, _ = opened(client, sample)
+    client.post(f"/api/projects/{pid}/run", json={})
+    wait_job(client, pid)
+    cues = client.get(f"/api/projects/{pid}/data").json()["cues"]
+    c0 = cues[0]
+
+    # 1. 新增避让区（覆盖右下角）
+    r_add = client.post(f"/api/projects/{pid}/avoid-zones", json={
+        "start": c0["start"], "end": c0["end"], "rect": [0.65, 0.55, 0.98, 0.98],
+    })
+    assert r_add.status_code == 200
+    body = r_add.json()
+    zid = body["zone"]["id"]
+    assert zid == "z1" and body["patch"]["sources_changed"] is False
+    assert len(body["patch"]["edits"]["avoid_zones"]) == 1
+    assert any(b.get("id") == zid and b.get("zone") for b in body["patch"]["hardsub"])
+
+    # 2. 更新避让区时间
+    r_upd = client.patch(f"/api/projects/{pid}/avoid-zones/{zid}", json={"end": c0["end"] + 1.0})
+    assert r_upd.status_code == 200
+    assert r_upd.json()["zone"]["end"] == round(c0["end"] + 1.0, 3)
+
+    # 3. 删除避让区 + 撤销恢复
+    r_del = client.delete(f"/api/projects/{pid}/avoid-zones/{zid}")
+    assert r_del.status_code == 200
+    assert "avoid_zones" not in r_del.json()["patch"]["edits"]
+
+    undo = client.post(f"/api/projects/{pid}/edits/undo").json()
+    assert "z1" in undo["changed"]["what"]
+    assert len(undo["patch"]["edits"]["avoid_zones"]) == 1

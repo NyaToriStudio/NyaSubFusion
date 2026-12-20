@@ -388,7 +388,7 @@ def translate_rules(tgt, tgt_opts: dict) -> str:
 
 
 def translate_system(src, tgt, context: str, tgt_opts: dict) -> str:
-    return f"""你是资深{src.name}→{tgt.name}影视字幕译者。本集概要：{context or "（未提供）"}
+    return f"""你是资深{src.name}→{tgt.name}影视字幕译者。节目信息：{context or "（未提供）"}
 你会收到一段已经整理好的{src.name}字幕（按时间顺序，带类型），请逐条翻译成{tgt.name}。
 {translate_rules(tgt, tgt_opts)}
 - 人名、地名、专有名词、动植物和食物名称严格按术语表统一（同一个名字全集只用一种译法，不同的人不能混用名字）；

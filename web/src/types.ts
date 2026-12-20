@@ -118,8 +118,17 @@ export type Seg = [string] | [string, string] | [string, string, string];
 export interface Word { t: string; segs: Seg[]; pos: string; p: boolean; num: boolean; src: string; guess: boolean }
 export interface Tokens { orig: Word[] | null; tr: Record<string, Word[]> }
 
+export interface AvoidZone {
+  id: string;
+  start: number;
+  end: number;
+  rect: [number, number, number, number];
+  label?: string;
+}
+
 export interface EditResult {
   cue: Cue | null; history: { undo: number; redo: number };
+  zone?: AvoidZone | null;
   changed?: { id: string | null; at: number | null; what: string };   // 撤销 / 重做：改动的是哪一条、改了什么
   patch?: CuePatch;
 }
@@ -140,7 +149,7 @@ export interface ProjectData {
   fused: { items: FusedItem[]; stats: Record<string, number> | null };
   cues: Cue[]; tokens: Record<string, Tokens>;
   glossary: { summary: string; terms: { src: string; reading?: string; tr: string; type?: string }[] } | null;
-  edits?: { cues?: Record<string, Record<string, unknown>> };
+  edits?: { cues?: Record<string, Record<string, unknown>>; avoid_zones?: AvoidZone[] };
   history: { undo: number; redo: number };
   // 重新翻译后对不上新字幕、没有套用的手动修改：where = 原来改的是哪句，what = 改了什么
   orphans?: { where: string; what: string; fields: Record<string, unknown>; at: number | null }[];

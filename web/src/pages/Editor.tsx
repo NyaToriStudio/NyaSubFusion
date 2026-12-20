@@ -8,7 +8,7 @@ import { DROP } from "../components/SubtitleOverlay";
 import { Timeline } from "../components/Timeline";
 import { usePeaks, usePreview } from "../hooks";
 import { useStore } from "../store";
-import type { AutoEdit, Candidate, Cue, EditResult, FusedItem, Layout as SubLayout, Profile, SongIdentifyResult, SongItem, VoiceSummary, Word } from "../types";
+import type { AutoEdit, AvoidZone, Candidate, Cue, EditResult, FusedItem, Layout as SubLayout, Profile, SongIdentifyResult, SongItem, VoiceSummary, Word } from "../types";
 import { AUTO_KIND, autoEditTip, FLAG_LBL, fmt, fmtHms, langName, openAutoEdits, shownFlags, spkColor, SRC_LBL, TYPE_LBL } from "../util";
 
 type Filter = "all" | "todo" | "flag" | "asr" | "ocr";
@@ -201,6 +201,15 @@ export function EditorPage() {
   const [hint, setHint] = useState<string | null>(null);   // 鼠标停在合并按钮上时，高亮将被合并进来的那一条
   const [filter, setFilter] = useState<Filter>("all");
   const [showBoxes, setShowBoxes] = useState(false);
+  const [drawZone, setDrawZone] = useState(false);
+  const [zoneMenu, setZoneMenu] = useState<{ x: number; y: number } | null>(null);
+  useEffect(() => {
+    if (!zoneMenu) return;
+    const close = () => setZoneMenu(null);
+    window.addEventListener("mousedown", close);
+    window.addEventListener("keydown", close);
+    return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", close); };
+  }, [zoneMenu]);
   const [shiftOpen, setShiftOpen] = useState(false);
   const [shiftDelta, setShiftDelta] = useState("-0.18");
   const [shiftScope, setShiftScope] = useState<"subs_unmodified" | "selected">("subs_unmodified");
@@ -647,6 +656,41 @@ export function EditorPage() {
     edit(() => api.setOcrAvoid(s.pid!, oid, avoid), msg);
   }, [s.pid, edit]);
 
+  const avoidZones = d?.edits?.avoid_zones ?? [];
+  const addAvoidZone = useCallback((rect: [number, number, number, number]) => {
+    if (!s.pid || !d) return;
+    setDrawZone(false);
+    // 默认时间优先匹配框内当前可见的画面字（如角落地图里的地名标），其次匹配当前播放的字幕，否则当前起 5 秒
+    const insideOcr = d.ocr.filter((o) => {
+      if (!o.rect || time < o.start || time >= o.end) return false;
+      const cx = (o.rect[0] + o.rect[2]) / 2, cy = (o.rect[1] + o.rect[3]) / 2;
+      return cx >= rect[0] && cx <= rect[2] && cy >= rect[1] && cy <= rect[3];
+    });
+    const activeCue = cues.find((c) => time >= c.start && time < c.end);
+    let start = Math.max(0, Math.round(time * 10) / 10);
+    let end = Math.min(duration || start + 5, start + 5);
+    if (insideOcr.length) {
+      start = Math.min(...insideOcr.map((o) => o.start));
+      end = Math.max(...insideOcr.map((o) => o.end));
+    } else if (activeCue) {
+      start = activeCue.start;
+      end = activeCue.end;
+    }
+    if (end <= start + 0.2) end = start + 2;
+    edit(() => api.addAvoidZone(s.pid!, { start: Math.round(start * 1000) / 1000, end: Math.round(end * 1000) / 1000, rect }),
+      `已添加避让区（${fmt(start).slice(0, 5)}–${fmt(end).slice(0, 5)}，点击画面上标签可调时间，Ctrl+Z 撤销）`);
+  }, [s.pid, d, time, cues, duration, edit]);
+
+  const updateAvoidZone = useCallback((zid: string, body: Partial<Pick<AvoidZone, "start" | "end" | "rect" | "label">>) => {
+    if (!s.pid) return;
+    edit(() => api.updateAvoidZone(s.pid!, zid, body), `避让区 ${zid} 已更新`);
+  }, [s.pid, edit]);
+
+  const deleteAvoidZone = useCallback((zid: string) => {
+    if (!s.pid) return;
+    edit(() => api.deleteAvoidZone(s.pid!, zid), `已删除避让区 ${zid}（Ctrl+Z 撤销）`);
+  }, [s.pid, edit]);
+
   if (!d) return <div className="empty">加载中…</div>;
   if (!cues.length) return <div className="empty">还没有字幕。先在「处理」里运行一次（右上角 ▶ 运行）。</div>;
 
@@ -667,6 +711,8 @@ export function EditorPage() {
         <Player ref={player} preview={shownPreview} boxes={showBoxes ? d.ocr : undefined} onTime={onTime} rate={rate} onPlaying={setPlaying}
                 onMoveSub={(cid, pos) => { setSel(cid); edit(() => api.editCue(s.pid!, cid, { pos }), "位置已保存（右栏可以恢复自动）"); }}
                 onPickSub={setSel} onOcrAvoid={setOcrAvoid}
+                avoidZones={avoidZones} drawingZone={drawZone} onDrawZone={addAvoidZone}
+                onCancelDrawZone={() => setDrawZone(false)} onUpdateZone={updateAvoidZone} onDeleteZone={deleteAvoidZone}
                 overlay={activeAutoEdits.length > 0 ? (
                   <div className="sdiff-hud">
                     {activeAutoEdits.map(({ c, ae }) => {
@@ -694,6 +740,39 @@ export function EditorPage() {
             {RATES.map((r) => <option key={r} value={r}>{r}×</option>)}
           </select>
           <label className="row dim"><input type="checkbox" checked={showBoxes} onChange={(e) => { setShowBoxes(e.target.checked); e.currentTarget.blur(); }} />识别框</label>
+          <button type="button" className={`btn sm${drawZone ? " pri" : ""}`}
+                  title="在画面上拖动框选临时避让区（如角落地图、图例），字幕会自动让开该区域；Esc 取消"
+                  onClick={(e) => { e.currentTarget.blur(); setDrawZone((v) => !v); }}>
+            {drawZone ? "框选中…" : "+ 避让区"}
+          </button>
+          {avoidZones.length > 0 && (
+            <button type="button" className="btn sm ghost" title="查看 / 跳转 / 删除本集手动避让区"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      e.currentTarget.blur();
+                      const r = e.currentTarget.getBoundingClientRect();
+                      setZoneMenu((cur) => (cur ? null : { x: r.left, y: r.bottom + 4 }));
+                    }}>
+              避让区 ({avoidZones.length})
+            </button>
+          )}
+          {zoneMenu && avoidZones.length > 0 && (
+            <div className="tl-menu bx-menu"
+                 style={{ left: Math.min(zoneMenu.x, window.innerWidth - 230), top: Math.min(zoneMenu.y, window.innerHeight - 220), minWidth: 210 }}
+                 onMouseDown={(e) => e.stopPropagation()}>
+              <div className="dim">手动避让区（点击跳转）</div>
+              {avoidZones.map((z) => (
+                <div key={z.id} className="row" style={{ gap: 4 }}>
+                  <button type="button" style={{ flex: 1 }}
+                          onClick={() => { player.current?.seek(z.start + 0.05); setZoneMenu(null); }}>
+                    {z.id} · {fmt(z.start).slice(0, 5)}–{fmt(z.end).slice(0, 5)}
+                  </button>
+                  <button type="button" style={{ width: "auto", padding: "4px 6px", color: "#ff8c8c" }} title="删除此避让区"
+                          onClick={() => { deleteAvoidZone(z.id); if (avoidZones.length <= 1) setZoneMenu(null); }}>×</button>
+                </div>
+              ))}
+            </div>
+          )}
           <label className="row dim" title="播到哪条字幕就选中哪条，↑↓ 从正在播的这条接着走（在右栏打字时不换）">
             <input type="checkbox" checked={follow} onChange={(e) => { setFollow(e.target.checked); e.currentTarget.blur(); }} />选中跟随播放
           </label>
@@ -1239,7 +1318,22 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJum
   };
 
   const isInfo = ["info", "name", "title"].includes(cue.type);
-  const refRect = isInfo ? cue.rect : (Array.isArray(cue.near) ? cue.near : null);
+  const autoNearRect = useMemo(() => {
+    if (isInfo || !cue.onscreen || cue.near === "bottom" || Array.isArray(cue.near) || cue.pos || cue.align != null) return null;
+    const rects = cue.sources
+      .map((id) => items[id]?.rect)
+      .filter((r): r is [number, number, number, number] => Array.isArray(r) && r.length === 4 && r[0] < r[2] && r[1] < r[3]);
+    if (!rects.length) return null;
+    if (rects.length === 1) return rects[0];
+    if (rects.length === 2) {
+      return [
+        Math.min(rects[0][0], rects[1][0]), Math.min(rects[0][1], rects[1][1]),
+        Math.max(rects[0][2], rects[1][2]), Math.max(rects[0][3], rects[1][3]),
+      ] as [number, number, number, number];
+    }
+    return rects.reduce((a, b) => ((b[2] - b[0]) * (b[3] - b[1]) > (a[2] - a[0]) * (a[3] - a[1]) ? b : a));
+  }, [isInfo, cue.onscreen, cue.near, cue.pos, cue.align, cue.sources, items]);
+  const refRect = isInfo ? cue.rect : (Array.isArray(cue.near) ? cue.near : autoNearRect);
   const autoV = !!refRect && (refRect[3] - refRect[1]) > (refRect[2] - refRect[0]) * (d.aspect || 16 / 9) * 1.5;
   const isVert = cue.vertical === true || (cue.vertical !== false && autoV);
   const layouts = (s.config?.effective?.render?.layouts ?? {}) as Record<string, unknown>;

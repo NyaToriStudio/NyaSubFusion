@@ -2,8 +2,8 @@
 // 传了 onMove 时（审校页），每条字幕都能在画面上直接拖：松手时把字幕块底边中点的位置（相对画面 0~1）交给 onMove 保存。
 // 拖的时候靠近画面正中、四边的安全边会吸附（按住 Alt 不吸）；点一下选中后可以用方向键微调。
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
-import type { Candidate, Preview, PreviewHl, PreviewItem } from "../types";
-import { styleCss } from "../util";
+import type { AvoidZone, Candidate, Preview, PreviewHl, PreviewItem } from "../types";
+import { fmt, styleCss } from "../util";
 
 export function useSize<T extends HTMLElement>() {
   const ref = useRef<T>(null);
@@ -25,15 +25,25 @@ type Guides = { x: number[]; y: number[] };  // 吸附到的参考线（相对�
 /** 拖动 / 微调要用的：保存、选中、画参考线。没传 onMove（只看不改的地方）就没有。 */
 interface Ctl { k: number; onMove: OnMoveSub; picked: string | null; pick: (cue: string | null) => void; setGuides: (g: Guides | null) => void }
 
-export function SubtitleOverlay({ preview, time, width, height, boxes, onMove, onPick, onOcrAvoid, hl }: {
+export function SubtitleOverlay({ preview, time, width, height, boxes, onMove, onPick, onOcrAvoid, avoidZones, drawingZone, onDrawZone, onCancelDrawZone, onUpdateZone, onDeleteZone, hl }: {
   preview: Preview | null; time: number; width: number; height: number; boxes?: Candidate[]; onMove?: OnMoveSub;
   onPick?: (cueId: string) => void;  // 在画面上点选了一条字幕（审校页跟着选中这一条）
   onOcrAvoid?: (oid: string, avoid: boolean | null) => void;  // 点击识别框标签：切换强制避让 / 不避让 / 自动
+  avoidZones?: AvoidZone[];                                   // 手动避让区
+  drawingZone?: boolean;                                      // 正在视频上框选避让区
+  onDrawZone?: (rect: [number, number, number, number]) => void;
+  onCancelDrawZone?: () => void;
+  onUpdateZone?: (zid: string, body: Partial<Pick<AvoidZone, "start" | "end" | "rect" | "label">>) => void;
+  onDeleteZone?: (zid: string) => void;
   hl?: PreviewHl;
 }) {
   const [picked, setPicked] = useState<string | null>(null);
   const [guides, setGuides] = useState<Guides | null>(null);
   const [boxMenu, setBoxMenu] = useState<{ b: Candidate; x: number; y: number } | null>(null);
+  const [zonePop, setZonePop] = useState<{ zid: string; x: number; y: number } | null>(null);
+  const [zoneDrafts, setZoneDrafts] = useState<Record<string, [number, number, number, number]>>({});
+  const [drawDraft, setDrawDraft] = useState<[number, number, number, number] | null>(null);
+  const [timeDraft, setTimeDraft] = useState<{ start: string; end: string } | null>(null);
   useEffect(() => {
     if (!boxMenu) return;
     const close = () => setBoxMenu(null);
@@ -41,6 +51,28 @@ export function SubtitleOverlay({ preview, time, width, height, boxes, onMove, o
     window.addEventListener("keydown", close);
     return () => { window.removeEventListener("mousedown", close); window.removeEventListener("keydown", close); };
   }, [boxMenu]);
+  useEffect(() => {
+    if (!zonePop) { setTimeDraft(null); return; }
+    const z = (avoidZones ?? []).find((x) => x.id === zonePop.zid);
+    if (!z) { setZonePop(null); return; }
+    setTimeDraft({ start: z.start.toFixed(1), end: z.end.toFixed(1) });
+  }, [zonePop?.zid, avoidZones]);
+  useEffect(() => {
+    if (!zonePop) return;
+    const down = (e: MouseEvent) => { if (!(e.target as HTMLElement)?.closest?.(".azone-pop")) setZonePop(null); };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setZonePop(null); };
+    window.addEventListener("mousedown", down);
+    window.addEventListener("keydown", key);
+    return () => { window.removeEventListener("mousedown", down); window.removeEventListener("keydown", key); };
+  }, [zonePop]);
+  useEffect(() => {
+    if (!drawingZone) { setDrawDraft(null); return; }
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onCancelDrawZone?.(); }
+    };
+    window.addEventListener("keydown", key, true);
+    return () => window.removeEventListener("keydown", key, true);
+  }, [drawingZone, onCancelDrawZone]);
   useEffect(() => {  // 点到字幕以外的地方、按 Esc：取消选中
     if (!picked) return;
     const down = (e: MouseEvent) => { if (!(e.target as HTMLElement)?.closest?.(".subs .drag")) setPicked(null); };
@@ -55,8 +87,85 @@ export function SubtitleOverlay({ preview, time, width, height, boxes, onMove, o
   const vw = preview.px * k;
   const ox = (width - vw) / 2;
   const items = active(preview.items, time);
-  const ctl: Ctl | undefined = onMove && {
+  const zones = avoidZones ? active(avoidZones, time) : [];
+  const ctl: Ctl | undefined = onMove && !drawingZone ? {
     k, onMove, picked, setGuides, pick: (cue) => { setPicked(cue); if (cue) onPick?.(cue); },
+  } : undefined;
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+  const round4 = (v: number) => Math.round(clamp01(v) * 10000) / 10000;
+  const startDrawZone = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !onDrawZone) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const box = e.currentTarget.getBoundingClientRect();
+    if (!box.width || !box.height) return;
+    const sx = clamp01((e.clientX - box.left) / box.width);
+    const sy = clamp01((e.clientY - box.top) / box.height);
+    let last: [number, number, number, number] = [sx, sy, sx, sy];
+    setDrawDraft(last);
+    const move = (ev: MouseEvent) => {
+      const cx = clamp01((ev.clientX - box.left) / box.width);
+      const cy = clamp01((ev.clientY - box.top) / box.height);
+      last = [Math.min(sx, cx), Math.min(sy, cy), Math.max(sx, cx), Math.max(sy, cy)];
+      setDrawDraft(last);
+    };
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      setDrawDraft(null);
+      if ((last[2] - last[0]) * box.width >= 12 && (last[3] - last[1]) * box.height >= 12) {
+        onDrawZone([round4(last[0]), round4(last[1]), round4(last[2]), round4(last[3])]);
+      }
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+  const dragZone = (z: AvoidZone, mode: "move" | "resize", e: ReactMouseEvent<HTMLElement>) => {
+    if (e.button !== 0 || !onUpdateZone) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const sub = e.currentTarget.closest(".subs") as HTMLElement | null;
+    if (!sub) return;
+    const sb = sub.getBoundingClientRect();
+    if (!sb.width || !sb.height) return;
+    const x0 = e.clientX, y0 = e.clientY;
+    const r0 = zoneDrafts[z.id] ?? z.rect;
+    let moved = false;
+    let cur: [number, number, number, number] = r0;
+    const move = (ev: MouseEvent) => {
+      const dx = (ev.clientX - x0) / sb.width;
+      const dy = (ev.clientY - y0) / sb.height;
+      if (Math.abs(ev.clientX - x0) + Math.abs(ev.clientY - y0) > 3) moved = true;
+      if (!moved) return;
+      if (mode === "move") {
+        const w = r0[2] - r0[0], h = r0[3] - r0[1];
+        const nx0 = Math.max(0, Math.min(1 - w, r0[0] + dx));
+        const ny0 = Math.max(0, Math.min(1 - h, r0[1] + dy));
+        cur = [round4(nx0), round4(ny0), round4(nx0 + w), round4(ny0 + h)];
+      } else {
+        const nx1 = Math.max(r0[0] + 0.02, Math.min(1, r0[2] + dx));
+        const ny1 = Math.max(r0[1] + 0.02, Math.min(1, r0[3] + dy));
+        cur = [r0[0], r0[1], round4(nx1), round4(ny1)];
+      }
+      setZoneDrafts((prev) => ({ ...prev, [z.id]: cur }));
+    };
+    const up = () => {
+      window.removeEventListener("mousemove", move);
+      window.removeEventListener("mouseup", up);
+      setZoneDrafts((prev) => { const n = { ...prev }; delete n[z.id]; return n; });
+      if (moved) onUpdateZone(z.id, { rect: cur });
+      else if (mode === "move") setZonePop({ zid: z.id, x: e.clientX, y: e.clientY });
+    };
+    window.addEventListener("mousemove", move);
+    window.addEventListener("mouseup", up);
+  };
+  const activePopZone = zonePop ? (avoidZones ?? []).find((z) => z.id === zonePop.zid) ?? null : null;
+  const commitZoneTime = (z: AvoidZone, sStr: string, eStr: string) => {
+    if (!onUpdateZone) return;
+    const ns = Number(sStr), ne = Number(eStr);
+    if (!Number.isFinite(ns) || !Number.isFinite(ne) || ne <= ns + 0.05) return;
+    if (Math.abs(ns - z.start) < 0.01 && Math.abs(ne - z.end) < 0.01) return;
+    onUpdateZone(z.id, { start: Math.max(0, Math.round(ns * 1000) / 1000), end: Math.round(ne * 1000) / 1000 });
   };
   return (
     <div className="subs" style={{ left: ox, width: vw }}>
@@ -100,6 +209,77 @@ export function SubtitleOverlay({ preview, time, width, height, boxes, onMove, o
           </div>
         );
       })()}
+      {zones.map((z) => {
+        const [x0, y0, x1, y1] = zoneDrafts[z.id] ?? z.rect;
+        const isPop = zonePop?.zid === z.id;
+        return (
+          <div key={z.id} className={`azone${isPop ? " active" : ""}`}
+               style={{ left: `${x0 * 100}%`, top: `${y0 * 100}%`, width: `${(x1 - x0) * 100}%`, height: `${(y1 - y0) * 100}%` }}>
+            <span className="azone-tag"
+                  title="点击调整起止时间或删除；按住拖动可移动位置"
+                  onMouseDown={(e) => dragZone(z, "move", e)}>
+              避让区 {z.id} · {fmt(z.start).slice(0, 5)}–{fmt(z.end).slice(0, 5)}
+            </span>
+            {onUpdateZone && (
+              <span className="azone-handle" title="拖动调整避让区大小" onMouseDown={(e) => dragZone(z, "resize", e)} />
+            )}
+          </div>
+        );
+      })}
+      {activePopZone && zonePop && timeDraft && (
+        <div className="tl-menu azone-pop"
+             style={{ left: Math.min(zonePop.x, window.innerWidth - 270), top: Math.min(zonePop.y + 8, window.innerHeight - 175) }}
+             onMouseDown={(e) => e.stopPropagation()}>
+          <div className="row">
+            <b style={{ fontSize: 12 }}>避让区 {activePopZone.id}</b>
+            <span className="sp" />
+            {onDeleteZone && (
+              <button type="button" className="btn sm danger" style={{ padding: "1px 6px" }}
+                      onClick={() => { onDeleteZone(activePopZone.id); setZonePop(null); }}>删除</button>
+            )}
+          </div>
+          <div className="row">
+            <span className="dim" style={{ fontSize: 11.5, width: 32 }}>开始</span>
+            <input className="inp" type="number" step={0.1} min={0} value={timeDraft.start}
+                   onChange={(e) => setTimeDraft({ ...timeDraft, start: e.target.value })}
+                   onBlur={() => commitZoneTime(activePopZone, timeDraft.start, timeDraft.end)}
+                   onKeyDown={(e) => { if (e.key === "Enter") { commitZoneTime(activePopZone, timeDraft.start, timeDraft.end); (e.target as HTMLInputElement).blur(); } }} />
+            <button type="button" className="btn sm" title="设为当前播放时间"
+                    onClick={() => {
+                      const ns = Math.max(0, Math.round(time * 10) / 10);
+                      const ne = Math.max(ns + 0.5, activePopZone.end);
+                      setTimeDraft({ start: ns.toFixed(1), end: ne.toFixed(1) });
+                      onUpdateZone?.(activePopZone.id, { start: ns, end: ne });
+                    }}>当前</button>
+          </div>
+          <div className="row">
+            <span className="dim" style={{ fontSize: 11.5, width: 32 }}>结束</span>
+            <input className="inp" type="number" step={0.1} min={0.1} value={timeDraft.end}
+                   onChange={(e) => setTimeDraft({ ...timeDraft, end: e.target.value })}
+                   onBlur={() => commitZoneTime(activePopZone, timeDraft.start, timeDraft.end)}
+                   onKeyDown={(e) => { if (e.key === "Enter") { commitZoneTime(activePopZone, timeDraft.start, timeDraft.end); (e.target as HTMLInputElement).blur(); } }} />
+            <button type="button" className="btn sm" title="设为当前播放时间"
+                    onClick={() => {
+                      const ne = Math.max(0.5, Math.round(time * 10) / 10);
+                      const ns = Math.min(activePopZone.start, Math.max(0, ne - 0.5));
+                      setTimeDraft({ start: ns.toFixed(1), end: ne.toFixed(1) });
+                      onUpdateZone?.(activePopZone.id, { start: ns, end: ne });
+                    }}>当前</button>
+          </div>
+          <div className="dim" style={{ fontSize: 11 }}>拖标签移动位置，拖右下角缩放大小</div>
+        </div>
+      )}
+      {drawingZone && (
+        <div className="azone-draw" onMouseDown={startDrawZone}>
+          <div className="azone-hint">在画面上拖动框选避让区域（Esc 取消）</div>
+          {drawDraft && (
+            <div className="azone-draft" style={{
+              left: `${drawDraft[0] * 100}%`, top: `${drawDraft[1] * 100}%`,
+              width: `${(drawDraft[2] - drawDraft[0]) * 100}%`, height: `${(drawDraft[3] - drawDraft[1]) * 100}%`,
+            }} />
+          )}
+        </div>
+      )}
       {items.map((it, i) => (
         <Main key={`${it.cue ?? i}-${it.start}`} it={it} preview={preview} k={k} ctl={ctl} hl={hl} />
       ))}

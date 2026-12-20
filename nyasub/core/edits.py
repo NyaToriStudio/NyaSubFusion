@@ -33,15 +33,57 @@ def _lock_for(path):
         return lk
 
 
+def _clean_rect(r):
+    if not isinstance(r, (list, tuple)) or len(r) != 4:
+        return None
+    try:
+        x0, y0, x1, y1 = [max(0.0, min(1.0, float(v))) for v in r]
+    except (TypeError, ValueError):
+        return None
+    x0, x1 = (x0, x1) if x0 <= x1 else (x1, x0)
+    y0, y1 = (y0, y1) if y0 <= y1 else (y1, y0)
+    if x1 - x0 < 0.005 or y1 - y0 < 0.005:
+        return None
+    return [round(x0, 4), round(y0, 4), round(x1, 4), round(y1, 4)]
+
+
+def _clean_avoid_zones(raw):
+    out = []
+    seen = set()
+    for z in raw or []:
+        if not isinstance(z, dict):
+            continue
+        zid = str(z.get("id") or "").strip()
+        rect = _clean_rect(z.get("rect"))
+        try:
+            s0, s1 = round(max(0.0, float(z.get("start"))), 3), round(max(0.0, float(z.get("end"))), 3)
+        except (TypeError, ValueError):
+            continue
+        if not zid or zid in seen or not rect or s1 <= s0:
+            continue
+        seen.add(zid)
+        entry = {"id": zid, "start": s0, "end": s1, "rect": rect}
+        lbl = str(z.get("label") or "").strip()
+        if lbl:
+            entry["label"] = lbl
+        out.append(entry)
+    out.sort(key=lambda z: (z["start"], z["end"], z["id"]))
+    return out
+
+
 def normalize(edits):
     """统一成 {"cues", "ops", ...}。另外几项（见 rebase.py）：anchors（被修改条目的锚点）、
-    base（记锚点时翻译结果的指纹）、orphans（重新翻译后对不上、没有套用的修改）。"""
+    base（记锚点时翻译结果的指纹）、orphans（重新翻译后对不上、没有套用的修改）、
+    ocr_avoid（单个画面字的避让覆写）、avoid_zones（手动框选的画面避让区）。"""
     edits = edits or {}
-    if "cues" in edits or "ops" in edits or "ocr_avoid" in edits:
+    if "cues" in edits or "ops" in edits or "ocr_avoid" in edits or "avoid_zones" in edits:
         out = {"cues": dict(edits.get("cues") or {}), "ops": list(edits.get("ops") or [])}
         for k in ("anchors", "base", "orphans", "ocr_avoid"):
             if edits.get(k):
                 out[k] = dict(edits[k]) if k == "ocr_avoid" else edits[k]
+        zones = _clean_avoid_zones(edits.get("avoid_zones"))
+        if zones:
+            out["avoid_zones"] = zones
         return out
     return {"cues": {k: v for k, v in edits.items() if not k.startswith("_")}, "ops": []}
 
@@ -408,6 +450,19 @@ def describe_change(before, after, undone):
         if ov_chg:
             what = f"画面字避让 {ov_chg[0]}" + (f"等 {len(ov_chg)} 处" if len(ov_chg) > 1 else "")
             return {"id": None, "at": None, "what": what, "oid": ov_chg[0]}
+        zb = {z["id"]: z for z in (b.get("avoid_zones") or [])}
+        za = {z["id"]: z for z in (a.get("avoid_zones") or [])}
+        z_chg = [zid for zid in sorted(set(zb) | set(za)) if zb.get(zid) != za.get(zid)]
+        if z_chg:
+            zid = z_chg[0]
+            ref = za.get(zid) or zb.get(zid)
+            if zid in za and zid not in zb:
+                act = "恢复避让区" if undone else "新增避让区"
+            elif zid in zb and zid not in za:
+                act = "删除避让区" if not undone else "新增避让区"
+            else:
+                act = "调整避让区"
+            return {"id": None, "at": ref.get("start") if ref else None, "what": f"{act} {zid}"}
         return {"id": None, "at": None, "what": "修改"}
     cid = changed[0]
     old, new = b["cues"].get(cid, {}), a["cues"].get(cid, {})
@@ -428,6 +483,18 @@ def describe_change(before, after, undone):
         what += f"（共 {len(changed)} 条）"
     deleted = new.get("delete") and not old.get("delete")
     return {"id": None if deleted else cid, "at": new.get("start", old.get("start")), "what": what}
+
+
+def next_zone_id(edits):
+    e = normalize(edits)
+    used = {z.get("id") for z in (e.get("avoid_zones") or []) if z.get("id")}
+    n = 1
+    for zid in used:
+        if isinstance(zid, str) and zid.startswith("z") and zid[1:].isdigit():
+            n = max(n, int(zid[1:]) + 1)
+    while f"z{n}" in used:
+        n += 1
+    return f"z{n}"
 
 
 def next_insert_id(edits):
@@ -551,6 +618,70 @@ class Store:
             else:
                 e.pop("ocr_avoid", None)
             return self.save(e)
+
+    def add_avoid_zone(self, start, end, rect, label=""):
+        """新增一个手动避让区（地图、角落图例等），返回 (zone, edits)。"""
+        r = _clean_rect(rect)
+        if not r:
+            raise ValueError("避让区矩形范围无效")
+        s0, s1 = round(max(0.0, float(start)), 3), round(max(0.0, float(end)), 3)
+        if s1 <= s0:
+            raise ValueError("避让区结束时间必须大于开始时间")
+        with self._lock:
+            e = self.load()
+            zid = next_zone_id(e)
+            zone = {"id": zid, "start": s0, "end": s1, "rect": r}
+            lbl = str(label or "").strip()
+            if lbl:
+                zone["label"] = lbl
+            zones = _clean_avoid_zones(list(e.get("avoid_zones") or []) + [zone])
+            e["avoid_zones"] = zones
+            return zone, self.save(e)
+
+    def update_avoid_zone(self, zid, body):
+        """更新手动避让区的时间、位置或备注，返回 (zone_or_None, edits)。"""
+        with self._lock:
+            e = self.load()
+            zones = list(e.get("avoid_zones") or [])
+            idx = next((i for i, z in enumerate(zones) if z.get("id") == zid), None)
+            if idx is None:
+                return None, e
+            cur = dict(zones[idx])
+            if "start" in body and body["start"] is not None:
+                cur["start"] = round(max(0.0, float(body["start"])), 3)
+            if "end" in body and body["end"] is not None:
+                cur["end"] = round(max(0.0, float(body["end"])), 3)
+            if cur["end"] <= cur["start"]:
+                raise ValueError("避让区结束时间必须大于开始时间")
+            if "rect" in body and body["rect"] is not None:
+                r = _clean_rect(body["rect"])
+                if not r:
+                    raise ValueError("避让区矩形范围无效")
+                cur["rect"] = r
+            if "label" in body:
+                lbl = str(body["label"] or "").strip()
+                if lbl:
+                    cur["label"] = lbl
+                else:
+                    cur.pop("label", None)
+            zones[idx] = cur
+            e["avoid_zones"] = _clean_avoid_zones(zones)
+            saved = self.save(e)
+            updated = next((z for z in (saved.get("avoid_zones") or []) if z.get("id") == zid), cur)
+            return updated, saved
+
+    def delete_avoid_zone(self, zid):
+        """删除手动避让区，返回 (deleted_bool, edits)。"""
+        with self._lock:
+            e = self.load()
+            zones = [z for z in (e.get("avoid_zones") or []) if z.get("id") != zid]
+            if len(zones) == len(e.get("avoid_zones") or []):
+                return False, e
+            if zones:
+                e["avoid_zones"] = zones
+            else:
+                e.pop("avoid_zones", None)
+            return True, self.save(e)
 
     def add_op(self, op):
         with self._lock:

@@ -1,5 +1,5 @@
 // 内核接口客户端。开发时由 Vite 代理到本地服务，打包后同源访问。
-import type { MediaInfo, OpRequestOpts, Queued, UsageStats } from "./types";
+import type { AvoidZone, MediaInfo, OpRequestOpts, Queued, UsageStats } from "./types";
 import type { Cfg, CliModel, ConfigState, LocalModelsStatus, ModelListResult, OverwriteDir, PresetDoc, PresetInfo, SeriesDoc, SeriesInfo, SongIdentifyResult, SongItem, SongLookupResult, TemplateInfo, ComponentStatus, EditResult, Glossary, QueueOptions, QueueState, Reading, Settings, Term, LangInfo, LiveEvent, PlanItem, Preview, ProjectData, ProjectEntry, ProjectSummary, VoiceSummary } from "./types";
 
 const params = new URLSearchParams(location.search);
@@ -80,6 +80,12 @@ export const api = {
   restoreOcr: (pid: string, oid: string, op?: OpRequestOpts) => call<EditResult & { note?: string | null }>(`/api/projects/${pid}/ocr/${oid}/restore`, json("POST", {}), op),
   setOcrAvoid: (pid: string, oid: string, avoid: boolean | null) =>
     call<EditResult>(`/api/projects/${pid}/ocr/${oid}/avoid`, json("PATCH", { avoid })),
+  addAvoidZone: (pid: string, body: { start: number; end: number; rect: [number, number, number, number]; label?: string }) =>
+    call<EditResult>(`/api/projects/${pid}/avoid-zones`, json("POST", body)),
+  updateAvoidZone: (pid: string, zid: string, body: Partial<Pick<AvoidZone, "start" | "end" | "rect" | "label">>) =>
+    call<EditResult>(`/api/projects/${pid}/avoid-zones/${zid}`, json("PATCH", body)),
+  deleteAvoidZone: (pid: string, zid: string) =>
+    call<EditResult>(`/api/projects/${pid}/avoid-zones/${zid}`, { method: "DELETE" }),
   // 时间轴右键：以一块来源（字幕 / 画面字 / 语音）新建关联的字幕；并入一条字幕
   cueFromSource: (pid: string, sid: string, op?: OpRequestOpts) => call<EditResult & { note?: string | null }>(`/api/projects/${pid}/sources/${sid}/cue`, json("POST", {}), op),
   attachSource: (pid: string, cid: string, sid: string, mode?: "replace", op?: OpRequestOpts) =>

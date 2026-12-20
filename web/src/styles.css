@@ -125,6 +125,17 @@ table.tb { width: 100%; border-collapse: collapse }
 .subs .bx.avoid-off i { background: #666; color: #eee }
 .subs .bx i.act { pointer-events: auto; cursor: pointer }
 .subs .bx i.act:hover { filter: brightness(1.12); box-shadow: 0 0 0 1px #fff8 }
+.subs .azone { position: absolute; border: 2px dashed #ffb703; border-radius: 3px; background: rgba(255, 183, 3, .11); pointer-events: none; z-index: 6 }
+.subs .azone.active { border-style: solid; background: rgba(255, 183, 3, .18) }
+.subs .azone-tag { position: absolute; left: -1px; top: -18px; display: inline-flex; align-items: center; gap: 4px; font: 600 10px/16px var(--ui); background: #ffb703; color: #241600; padding: 0 5px; border-radius: 2px; white-space: nowrap; pointer-events: auto; cursor: move; user-select: none }
+.subs .azone-tag:hover { filter: brightness(1.08); box-shadow: 0 0 0 1px #fff9 }
+.subs .azone-handle { position: absolute; right: -5px; bottom: -5px; width: 10px; height: 10px; background: #ffb703; border: 1.5px solid #241600; border-radius: 2px; pointer-events: auto; cursor: nwse-resize }
+.subs .azone-draw { position: absolute; inset: 0; pointer-events: auto; cursor: crosshair; z-index: 20; background: rgba(0, 0, 0, .06) }
+.subs .azone-hint { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); background: rgba(16, 18, 24, .88); color: #ffd166; border: 1px solid rgba(255, 183, 3, .5); padding: 4px 10px; border-radius: 999px; font-size: 12px; pointer-events: none; white-space: nowrap }
+.subs .azone-draft { position: absolute; border: 2px solid #ffb703; background: rgba(255, 183, 3, .22); pointer-events: none }
+.azone-pop { position: fixed; pointer-events: auto; z-index: 65; width: 252px; padding: 10px; display: flex; flex-direction: column; gap: 8px }
+.azone-pop .row { gap: 6px }
+.azone-pop .inp { width: 78px; padding: 2px 6px; font-size: 12px }
 .bx-menu { position: fixed; pointer-events: auto; z-index: 60 }
 .tl-menu button.on { background: color-mix(in srgb, var(--acc) 22%, transparent); color: var(--acc); font-weight: 600 }
 .style-ov { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--ln) }

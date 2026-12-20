@@ -496,3 +496,58 @@ def test_per_edge_manual_time_pos_speech_trim_and_sub_collision():
 
     r6, r7 = box2d(p_by["q6"]), box2d(p_by["q7"])
     assert r6[2] <= r7[0] or r7[2] <= r6[0] or r6[3] <= r7[1] or r7[3] <= r6[1]
+
+
+def test_avoid_zone_shifts_bottom_subtitle_and_keeps_inner_info_label():
+    """手动避让区（如右下角地图图例）：底部旁白自动向左微挪让开地图（不顶飞到画面上方），
+    地图内部自带的说明标签（八甲田山）仍留在原字旁不被外层避让区踢走。"""
+    cfg = config.Config()
+    prof = cfg.render.profiles[0]
+    cues = [
+        {"id": "q47", "start": 252.0, "end": 266.7, "type": "info", "onscreen": True, "sources": ["o37"],
+         "rect": [0.8102, 0.8444, 0.8695, 0.8847],
+         "orig": {"lang": "ja", "text": "八甲田山"}, "tr": {"zh-Hans": {"text": "八甲田山"}}},
+        {"id": "q49", "start": 260.55, "end": 265.75, "type": "narration", "onscreen": False, "sources": ["c34"],
+         "orig": {"lang": "ja", "text": "春から夏は 太平洋から\n冷たい やませが流れ込み"},
+         "tr": {"zh-Hans": {"text": "春夏之际 来自太平洋的\n寒冷山背风（偏东寒风）涌入"}}},
+    ]
+    hardsub = [
+        {"id": "o37", "start": 252.0, "end": 266.7, "rect": [0.8102, 0.8444, 0.8695, 0.8847], "vertical": False},
+        {"id": "z1", "start": 252.0, "end": 266.7, "rect": [0.684, 0.560, 0.975, 0.975], "vertical": False, "zone": True},
+    ]
+    items = layout.build(cues, prof, cfg, "ja")
+    px, py, _, placed = ass.place(items, prof, cfg.render.styles, 16 / 9, hardsub)
+    p_by = {p["item"]["cue"]: p for p in placed}
+    # 1. q49 向左横向微挪让开地图左边沿（0.684 * 1920 ≈ 1313），且仍贴近底边（没有飞到画面上方）
+    p49 = p_by["q49"]
+    assert p49.get("x") is not None and p49["x"] < px / 2
+    w49 = max(r["width"] for r in p49["rows"]) + 12
+    assert p49["x"] + w49 / 2 <= 0.684 * px + 2
+    assert p49["margin_v"] <= 80
+    # 2. 地图内部的 q47（八甲田山）仍留在地图右下区域附近，未被避让区踢到画面顶部正中
+    p47 = p_by["q47"]
+    assert p47["x"] > px * 0.65 and p47["y"] > py * 0.55
+
+
+def test_vertical_dialogue_single_column_and_max_rows():
+    """竖排画面台词（如 #16 雪中行軍）：默认按接近原框高度取整成单列，且支持 style_override.max_rows。"""
+    cfg = config.Config()
+    cfg.render.styles["main"].size = 60
+    prof = cfg.render.profiles[0]
+    ocr_rects = {
+        "o16": {"id": "o16", "start": 78.25, "end": 80.71, "rect": [0.9023, 0.3875, 0.9375, 0.6097], "vertical": True},
+    }
+    cues = [
+        {"id": "q16", "start": 78.25, "end": 80.71, "type": "dialogue", "onscreen": True, "sources": ["o16"],
+         "orig": {"lang": "ja", "text": "雪中行軍"}, "tr": {"zh-Hans": {"text": "雪中行军"}}},
+    ]
+    items = layout.build(cues, prof, cfg, "ja", ocr_rects=ocr_rects)
+    _, _, _, placed = ass.place(items, prof, cfg.render.styles, 16 / 9, list(ocr_rects.values()))
+    assert len(placed) == 1 and placed[0].get("vchars")
+    # 4 字默认单列（不再因 3.70 向下取整为 3 而拆成 2×2）
+    assert len({x for x, _, _ in placed[0]["vchars"]}) == 1
+    # 手动设置 max_rows=2 时台词同样生效拆成 2 列
+    cues[0]["style_override"] = {"max_rows": 2}
+    items2 = layout.build(cues, prof, cfg, "ja", ocr_rects=ocr_rects)
+    _, _, _, placed2 = ass.place(items2, prof, cfg.render.styles, 16 / 9, list(ocr_rects.values()))
+    assert len({x for x, _, _ in placed2[0]["vchars"]}) == 2

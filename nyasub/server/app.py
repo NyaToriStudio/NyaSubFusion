@@ -1759,7 +1759,7 @@ def create_app(token: str | None = None) -> FastAPI:
                 ann = run.results["annotate"]
                 cues, tokens = ann["cues"], ann["tokens"]
                 fused = run.results.get("fuse")
-                boxes = run._hardsub_boxes(run.results.get("ocr_refine") or [], fused, ann.get("rects"), cues) if fused else []
+                boxes = run._hardsub_boxes(run.results.get("ocr_refine") or [], fused, ann.get("rects"), cues)
             else:
                 run.load_state()
                 before = run.results.get("annotate") or {}
@@ -2257,6 +2257,53 @@ def create_app(token: str | None = None) -> FastAPI:
                           "orphans": [rebase.describe(o) for o in edits.get("orphans", [])],
                           "sources_changed": True}}
 
+    def _zone_result(pid: str, edits: dict, zone=None):
+        run = make_run(pid)
+        run.load_state()
+        cues, _, _, boxes = run.render_context()
+        store = EditStore(run.proj)
+        return {"cue": None, "tokens": None, "zone": zone, "history": store.depth(),
+                "patch": {"order": [c["id"] for c in cues], "cues": [], "tokens": {},
+                          "hardsub": boxes, "history": store.depth(),
+                          "orphans": [rebase.describe(o) for o in edits.get("orphans", [])],
+                          "edits": edits, "sources_changed": False}}
+
+    @app.post("/api/projects/{pid}/avoid-zones")
+    def add_avoid_zone(pid: str, body: dict = Body(...)):
+        """新增手动避让区：{"start", "end", "rect": [x0,y0,x1,y1], "label"?: "..."}。"""
+        _, proj = project_paths(pid)
+        with _edit_lock(pid):
+            try:
+                zone, edits = EditStore(proj).add_avoid_zone(
+                    body.get("start"), body.get("end"), body.get("rect"), body.get("label", "")
+                )
+            except (TypeError, ValueError) as e:
+                raise HTTPException(400, str(e))
+            return _zone_result(pid, edits, zone=zone)
+
+    @app.patch("/api/projects/{pid}/avoid-zones/{zid}")
+    def update_avoid_zone(pid: str, zid: str, body: dict = Body(...)):
+        """修改手动避让区的时间、位置或备注。"""
+        _, proj = project_paths(pid)
+        with _edit_lock(pid):
+            try:
+                zone, edits = EditStore(proj).update_avoid_zone(zid, body)
+            except (TypeError, ValueError) as e:
+                raise HTTPException(400, str(e))
+            if zone is None:
+                raise HTTPException(404, f"找不到避让区 {zid}")
+            return _zone_result(pid, edits, zone=zone)
+
+    @app.delete("/api/projects/{pid}/avoid-zones/{zid}")
+    def delete_avoid_zone(pid: str, zid: str):
+        """删除手动避让区。"""
+        _, proj = project_paths(pid)
+        with _edit_lock(pid):
+            deleted, edits = EditStore(proj).delete_avoid_zone(zid)
+            if not deleted:
+                raise HTTPException(404, f"找不到避让区 {zid}")
+            return _zone_result(pid, edits)
+
     @app.post("/api/projects/{pid}/cues/{cid}/attach")
     def attach_source(pid: str, cid: str, body: dict = Body(...)):
         """把时间轴上的一块来源并入这条字幕（{"source": id}）：原文按时间先后接上它的文字（另起一屏），
@@ -2342,7 +2389,8 @@ def create_app(token: str | None = None) -> FastAPI:
         after = store.load()
         change = describe_change(before, after, undone=action == "undo")
         ocr_avoid_changed = before.get("ocr_avoid") != after.get("ocr_avoid")
-        res = _edit_result(pid, change["id"], force_ocr=ocr_avoid_changed)
+        avoid_zones_changed = before.get("avoid_zones") != after.get("avoid_zones")
+        res = _edit_result(pid, change["id"], include_edits=avoid_zones_changed, force_ocr=ocr_avoid_changed)
         if ocr_avoid_changed:
             oid = change.pop("oid", None)
             if oid and change.get("at") is None:

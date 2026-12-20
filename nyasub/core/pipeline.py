@@ -562,7 +562,7 @@ class Run:
                 if "manual_end" not in c and (fc := fresh.get(c["id"])) is not None else c
                 for c in cues
             ]
-        boxes = self._hardsub_boxes(res.get("ocr_refine") or [], fused, ann.get("rects"), cues) if fused else []
+        boxes = self._hardsub_boxes(res.get("ocr_refine") or [], fused, ann.get("rects"), cues)
         self._learn_words()
         return cues, ann["tokens"], aspect, boxes
 
@@ -1172,21 +1172,23 @@ class Run:
             f"语音 {s['asr_total']} 段（无字幕覆盖 {s['asr_uncovered']}，作为参考附到字幕上 {s['asr_hint']}）")
 
     def _hardsub_boxes(self, ocr_events, fused, rects=None, cues=None, avoid_overrides=None):
-        """真正的硬字幕框（排除台标、背景文字），渲染时用来让开位置。rects：注音时收紧了的框（_text_rects）；
+        """真正的硬字幕框（排除台标、背景文字）加上手动避让区，渲染时用来让开位置。rects：注音时收紧了的框（_text_rects）；
         cues：当前实际存活的字幕——只避让真正生成了字幕的画面字（含手动恢复/关联的）以及与字幕重复的硬字幕（dup_of）；
         cues 为 None（融合调试阶段）时退回 fused["items"]。
         avoid_overrides：{oid: True/False}，用户手动标记的强制避让 / 强制不避让。"""
+        fused = fused or {}
         if cues is None:
-            keep = {it["id"] for it in fused["items"] if it["src"] in ("telop", "info")}
+            keep = {it["id"] for it in fused.get("items") or [] if it["src"] in ("telop", "info")}
         else:
             keep = {s for c in cues for s in c.get("sources", [])}
+        edits = normalize_edits(load_json(self.proj / "edits.json", {}))
         if avoid_overrides is None:
-            avoid_overrides = normalize_edits(load_json(self.proj / "edits.json", {})).get("ocr_avoid") or {}
+            avoid_overrides = edits.get("ocr_avoid") or {}
         marks = fused.get("ocr_marks", {})
         rects = rects or {}
         cap = lambda e: (marks.get(e["id"]) or {}).get("caption") or {}
         out = []
-        for e in ocr_events:
+        for e in ocr_events or []:
             oid = e["id"]
             mk = marks.get(oid) or {}
             if mk.get("merged_into") and oid not in avoid_overrides and oid not in keep:
@@ -1209,6 +1211,8 @@ class Run:
             span = mk.get("card_span")
             s0, s1 = (span[0], span[1]) if span else (e["start"], e["end"])
             out.append({"id": oid, "start": s0, "end": s1, "rect": r, "vertical": vert})
+        for z in edits.get("avoid_zones") or []:
+            out.append({"id": z["id"], "start": z["start"], "end": z["end"], "rect": z["rect"], "vertical": False, "zone": True})
         return out
 
     # ---------- 翻译 ----------

@@ -247,3 +247,33 @@ def test_shift_cues_subs_unmodified_and_consecutive(tmp_path):
     # 撤销恢复
     st.undo()
     assert st.load()["cues"]["q2"].get("_bulk_shifted") is True
+
+
+def test_avoid_zones_store_undo_and_hardsub_boxes(tmp_path):
+    """手动避让区：增删改、撤销/重做说明、以及即使无 OCR/融合也注入 _hardsub_boxes。"""
+    from nyasub.core import edits
+    from nyasub.core.pipeline import Run
+
+    st = edits.Store(tmp_path)
+    z1, ed1 = st.add_avoid_zone(252.0, 266.7, [0.684, 0.56, 0.975, 0.975])
+    assert z1["id"] == "z1" and len(ed1["avoid_zones"]) == 1
+
+    z1_upd, ed2 = st.update_avoid_zone("z1", {"end": 269.0, "rect": [0.68, 0.55, 0.98, 0.98]})
+    assert z1_upd["end"] == 269.0 and z1_upd["rect"] == [0.68, 0.55, 0.98, 0.98]
+
+    # _hardsub_boxes 即使 fused=None 也会把手动避让区带出去（带 zone=True 标记）
+    run = object.__new__(Run)
+    run.proj = tmp_path
+    boxes = run._hardsub_boxes([], None, cues=[])
+    assert len(boxes) == 1 and boxes[0]["id"] == "z1" and boxes[0]["zone"] is True
+
+    # 删除 + 撤销恢复
+    deleted, ed3 = st.delete_avoid_zone("z1")
+    assert deleted is True and "avoid_zones" not in ed3
+    ch_del = edits.describe_change(ed2, ed3, undone=False)
+    assert "z1" in ch_del["what"] and ch_del["at"] == 252.0
+
+    restored = st.undo()
+    assert restored is not None and len(restored["avoid_zones"]) == 1
+    ch_undo = edits.describe_change(ed3, restored, undone=True)
+    assert "z1" in ch_undo["what"] and ch_undo["at"] == 252.0

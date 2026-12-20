@@ -3,7 +3,7 @@ import type Hls from "hls.js";
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { api, TOKEN } from "../api";
 import { useStore } from "../store";
-import type { Candidate, MediaInfo, Preview, PreviewHl } from "../types";
+import type { AvoidZone, Candidate, MediaInfo, Preview, PreviewHl } from "../types";
 import { fmt, pct } from "../util";
 import { SubtitleOverlay, useSize, type OnMoveSub } from "./SubtitleOverlay";
 import { TimeJump } from "./TimeJump";
@@ -32,9 +32,15 @@ export const Player = forwardRef<PlayerHandle, {
   onMoveSub?: OnMoveSub;                    // 传了就能在画面上拖字幕改位置（审校页）
   onPickSub?: (cueId: string) => void;      // 在画面上点选了一条字幕
   onOcrAvoid?: (oid: string, avoid: boolean | null) => void;  // 切换画面字避让覆写
+  avoidZones?: AvoidZone[];                                   // 手动避让区（地图 / 角落图例等）
+  drawingZone?: boolean;                                      // 是否处于框选避让区模式
+  onDrawZone?: (rect: [number, number, number, number]) => void;
+  onCancelDrawZone?: () => void;
+  onUpdateZone?: (zid: string, body: Partial<Pick<AvoidZone, "start" | "end" | "rect" | "label">>) => void;
+  onDeleteZone?: (zid: string) => void;
   hl?: PreviewHl;                           // 框出某个图层 / 某个样式（输出页：正在改的那一项）
   overlay?: React.ReactNode;                // 审校页右上角附加浮层（仅预览可见，不导出）
-}>(function Player({ preview, boxes, showSubs = true, onTime, style, controls = false, rate = 1, onPlaying, onMoveSub, onPickSub, onOcrAvoid, hl, overlay }, ref) {
+}>(function Player({ preview, boxes, showSubs = true, onTime, style, controls = false, rate = 1, onPlaying, onMoveSub, onPickSub, onOcrAvoid, avoidZones, drawingZone, onDrawZone, onCancelDrawZone, onUpdateZone, onDeleteZone, hl, overlay }, ref) {
   const s = useStore();
   const video = useRef<HTMLVideoElement>(null);
   const hls = useRef<Hls | null>(null);
@@ -216,7 +222,13 @@ export const Player = forwardRef<PlayerHandle, {
         )}
         {failed && <div className="wait"><div>无法播放这个视频
           {src?.error && <div className="dim" style={{ fontSize: 11.5, marginTop: 6, maxWidth: 480, wordBreak: "break-all" }}>{src.error}</div>}</div></div>}
-        {showSubs && <SubtitleOverlay preview={preview} time={time} width={size.w} height={size.h} boxes={boxes} onMove={onMoveSub} onPick={onPickSub} onOcrAvoid={onOcrAvoid} hl={hl} />}
+        {showSubs && (
+          <SubtitleOverlay preview={preview} time={time} width={size.w} height={size.h} boxes={boxes}
+                           onMove={onMoveSub} onPick={onPickSub} onOcrAvoid={onOcrAvoid}
+                           avoidZones={avoidZones} drawingZone={drawingZone} onDrawZone={onDrawZone}
+                           onCancelDrawZone={onCancelDrawZone} onUpdateZone={onUpdateZone} onDeleteZone={onDeleteZone}
+                           hl={hl} />
+        )}
       </div>
       {controls && (
         <div className="pctl" style={{ width: "100%" }}>

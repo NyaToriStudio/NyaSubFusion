@@ -301,7 +301,7 @@ def _vertical(it, size, px, py, aspect=16 / 9):
     else:
         ref = it.get("rect") or it.get("near")
         if ref and is_vertical(ref, aspect):
-            rows = max(3, min(int((ref[3] - ref[1]) * py / (size * _ROW)), int((py - 40) / (size * _ROW))))
+            rows = max(3, min(round((ref[3] - ref[1]) * py / (size * _ROW)), int((py - 40) / (size * _ROW))))
         else:
             rows = max(3, int((py * 0.72) / (size * _ROW)))
     text = it.get("text") or "\n".join("\n".join(plain(l) for l in lines) for _, _, lines in it["layers"])
@@ -356,8 +356,9 @@ _HARDSUB_OVERLAP_TH = 0.2   # 原画面硬字幕（OCR 淡出尾影）：重叠 
 _SUB_OVERLAP_TH = 0.02      # 已排中文字幕之间：重叠 >20ms（2 厘秒，ASS 可见帧级）即错层避让，杜绝同像素字压字
 
 
-def _box(start, end, x0, x1, top, bottom, tall=False, min_ov=_HARDSUB_OVERLAP_TH):
-    return {"start": start, "end": end, "x0": x0, "x1": x1, "top": top, "bottom": bottom, "tall": tall, "min_ov": min_ov}
+def _box(start, end, x0, x1, top, bottom, tall=False, min_ov=_HARDSUB_OVERLAP_TH, zone=False):
+    return {"start": start, "end": end, "x0": x0, "x1": x1, "top": top, "bottom": bottom,
+            "tall": tall, "min_ov": min_ov, "zone": zone}
 
 
 def avoid_margin(item, boxes, base, x0, x1, height, py):
@@ -489,14 +490,15 @@ def _slot_near(it, ref_rect, vertical, w, h, px, py, boxes, bottom_spans, is_tel
     - 竖排沿用 _info_spot 并强制画布安全钳制；
     - 横排 telop（硬字幕台词）：优先紧贴自己硬字幕正上方（居中硬字幕保持画面正中防晃动），其次同高度左右微挪避让角落人名条，再试下方/上方；
     - 横排 info（说明字）：综合评估下、上、右、左四个紧贴槽位，碰撞时先尝试不离原字锚点的同高度微横移，再在局部邻域顺延 1~2 层，最后才兜底 AN8/AN2。"""
+    x0, y0, x1, y1 = ref_rect
+    rx0, ry0, rx1, ry1 = x0 * px, y0 * py, x1 * px, y1 * py
+    rcx, rcy = (rx0 + rx1) / 2, (ry0 + ry1) / 2
+    # 手动避让区（如角落地图）内自带的说明标签（如地图里的「八甲田山」）仍贴在原字旁，不被外层地图避让区踢走
+    boxes = [b for b in boxes if not (b.get("zone") and b["x0"] <= rcx <= b["x1"] and b["top"] <= rcy <= b["bottom"])]
     if vertical:
         an, x, y, bx0, by0 = _info_spot(dict(it, rect=ref_rect), True, w, h, px, py, boxes)
         bx0, by0 = _clamp_box(bx0, by0, w, h, px, py)
         return an, int(round(bx0)), int(round(by0)), bx0, by0
-
-    x0, y0, x1, y1 = ref_rect
-    rx0, ry0, rx1, ry1 = x0 * px, y0 * py, x1 * px, y1 * py
-    rcx, rcy = (rx0 + rx1) / 2, (ry0 + ry1) / 2
     gap = 10
     ta = it.get("text_align")
     row_pad_x = 12 if (rows and len(rows) > 1) else 0
@@ -771,12 +773,15 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
     items = _derive_item_styles(items, styles, used, fallback)
 
     boxes = []
-    if profile.avoid_hardsub:
-        for b in hardsub_boxes:
-            r = b["rect"]
-            # 竖排或高瘦框（高 > 35% 且宽 < 35%）同样纳入避让，但标记 tall=True（优先横挪，不盲目顶上天）
-            is_tall = bool(b.get("vertical")) or ((r[3] - r[1]) > 0.35 and (r[2] - r[0]) < 0.35)
-            boxes.append(_box(b["start"], b["end"], r[0] * px, r[2] * px, r[1] * py, r[3] * py, tall=is_tall))
+    for b in hardsub_boxes:
+        is_zone = bool(b.get("zone"))
+        if not profile.avoid_hardsub and not is_zone:
+            continue
+        r = b["rect"]
+        # 竖排或高瘦框（手动避让区如角落地图高 > 35% 且宽 < 50%，普通硬字幕宽 < 35%）纳入避让并标记 tall=True（优先横挪，不盲目顶上天）
+        max_tall_w = 0.50 if is_zone else 0.35
+        is_tall = bool(b.get("vertical")) or ((r[3] - r[1]) > 0.35 and (r[2] - r[0]) < max_tall_w)
+        boxes.append(_box(b["start"], b["end"], r[0] * px, r[2] * px, r[1] * py, r[3] * py, tall=is_tall, zone=is_zone))
 
     # 预扫底部纯声道台词的时间段与高度，供说明字避开底部常用带
     bottom_spans = []
