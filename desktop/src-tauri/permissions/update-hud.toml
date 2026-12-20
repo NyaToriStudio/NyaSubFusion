@@ -1,0 +1,7 @@
+[[permission]]
+identifier = "allow-update-hud"
+description = "允许独立更新进度窗查询更新进度与关闭自身"
+commands.allow = [
+  "hud_status",
+  "hud_close",
+]

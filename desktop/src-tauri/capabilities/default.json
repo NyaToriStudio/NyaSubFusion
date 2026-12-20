@@ -16,6 +16,7 @@
     "core:window:allow-close",
     "dialog:allow-open",
     "opener:allow-open-path",
-    "opener:allow-reveal-item-in-dir"
+    "opener:allow-reveal-item-in-dir",
+    "allow-updater"
   ]
 }

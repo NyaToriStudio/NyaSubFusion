@@ -1,0 +1,12 @@
+[[permission]]
+identifier = "allow-updater"
+description = "允许主窗口调用应用更新检查、下载、安装与打开发布页命令"
+commands.allow = [
+  "update_get_prefs",
+  "update_set_prefs",
+  "update_check",
+  "update_running_jobs",
+  "update_cancel",
+  "update_install",
+  "update_open_url",
+]

@@ -5,6 +5,7 @@
   "windows": ["update-hud"],
   "permissions": [
     "core:default",
-    "core:window:allow-start-dragging"
+    "core:window:allow-start-dragging",
+    "allow-update-hud"
   ]
 }
