@@ -99,7 +99,7 @@ jobs:
 
           case "$OVERRIDE" in
             local)
-              choose "local" '["self-hosted","macOS","ARM64"]'
+              choose "local" '["self-hosted","macOS"]'
               exit 0
               ;;
             getmac)
@@ -112,15 +112,20 @@ jobs:
               ;;
           esac
 
-          # 1. Prefer local MacBook Air self-hosted runner when online
+          # 1. Prefer any online self-hosted macOS runner (ARM64 first, then any macOS such as x64 VM)
           if [ -n "${GH_TOKEN}" ]; then
-            ONLINE="$(gh api orgs/NyaToriStudio/actions/runners \
-              --jq '[.runners[] | select(.name=="NyatorideMacBook-Air" and .status=="online")] | length' 2>/dev/null || echo 0)"
-            if [ "${ONLINE:-0}" -gt 0 ]; then
-              choose "local" '["self-hosted","macOS","ARM64"]'
+            RUNNERS_JSON="$(gh api orgs/NyaToriStudio/actions/runners 2>/dev/null || echo '{"runners":[]}')"
+            ARM64_ONLINE="$(echo "$RUNNERS_JSON" | jq '[.runners[] | select(.status=="online" and (.labels | map(.name) | (index("macOS") and index("ARM64"))))] | length' 2>/dev/null || echo 0)"
+            if [ "${ARM64_ONLINE:-0}" -gt 0 ]; then
+              choose "local-arm64" '["self-hosted","macOS","ARM64"]'
               exit 0
             fi
-            echo "Local runner NyatorideMacBook-Air is offline."
+            ANY_MACOS_ONLINE="$(echo "$RUNNERS_JSON" | jq '[.runners[] | select(.status=="online" and (.labels | map(.name) | index("macOS")))] | length' 2>/dev/null || echo 0)"
+            if [ "${ANY_MACOS_ONLINE:-0}" -gt 0 ]; then
+              choose "local-macos" '["self-hosted","macOS"]'
+              exit 0
+            fi
+            echo "No online self-hosted macOS runner found."
           else
             echo "RUNNER_CHECK_TOKEN unavailable (e.g. fork PR); skipping self-hosted and GetMac."
             choose "macos-latest" '"macos-latest"'
