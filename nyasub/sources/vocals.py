@@ -52,7 +52,7 @@ MODELS = {
         "urls": [
             "https://hf-mirror.com/nyatori/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals_fp16_fused.onnx",
             "https://huggingface.co/nyatori/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals_fp16_fused.onnx",
-            "https://github.com/stevennight/NyaSubFusion/releases/download/models-v1/melband_roformer_vocals_fp16_fused.onnx",
+            "https://github.com/NyaToriStudio/NyaSubFusion/releases/download/models-v1/melband_roformer_vocals_fp16_fused.onnx",
         ],
         "chunk": 352800,   # 8.0s @ 44100 Hz（固定静态输入形状，CoreML / CUDA 编译一次复用）
         "fade": 88200,     # 2.0s 升余弦交叉淡化（COLA 完美重建，步长 6.0s）

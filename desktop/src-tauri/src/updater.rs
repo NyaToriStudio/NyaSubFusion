@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 pub const DEFAULT_REPO: &str = match option_env!("NYASUB_UPDATE_REPO") {
     Some(r) => r,
-    None => "stevennight/NyaSubFusion",
+    None => "NyaToriStudio/NyaSubFusion",
 };
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -1028,7 +1028,7 @@ mod tests {
         GitHubAsset {
             name: name.into(),
             browser_download_url: format!(
-                "https://github.com/stevennight/NyaSubFusion/releases/download/v0.10.2/{name}"
+                "https://github.com/NyaToriStudio/NyaSubFusion/releases/download/v0.10.2/{name}"
             ),
             size: 1024,
         }
@@ -1060,7 +1060,7 @@ mod tests {
                 tag_name: "v0.10.1-beta.2".into(),
                 body: None,
                 published_at: None,
-                html_url: "https://github.com/stevennight/NyaSubFusion/releases/tag/v0.10.1-beta.2".into(),
+                html_url: "https://github.com/NyaToriStudio/NyaSubFusion/releases/tag/v0.10.1-beta.2".into(),
                 draft: false,
                 prerelease: true,
                 assets: vec![],
@@ -1069,7 +1069,7 @@ mod tests {
                 tag_name: "v0.10.1-beta.10".into(),
                 body: Some("notes".into()),
                 published_at: None,
-                html_url: "https://github.com/stevennight/NyaSubFusion/releases/tag/v0.10.1-beta.10".into(),
+                html_url: "https://github.com/NyaToriStudio/NyaSubFusion/releases/tag/v0.10.1-beta.10".into(),
                 draft: false,
                 prerelease: true,
                 assets: vec![],
@@ -1078,7 +1078,7 @@ mod tests {
                 tag_name: "v0.10.2-beta.1".into(),
                 body: None,
                 published_at: None,
-                html_url: "https://github.com/stevennight/NyaSubFusion/releases/tag/v0.10.2-beta.1".into(),
+                html_url: "https://github.com/NyaToriStudio/NyaSubFusion/releases/tag/v0.10.2-beta.1".into(),
                 draft: true,
                 prerelease: true,
                 assets: vec![],
@@ -1087,7 +1087,7 @@ mod tests {
                 tag_name: "models-v1".into(),
                 body: None,
                 published_at: None,
-                html_url: "https://github.com/stevennight/NyaSubFusion/releases/tag/models-v1".into(),
+                html_url: "https://github.com/NyaToriStudio/NyaSubFusion/releases/tag/models-v1".into(),
                 draft: false,
                 prerelease: false,
                 assets: vec![],

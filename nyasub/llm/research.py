@@ -18,7 +18,7 @@ from pathlib import Path
 
 from ..env import log
 
-UA = "NyaSubFusion/0.7 (https://github.com/stevennight/NyaSubFusion)"
+UA = "NyaSubFusion/0.7 (https://github.com/NyaToriStudio/NyaSubFusion)"
 TIMEOUT = 15.0
 
 

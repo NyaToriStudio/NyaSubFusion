@@ -301,7 +301,7 @@ def test_roformer_spec_uses_fused_fp16_with_mirror_and_github_fallback():
     assert urls[0] == "https://custom-hf.example/nyatori/mel-band-roformer-vocals-onnx/resolve/main/melband_roformer_vocals_fp16_fused.onnx"
     assert any("hf-mirror.com" in u for u in urls)
     assert any("huggingface.co" in u for u in urls)
-    assert any("github.com/stevennight/NyaSubFusion/releases/download/models-v1/" in u for u in urls)
+    assert any("github.com/NyaToriStudio/NyaSubFusion/releases/download/models-v1/" in u for u in urls)
 
 
 # ---------------- 配置指纹兼容性与切换生效 ----------------
