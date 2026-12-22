@@ -5,6 +5,16 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS runner selection (auto: local -> getmac -> macos-latest)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - local
+          - getmac
+          - macos-latest
 
 permissions: {}
 
@@ -65,13 +75,94 @@ jobs:
           pnpm --dir web typecheck
           pnpm --dir web build
 
+  pick-macos-runner:
+    name: Select macOS runner
+    runs-on: ubuntu-24.04
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+      selected: ${{ steps.pick.outputs.selected }}
+    steps:
+      - name: Pick macOS runner (local -> getmac -> macos-latest)
+        id: pick
+        env:
+          OVERRIDE: ${{ inputs.macos_runner || 'auto' }}
+          GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+          GETMAC_USAGE_TOKEN: ${{ secrets.GETMAC_CLOUD_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          choose() {
+            echo "Selected macOS runner: $1 ($2)"
+            echo "selected=$1" >> "$GITHUB_OUTPUT"
+            echo "runner=$2" >> "$GITHUB_OUTPUT"
+          }
+
+          case "$OVERRIDE" in
+            local)
+              choose "local" '["self-hosted","macOS","ARM64"]'
+              exit 0
+              ;;
+            getmac)
+              choose "getmac" '"getmac"'
+              exit 0
+              ;;
+            macos-latest)
+              choose "macos-latest" '"macos-latest"'
+              exit 0
+              ;;
+          esac
+
+          # 1. Prefer local MacBook Air self-hosted runner when online
+          if [ -n "${GH_TOKEN}" ]; then
+            ONLINE="$(gh api orgs/NyaToriStudio/actions/runners \
+              --jq '[.runners[] | select(.name=="NyatorideMacBook-Air" and .status=="online")] | length' 2>/dev/null || echo 0)"
+            if [ "${ONLINE:-0}" -gt 0 ]; then
+              choose "local" '["self-hosted","macOS","ARM64"]'
+              exit 0
+            fi
+            echo "Local runner NyatorideMacBook-Air is offline."
+          else
+            echo "RUNNER_CHECK_TOKEN unavailable (e.g. fork PR); skipping self-hosted and GetMac."
+            choose "macos-latest" '"macos-latest"'
+            exit 0
+          fi
+
+          # 2. Fallback to GetMac if Usage API reports >= 5 minutes remaining
+          if [ -n "${GETMAC_USAGE_TOKEN}" ]; then
+            RESP_FILE="$(mktemp)"
+            HTTP_CODE="$(curl -sS --max-time 10 -o "$RESP_FILE" -w '%{http_code}' \
+              -H "Authorization: Bearer ${GETMAC_USAGE_TOKEN}" \
+              "https://usage.getmac.io/v1/usage" || echo 000)"
+            if [ "$HTTP_CODE" = "200" ]; then
+              REMAINING="$(jq -r '((.instance_minutes_limit // 0) - (.instance_minutes_used // 0))' "$RESP_FILE" 2>/dev/null || echo 0)"
+              echo "GetMac remaining minutes: ${REMAINING}"
+              if [ "${REMAINING:-0}" -ge 5 ]; then
+                choose "getmac" '"getmac"'
+                exit 0
+              fi
+              echo "GetMac remaining minutes below threshold (<5); falling back to macos-latest."
+            else
+              echo "GetMac Usage API returned HTTP ${HTTP_CODE} (ensure GETMAC_CLOUD_API_KEY is a Usage Monitoring API Key); falling back to macos-latest."
+            fi
+          fi
+
+          # 3. Final fallback to GitHub-hosted macOS runner
+          choose "macos-latest" '"macos-latest"'
+
   tauri:
-    name: Tauri check (${{ matrix.os }})
+    name: Tauri check (${{ matrix.label }})
+    needs: pick-macos-runner
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-2022]
-    runs-on: ${{ matrix.os }}
+        include:
+          - label: ubuntu-24.04
+            runs_on: ubuntu-24.04
+          - label: macos (${{ needs.pick-macos-runner.outputs.selected }})
+            runs_on: ${{ fromJSON(needs.pick-macos-runner.outputs.runner) }}
+          - label: windows-2022
+            runs_on: windows-2022
+    runs-on: ${{ matrix.runs_on }}
     permissions:
       contents: read
     steps:
