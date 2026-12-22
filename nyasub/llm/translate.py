@@ -99,6 +99,8 @@ def make_cue(srcs, orig, tr, tgt, typ, src_lang, fallback=False):
     if typ in ("info", "name", "title"):
         orig = _fix_info_line_order(orig, srcs)
     ts = _timing(srcs)
+    if tr:
+        tr = lang.get(tgt).normalize_orthography(tr)
     cue = {"start": min(s["start"] for s in ts), "end": max(s["end"] for s in ts),
            "type": typ or "dialogue", "sources": [s["id"] for s in srcs],
            "onscreen": any(s["src"] in ("telop", "info") for s in srcs),
@@ -397,6 +399,28 @@ def finalize(cues):
     return cues
 
 
+def normalize_terms_orthography(terms, tgt_pack):
+    """将术语表中的目标语言译法（及中文说明备注）统一归正为目标语言官方规范字形（如 飞騨→飞驒、中嶋雫→中岛雫）。"""
+    if not terms or tgt_pack is None:
+        return terms
+    norm_note = tgt_pack.code.startswith("zh")
+    for i, t in enumerate(terms):
+        if not isinstance(t, dict):
+            continue
+        tr_v = t.get("tr")
+        nt_v = t.get("note")
+        new_tr = tgt_pack.normalize_orthography(tr_v) if isinstance(tr_v, str) and tr_v else tr_v
+        new_nt = tgt_pack.normalize_orthography(nt_v) if (norm_note and isinstance(nt_v, str) and nt_v) else nt_v
+        if new_tr != tr_v or new_nt != nt_v:
+            upd = dict(t)
+            if new_tr != tr_v:
+                upd["tr"] = new_tr
+            if new_nt != nt_v:
+                upd["note"] = new_nt
+            terms[i] = upd
+    return terms
+
+
 def merge_terms(known, new):
     """作品术语表在前（人工确认过的优先），新术语按去空白规范化去重后追加（保留缺失的读音/别名）。"""
     from ..core.glossary import merge_terms as _merge_terms
@@ -452,8 +476,11 @@ def organize_api(items, cfg, cache_dir, src_code, known_terms):
         prompts.glossary_input(items, known_terms),
     )
     terms = merge_terms(known_terms, gl.get("terms"))
+    normalize_terms_orthography(terms, tgt)
     fix_terms(llm, terms, src, tgt, cfg.project.context)
-    glossary = {"summary": gl.get("summary", ""), "terms": terms, "new": len(terms) - len(known_terms or [])}
+    normalize_terms_orthography(terms, tgt)
+    summary_txt = tgt.normalize_orthography(gl.get("summary", "")) if tgt.code.startswith("zh") else gl.get("summary", "")
+    glossary = {"summary": summary_txt, "terms": terms, "new": len(terms) - len(known_terms or [])}
     gl_text = prompts.glossary_text(terms)
 
     skip_sound = bool(cfg.subs.skip_sound_annotations)
@@ -531,6 +558,7 @@ def apply_translation(chunk, result, tgt_code):
     """校验翻译结果：每项 ids 是一条或连续几条（合成一条，见 can_merge）。返回 (翻好的字幕, 没翻到的条目)。
     合并不合规矩、译文是空的，这几条都当没翻到。"""
     pos = {c["id"]: i for i, c in enumerate(chunk)}
+    tgt_pack = lang.get(tgt_code)
     seen, out = set(), []
     for x in (result or {}).get("items") or []:
         if not isinstance(x, dict):
@@ -541,7 +569,7 @@ def apply_translation(chunk, result, tgt_code):
             continue
         ix = sorted(pos[i] for i in ids)
         group = [chunk[i] for i in ix]
-        tr = (x.get("tr") or "").strip().replace(" / ", "\n")
+        tr = tgt_pack.normalize_orthography((x.get("tr") or "").strip().replace(" / ", "\n"))
         if not tr or ix != list(range(ix[0], ix[-1] + 1)) or (len(group) > 1 and not can_merge(group)):
             continue
         seen.update(ids)
@@ -587,11 +615,13 @@ class Asker:
         return self.llm.chat_json(system, prompt)
 
 
-def learn_terms(glossary, res):
+def learn_terms(glossary, res, tgt_pack=None):
     """这一段新定下的译名（术语表里没有的人名等）记下来，后面各段沿用，前后统一。"""
     learned = [dict(t, type=t.get("type") or "人名", note=t.get("note") or "翻译时补充")
                for t in (res or {}).get("new_terms") or [] if isinstance(t, dict) and t.get("src") and t.get("tr")]
     if learned:
+        if tgt_pack is not None:
+            normalize_terms_orthography(learned, tgt_pack)
         glossary["terms"] = merge_terms(glossary["terms"], learned)
 
 
@@ -627,7 +657,7 @@ def translate_chunks(llm, cues, glossary, cfg, src, tgt, tgt_code, frames=None):
             out2, missing2 = apply_translation(chunk, res2, tgt_code)
             if len(missing2) < len(missing):
                 res, out, missing = res2, out2, missing2
-        learn_terms(glossary, res)
+        learn_terms(glossary, res, tgt_pack=tgt)
         done += sorted(out + [dict(c, flags=list(c.get("flags", []))) for c in missing], key=lambda c: (c["start"], c["end"]))
     return done
 
@@ -648,7 +678,9 @@ def translate_api(cues, glossary, items, cfg, cache_dir, src_code, known_terms, 
     n_before = len(cues)
     translation_cfg = cfg.model_copy(deep=True)
     translation_cfg.project.context = _translation_context(cfg.project.context, glossary.get("summary", ""))
+    normalize_terms_orthography(glossary["terms"], tgt)
     fix_terms(llm, glossary["terms"], src, tgt, translation_cfg.project.context)  # 整理时定的译法夹着原文的（旧工程的整理结果）先改好再翻
+    normalize_terms_orthography(glossary["terms"], tgt)
     fixed = {ws_norm(t.get("src")): t for t in glossary["terms"] if ws_norm(t.get("src"))}
     known_terms = [fixed.get(ws_norm(t.get("src")), t) for t in known_terms or []]  # 分组翻按作品术语表重排术语，用改好的那份
     if cfg.llm.grouped:
@@ -664,7 +696,9 @@ def translate_api(cues, glossary, items, cfg, cache_dir, src_code, known_terms, 
     cues = finalize(cues)
     glossary["new"] = len(glossary["terms"]) - len(known_terms or [])
     terms = glossary["terms"]
+    normalize_terms_orthography(terms, tgt)
     fix_terms(llm, terms, src, tgt, translation_cfg.project.context)  # 人物表、翻译时新收的
+    normalize_terms_orthography(terms, tgt)
     gl_text = prompts.glossary_text(terms)
     translate_missing(llm, cues, src, tgt_code, gl_text, translation_cfg)
     by_id = {it["id"]: it for it in items}
@@ -675,6 +709,10 @@ def translate_api(cues, glossary, items, cfg, cache_dir, src_code, known_terms, 
     enforce_terms(llm, cues, terms, src, tgt_code, translation_cfg, frames=frames)
     unify(llm, cues, src, tgt, tgt_code, terms=terms, summary=translation_cfg.project.context, frames=frames)
     fix_leftover(llm, cues, terms, src, tgt, tgt_code, translation_cfg)
+    for c in cues:
+        tr_obj = (c.get("tr") or {}).get(tgt_code)
+        if tr_obj and tr_obj.get("text"):
+            tr_obj["text"] = tgt.normalize_orthography(tr_obj["text"])
 
     for extra in targets[1:]:
         translate_extra(llm, cues, src, extra, tgt_code, gl_text, translation_cfg)
@@ -865,7 +903,7 @@ def enforce_terms(llm, cues, terms, src, tgt_code, cfg, batch=10, frames=None):
                 continue
             old = c["tr"][tgt_code]["text"]
             names = "、".join(f"{s} → {t}" for s, t in miss)
-            new = (x.get("tr") or "").strip().replace(" / ", "\n")
+            new = tgt.normalize_orthography((x.get("tr") or "").strip().replace(" / ", "\n"))
             if x.get("ok") is False or (x.get("ok") is None and not new):
                 autoedit.record(c, "terms", field, old, "", applied=False,
                                 reason=f"没按术语表改（{names}）：{x.get('reason') or '模型判断这里不适用'}")
@@ -918,7 +956,7 @@ def fix_terms(llm, terms, src, tgt, context):
     except Exception as e:
         log(f"  术语表没改成，保持原样：{e}")
         return
-    got = {str(x.get("id")).strip(): (x.get("tr") or "").strip()
+    got = {str(x.get("id")).strip(): tgt.normalize_orthography((x.get("tr") or "").strip())
            for x in res.get("terms", []) or [] if isinstance(x, dict)}
     for k, i in enumerate(bad, 1):
         new = got.get(f"t{k}")
@@ -961,7 +999,7 @@ def fix_leftover(llm, cues, terms, src, tgt, tgt_code, cfg, batch=30):
         except Exception as e:
             log(f"  没改成，保持原样：{e}")
             continue
-        got = {str(x.get("id")): (x.get("tr") or "").strip().replace(" / ", "\n")
+        got = {str(x.get("id")): tgt.normalize_orthography((x.get("tr") or "").strip().replace(" / ", "\n"))
                for x in res.get("items", []) or [] if isinstance(x, dict)}
         for c in group:
             new, old = got.get(c["id"]), tr_of(c)
@@ -1028,7 +1066,7 @@ def resegment(llm, cues, items, src, tgt_code, cfg, batch=15):
         got = {str(x.get("id")): x for x in res.get("items", []) or [] if isinstance(x, dict)}
         for i in group:
             c, g = cues[i], got.get(cues[i]["id"]) or {}
-            o, t = (g.get("orig") or "").strip(), (g.get("tr") or "").strip()
+            o, t = (g.get("orig") or "").strip(), tgt.normalize_orthography((g.get("tr") or "").strip())
             same_text = norm(o.replace("｜", "")) == norm(c["orig"]["text"].replace("｜", ""))
             n = len(segments.pieces(o))
             # 只有一条来源的，合成一屏（不分段）也对；分屏还落在一条字幕中间的不要
@@ -1082,7 +1120,7 @@ def split_long(llm, cues, items, src, tgt_code, cfg, batch=15):
         got = {str(x.get("id")): x for x in res.get("items", []) or [] if isinstance(x, dict)}
         for i in group:
             c, g = cues[i], got.get(cues[i]["id"]) or {}
-            o, t = (g.get("orig") or "").strip(), (g.get("tr") or "").strip()
+            o, t = (g.get("orig") or "").strip(), tgt.normalize_orthography((g.get("tr") or "").strip())
             same_text = norm(o.replace("｜", "")) == norm(c["orig"]["text"].replace("｜", ""))
             if o and t and same_text and len(segments.pieces(o)) == len(segments.pieces(t)) >= 2:
                 c["orig"]["text"], c["tr"][tgt_code] = o, {"text": t}
@@ -1107,7 +1145,7 @@ def translate_missing(llm, cues, src, tgt_code, gl_text, cfg, batch=30):
         except Exception as e:
             log(f"  补翻失败，保留原文：{e}")
             continue
-        got = {str(x.get("id")): (x.get("tr") or "").strip() for x in res.get("items", []) or []}
+        got = {str(x.get("id")): tgt.normalize_orthography((x.get("tr") or "").strip()) for x in res.get("items", []) or []}
         for i in group:
             c = cues[i]
             if got.get(c["id"]):
@@ -1129,7 +1167,7 @@ def translate_extra(llm, cues, src, tgt_code, ref_code, gl_text, cfg, batch=40):
         progress(i, len(todo), f"翻译成{tgt.name}", every=0)
         log(f"翻译成{tgt.name}：{i + 1}~{i + len(group)} / {len(todo)}")
         res = llm.chat_json(system, prompts.extra_target_prompt(group, gl_text, src.code, ref_code))
-        got = {str(x.get("id")): (x.get("tr") or "").strip() for x in res.get("items", []) or []}
+        got = {str(x.get("id")): tgt.normalize_orthography((x.get("tr") or "").strip()) for x in res.get("items", []) or []}
         for c in group:
             if got.get(c["id"]):
                 c["tr"][tgt_code] = {"text": got[c["id"]]}
@@ -1201,7 +1239,7 @@ def retranslate(cfg, cache_dir, cue, context, src_code, tgt_code, terms, instruc
             a = {"tr": a}
         if not isinstance(a, dict) or not (a.get("tr") or "").strip():
             continue
-        o, t = (a.get("orig") or "").strip(), a["tr"].strip()
+        o, t = (a.get("orig") or "").strip(), tgt.normalize_orthography(a["tr"].strip())
         if norm(o.replace("｜", "")) != norm(cur_orig.replace("｜", "")):
             o = cur_orig  # 原文的字被改了：不采用它的原文，保持当前原文
         if len(segments.pieces(o)) != len(segments.pieces(t)):
@@ -1278,7 +1316,7 @@ def retranslate_batch(cfg, cache_dir, all_cues, target_ids, src_code, tgt_code, 
             parts.append(f"## 额外要求 / 参考资料\n{instruction.strip()}")
         parts.append("请按要求输出 JSON。")
         res = llm.chat_json(system, "\n\n".join(parts))
-        got = {str(x.get("id")): (x.get("tr") or "").strip().replace(" / ", "\n")
+        got = {str(x.get("id")): tgt.normalize_orthography((x.get("tr") or "").strip().replace(" / ", "\n"))
                for x in (res.get("items") or []) if isinstance(x, dict)}
         for j in group_idx:
             c = ordered[j]

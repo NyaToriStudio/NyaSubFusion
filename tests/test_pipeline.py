@@ -33,14 +33,14 @@ def test_full_run_two_targets(sample, api_config, fake):
     data = json.loads((sample.with_name("sample.nyasub") / "stages" / "translate.json").read_text(encoding="utf-8"))
     cues = data["cues"]
     assert [c["id"] for c in cues] == ["q1", "q2", "q3", "q4"]
-    assert cues[0]["tr"]["zh-Hans"]["text"].startswith("译:青森県")
+    assert cues[0]["tr"]["zh-Hans"]["text"].startswith("译:青森县")
     assert cues[0]["tr"]["en"]["text"].startswith("EN:")
     assert data["glossary"]["terms"][0]["src"] == "深浦町"
 
     subs = pysubs2.load(str(out))
     first = subs.events[0]
     # 译文在上、原文（自动：画面上没有原文硬字幕时显示）在下
-    assert first.text.startswith("译:青森県")
+    assert first.text.startswith("译:青森县")
     assert "\\N{\\rsub}" in first.text
     assert "main" in subs.styles and "sub" in subs.styles
 
@@ -223,7 +223,7 @@ def test_export_mode_roundtrip(sample, tmp_path, fake):
     assert run(sample, "--no-asr", "--no-ocr", "--translate", "export") == 0
     out = sample.with_name("sample.zh-Hans.ass")
     assert out.exists()
-    assert "译:青森県" in out.read_text(encoding="utf-8-sig")
+    assert "译:青森县" in out.read_text(encoding="utf-8-sig")
 
 
 def test_series_glossary_shared(sample, api_config, fake, isolated_home):

@@ -13,13 +13,16 @@ _ALIASES = {"zh": "zh-Hans", "zh-cn": "zh-Hans", "zh-hans": "zh-Hans", "zh-sg": 
 
 
 class Generic(LanguagePack):
-    """没有专门语言包的语言：按空格断行，不做特殊处理。"""
+    """没有专门语言包的语言：按空格断行，自动归正 Unicode 并拦截东亚脚本残留。"""
     word_based = True
 
     def __init__(self, code):
         self.code = code
         self.name = code
-        self.whisper = code.split("-")[0].lower() or None
+        base = code.split("-")[0].lower()
+        self.whisper = base or None
+        if base not in ("zh", "ja", "ko", "yue", "wuu", "nan", "hak"):
+            self.foreign = re.compile(r"[ぁ-ゖァ-ヺ㐀-鿿가-힣]")
 
 
 def canonical(code: str) -> str:

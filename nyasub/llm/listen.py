@@ -268,8 +268,8 @@ def relisten_one(cue, context_cues, cfg, cache_dir, wav, video, clip_dir, src_pa
     res = llm.chat_json(RELISTEN_SYSTEM, "\n".join(lines), images=images, audio=(audio_path, fmt))
     if llm.usage is not None and not _received(llm.usage, b - a):
         raise RuntimeError(f"接口没有收到音频（{ep['model']} 或当前中转不支持音频输入）")
-    orig = str((res or {}).get("orig") or "").strip()
-    tr = str((res or {}).get("tr") or "").strip()
+    orig = src_pack.normalize_orthography(str((res or {}).get("orig") or "").strip())
+    tr = tgt_pack.normalize_orthography(str((res or {}).get("tr") or "").strip())
     reason = str((res or {}).get("reason") or "").strip()
     if not orig:
         raise RuntimeError("模型没有返回有效原文，请稍后重试")

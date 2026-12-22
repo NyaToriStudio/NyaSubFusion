@@ -63,16 +63,31 @@ def glossary_system(src, tgt, context: str = "", synopsis: str = "", asr_only: b
 
 
 def _script_rule(src, tgt) -> str:
-    """目标语言里不该出现的文字（中文译文里的假名）：术语的译法、译文都不能照抄。"""
+    """目标语言里不该出现的文字与异体字：术语的译法、译文都必须采用目标语言规范字形。"""
+    if tgt.code == "zh-Hans":
+        return (f"tr 里不能出现{src.name}假名，也严禁保留日本新字体/异体字或繁体残字（必须使用《通用规范汉字表》标准汉字，例如「飛騨→飞驒」而非日式字「飞騨」），"
+                f"括号里的当地叫法也要音译 / 意译成规范{tgt.name}。")
+    if tgt.code == "zh-Hant":
+        return (f"tr 里不能出现{src.name}假名、简体字或日本独有新字体（必须使用标准正体汉字，例如「飛騨→飛驒」而非「飛騨」），"
+                f"括号里的当地叫法也要音译 / 意译成规范{tgt.name}。")
     if tgt.foreign is None:
-        return ""
-    return (f"tr 里不能出现{tgt.name}观众看不懂的{src.name}文字（假名），括号里的当地叫法也要音译 / 意译成{tgt.name}。")
+        return f"tr 必须全部采用规范标准的{tgt.name}书写，不得混入{src.name}异体或错码字符。"
+    return (f"tr 里不能出现{tgt.name}观众看不懂的{src.name}文字，全部采用规范标准的{tgt.name}正字法，括号里的当地叫法也要音译 / 意译成{tgt.name}。")
 
 
 def _name_rule(tgt) -> str:
-    if tgt.code.startswith("zh"):
-        return "日本人名有汉字的用原来的汉字（转成简体）；只有假名的，按读音选合适的汉字音译（女性名用常见的女性用字），不要用罗马字母或英文拼写。"
-    return ""
+    if tgt.code == "zh-Hans":
+        return ("日本人名、地名采用中国官方与权威通行标准译名，有汉字的必须转为《通用规范汉字表》标准汉字，"
+                "严禁原样照抄日本新字体/和制异体字（如「飛騨」官方译名为「飞驒」而非「飞騨」，「渋谷→涩谷」「金沢→金泽」「瀬戸→濑户」「中嶋→中岛」「徳→德」「黒→黑」「歩→步」「穂→穗」）；"
+                "只有假名的，按读音选合适的规范汉字音译（女性名用常见的女性用字），不要用罗马字母或英文拼写。")
+    if tgt.code == "zh-Hant":
+        return ("日本人名、地名采用正体中文官方与权威通行标准译名，必须转为标准正体汉字，严禁照抄日本新字体或简体字（如「飛騨→飛驒」「渋谷→澀谷」「金沢→金澤」「徳→德」「黒→黑」）；"
+                "只有假名的按读音选合适的正体汉字音译，不要用罗马字母或英文拼写。")
+    if tgt.code == "ko":
+        return "人名、地名严格按韩国国立国语院外来语表记法（외래어 표기법）转写为标准韩文谚文（如「飛騨→히다」「東京→도쿄」），不得保留汉字或假名。"
+    if tgt.code == "en":
+        return "人名、地名采用国际通行官方英文译名或标准 Hepburn 罗马字（如「飛騨→Hida」「東京→Tokyo」），不得保留任何汉字或假名。"
+    return f"人名、地名采用{tgt.name}官方或权威通行的标准译名与正字法转写，不得保留未转写的源语言字符。"
 
 
 def _sound_annotation_rule(num: int, with_tr: bool = False) -> str:

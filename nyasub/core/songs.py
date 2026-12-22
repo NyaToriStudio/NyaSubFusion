@@ -232,7 +232,7 @@ def translate_whole_song(song: dict, cfg, tgt_codes: list[str] | tuple[str, ...]
                 li = int(x.get("i") if x.get("i") is not None else x.get("index"))
             except (TypeError, ValueError):
                 continue
-            tr_val = _strip_music(str(x.get("tr") or "").strip()).replace(" / ", " ")
+            tr_val = tgt_pack.normalize_orthography(_strip_music(str(x.get("tr") or "").strip()).replace(" / ", " "))
             if 0 <= li < len(lines) and tr_val and not str((lines[li].get("tr") or {}).get(tgt_code) or "").strip():
                 lines[li].setdefault("tr", {})[tgt_code] = tr_val
                 total_filled += 1
@@ -1102,7 +1102,7 @@ def save_translated_songs(cues: list[dict], series_dir: Path | None, tgt_code: s
         song_lines = song.get("lines") or []
         span = ref.get("lines")
         split_role = ref.get("split")
-        tr_text = _strip_music(((c.get("tr") or {}).get(tgt_code) or {}).get("text", ""))
+        tr_text = lang.get(tgt_code).normalize_orthography(_strip_music(((c.get("tr") or {}).get(tgt_code) or {}).get("text", "")))
 
         if isinstance(span, list) and len(span) == 2:
             j0, j1 = span

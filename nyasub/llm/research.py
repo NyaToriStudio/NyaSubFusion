@@ -682,4 +682,13 @@ def research_work(query: str, content_kind: str = "auto", cfg=None, cache_dir=No
                 result["terms"] = list(by_src.values())
             if parsed.get("songs"):
                 result["songs"] = [s for s in parsed["songs"] if isinstance(s, dict) and (s.get("title") or "").strip()]
+    from .. import lang as lang_mod
+    from .translate import normalize_terms_orthography
+
+    raw_tgts = getattr(getattr(rcfg, "project", None), "targets", None) or ["zh-Hans"]
+    primary_tgt_pack = lang_mod.get(lang_mod.canonical(raw_tgts[0]))
+    if result.get("context") and primary_tgt_pack.code.startswith("zh"):
+        result["context"] = primary_tgt_pack.normalize_orthography(result["context"])
+    if result.get("terms"):
+        normalize_terms_orthography(result["terms"], primary_tgt_pack)
     return result

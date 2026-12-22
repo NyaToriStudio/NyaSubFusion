@@ -110,5 +110,10 @@ def import_jobs(job_dir: Path, cfg, src_code, known_terms):
     if gp.exists():
         gl = parse_json(gp.read_text(encoding="utf-8"))
     terms = merge_terms(known_terms, gl.get("terms"))
-    glossary = {"summary": gl.get("summary", ""), "terms": terms, "new": len(terms) - len(known_terms or [])}
+    from .translate import normalize_terms_orthography
+
+    tgt_pack = lang.get(tgt_code)
+    normalize_terms_orthography(terms, tgt_pack)
+    summary_txt = tgt_pack.normalize_orthography(gl.get("summary", "")) if tgt_pack.code.startswith("zh") else gl.get("summary", "")
+    glossary = {"summary": summary_txt, "terms": terms, "new": len(terms) - len(known_terms or [])}
     return finalize(all_cues), missing_jobs, glossary

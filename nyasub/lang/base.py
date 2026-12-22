@@ -45,21 +45,32 @@ class LanguagePack:
         """译文里夹着不属于这门语言的文字（翻译时照抄了原文）。orig：原文，原文里本来就有的不算。"""
         return bool(self.foreign and self.foreign.search(text or ""))
 
+    def normalize_orthography(self, text: str) -> str:
+        """将目标语言文本归正为该语言的官方规范字形与标准 Unicode 编码（NFC、兼容汉字归正、去零宽控制符等）。"""
+        from . import orthography
+
+        if not text:
+            return text
+        return orthography.normalize_alphabetic(text) if self.word_based else orthography.normalize_universal(text)
+
     # ---------- 给大模型的说明 ----------
     def prompt_source_notes(self, with_tr=True) -> str:
         """作为源语言时，给大模型的额外说明（字幕习惯、方言等）。"""
         return ""
 
     def prompt_target_rules(self, opts: dict) -> str:
-        """作为目标语言时的长度、标点要求。"""
+        """作为目标语言时的长度、标点与正字法要求。"""
         n = int(opts.get("line_chars") or self.line_chars)
         unit = "个字符" if self.word_based else "个字"
-        return f"字幕长度：每行不超过 {n} {unit}，每条最多 2 行（行之间用换行符，JSON 里写作 \\n）。" + LINE_RULES
+        lname = self.name or self.code or "目标语言"
+        orth = f"用字与译名规范：全部采用规范标准的{lname}正字法及官方/权威通行标准译名，严禁混入源语言的异体字、错码字符或未译原文。"
+        return f"字幕长度：每行不超过 {n} {unit}，每条最多 2 行（行之间用换行符，JSON 里写作 \\n）。" + LINE_RULES + orth
 
     # ---------- 显示前的规范化 ----------
     def display(self, text: str, opts: dict) -> str:
-        """去掉多余空白；按词计的语言把换行并成空格，之后统一重新断行。"""
-        lines = [l.strip() for l in (text or "").replace("\\N", "\n").split("\n")]
+        """先归正规范字形，再去掉多余空白；按词计的语言把换行并成空格，之后统一重新断行。"""
+        normed = self.normalize_orthography(text or "")
+        lines = [l.strip() for l in normed.replace("\\N", "\n").split("\n")]
         joiner = " " if self.word_based else ""
         return joiner.join(l for l in lines if l)
 

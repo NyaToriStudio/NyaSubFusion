@@ -2,7 +2,7 @@ import re
 import unicodedata
 from functools import lru_cache
 
-from . import ruby
+from . import orthography, ruby
 from .base import LINE_RULES, LanguagePack
 
 _MID = re.compile(r"[，。；]+")
@@ -87,21 +87,28 @@ class Chinese(LanguagePack):
             out[pos] = max(out.get(pos, 0), 2 if pause else 1)
         return out
 
+    def normalize_orthography(self, text: str) -> str:
+        return orthography.normalize_zh_hans(text)
+
     def prompt_target_rules(self, opts):
         n = int(opts.get("line_chars") or self.line_chars)
         punct = ("句末不加句号、逗号；句中的逗号、句号用一个空格代替；问号、感叹号、省略号、引号、书名号照常保留。"
                  if opts.get("comma_to_space", True) else "句末不加句号、逗号；句中标点照常保留。")
+        orth = ("用字与译名规范：严格使用《通用规范汉字表》标准简体汉字及官方/权威通行标准译名，"
+                "严禁在中文里保留日本新字体/和制异体字或繁体残字（例如「飛騨」须用官方规范字「飞驒」而非日式字「飞騨」，"
+                "「渋谷→涩谷」「金沢→金泽」「瀬戸→濑户」「中嶋→中岛」「徳→德」「黒→黑」「歩→步」「穂→穗」）。")
         return (f"字幕长度：中文每行不超过 {n} 个字，每条最多 2 行（行之间用换行符，JSON 里写作 \\n）。"
                 + LINE_RULES +
-                f"中文字幕标点规范：{punct}方言台词译成自然的口语，不要加注释；旁白译得书面、流畅一些。")
+                f"中文字幕标点规范：{punct}方言台词译成自然的口语，不要加注释；旁白译得书面、流畅一些。{orth}")
 
     def display(self, text, opts):
+        normed = self.normalize_orthography(text or "")
         if opts.get("keep_punct"):
-            lines = [line.strip() for line in (text or "").replace("\\N", "\n").split("\n")]
+            lines = [line.strip() for line in normed.replace("\\N", "\n").split("\n")]
             return "\n".join(line for line in lines if line)
         comma_to_space = opts.get("comma_to_space", True)
         lines = []
-        for line in (text or "").replace("\\N", "\n").split("\n"):
+        for line in normed.replace("\\N", "\n").split("\n"):
             line = _TAIL.sub("", line.strip())
             line = _MID.sub("　", line) if comma_to_space else re.sub(r"[。]+", "　", line)
             line = re.sub(r"[　 ]{2,}", "　", line).strip("　 ")
@@ -177,3 +184,23 @@ class ChineseTraditional(Chinese):
     code = "zh-Hant"
     name = "繁体中文"
     ocr_lang = "chinese_cht"
+
+    def normalize_orthography(self, text: str) -> str:
+        return orthography.normalize_zh_hant(text)
+
+    def leftover(self, text, orig=""):
+        if super().leftover(text, orig):
+            return True
+        # 一对多歧义纯简体字（如 发→發/髮、脏→臟/髒、钟→鐘/鍾）：不盲猜单字替换，触发上下文校对消除残留简字
+        orig_set = set(orig or "")
+        return any(ch not in orig_set for ch in orthography.ZH_HANT_AMBIG_SIMP_RE.findall(text or ""))
+
+    def prompt_target_rules(self, opts):
+        n = int(opts.get("line_chars") or self.line_chars)
+        punct = ("句末不加句号、逗号；句中的逗号、句号用一个空格代替；问号、感叹号、省略号、引号、书名号照常保留。"
+                 if opts.get("comma_to_space", True) else "句末不加句号、逗号；句中标点照常保留。")
+        orth = ("用字与译名规范：严格使用标准正体中文（繁体）字形及官方/权威通行标准译名，"
+                "严禁混入简体字或日本独有新字体（例如「飛騨」须作「飛驒」而非「飛騨」，「渋谷→澀谷」「金沢→金澤」「徳→德」「黒→黑」「歩→步」）。")
+        return (f"字幕长度：繁体中文每行不超过 {n} 个字，每条最多 2 行（行之间用换行符，JSON 里写作 \\n）。"
+                + LINE_RULES +
+                f"中文字幕标点规范：{punct}方言台词译成自然的口语，不要加注释；旁白译得书面、流畅一些。{orth}")

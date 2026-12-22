@@ -198,10 +198,14 @@ def run(deep, plain, cues, cfg, src, tgt, tgt_code, glossary, known_terms, frame
         log(f"  人物表没整理出来（{str(e)[:150]}），不带人物表翻")
         cast = []
     names = [(n, ch) for ch in cast for n in ch["names"]]
+    for n, ch in names:
+        n["tr"] = tgt.normalize_orthography(n["tr"])
+        if tgt.code.startswith("zh") and ch.get("who"):
+            ch["who"] = tgt.normalize_orthography(ch["who"])
     tmp = [{"src": n["src"], "tr": n["tr"], "type": ch["kind"] or "人名", "note": ch["who"]} for n, ch in names]
     fix_terms(plain, tmp, src, tgt, cfg.project.context)  # 「孫太郎（ヘビトンボ）」→“孙太郎（dobsonfly幼虫）”这种
     for (n, _), t in zip(names, tmp):
-        n["tr"] = t["tr"]
+        n["tr"] = tgt.normalize_orthography(t["tr"])
     if cast:
         log("  " + "；".join("、".join(f"{n['src']}→{n['tr']}" for n in ch["names"][:4]) for ch in cast[:12])
             + ("……" if len(cast) > 12 else ""))
