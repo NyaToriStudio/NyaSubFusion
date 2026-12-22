@@ -9,6 +9,16 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: "macOS runner selection (auto: local ARM64 -> getmac -> macos-latest)"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - local
+          - getmac
+          - macos-latest
 
 permissions: {}
 
@@ -82,9 +92,83 @@ jobs:
           pnpm --dir web install --frozen-lockfile
           pnpm --dir web typecheck
 
+  pick-macos-runner:
+    name: Select macOS ARM64 runner
+    runs-on: ubuntu-24.04
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+      selected: ${{ steps.pick.outputs.selected }}
+    steps:
+      - name: Pick macOS ARM64 runner (local -> getmac -> macos-latest)
+        id: pick
+        env:
+          OVERRIDE: ${{ inputs.macos_runner || 'auto' }}
+          GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+          GETMAC_USAGE_TOKEN: ${{ secrets.GETMAC_CLOUD_API_KEY }}
+        run: |
+          set -euo pipefail
+
+          choose() {
+            echo "Selected macOS runner: $1 ($2)"
+            echo "selected=$1" >> "$GITHUB_OUTPUT"
+            echo "runner=$2" >> "$GITHUB_OUTPUT"
+          }
+
+          case "$OVERRIDE" in
+            local)
+              choose "local-arm64" '["self-hosted","macOS","ARM64"]'
+              exit 0
+              ;;
+            getmac)
+              choose "getmac" '"getmac"'
+              exit 0
+              ;;
+            macos-latest)
+              choose "macos-latest" '"macos-latest"'
+              exit 0
+              ;;
+          esac
+
+          # 1. Prefer any online self-hosted macOS ARM64 runner
+          if [ -n "${GH_TOKEN}" ]; then
+            ARM64_ONLINE="$(gh api orgs/NyaToriStudio/actions/runners \
+              --jq '[.runners[] | select(.status=="online" and (.labels | map(.name) | (index("macOS") and index("ARM64"))))] | length' 2>/dev/null || echo 0)"
+            if [ "${ARM64_ONLINE:-0}" -gt 0 ]; then
+              choose "local-arm64" '["self-hosted","macOS","ARM64"]'
+              exit 0
+            fi
+            echo "No online self-hosted macOS ARM64 runner found."
+          else
+            echo "RUNNER_CHECK_TOKEN unavailable; falling back to macos-latest."
+            choose "macos-latest" '"macos-latest"'
+            exit 0
+          fi
+
+          # 2. Fallback to GetMac if Usage API reports >= 5 minutes remaining
+          if [ -n "${GETMAC_USAGE_TOKEN}" ]; then
+            RESP_FILE="$(mktemp)"
+            HTTP_CODE="$(curl -sS --max-time 10 -o "$RESP_FILE" -w '%{http_code}' \
+              -H "Authorization: Bearer ${GETMAC_USAGE_TOKEN}" \
+              "https://usage.getmac.io/v1/usage" || echo 000)"
+            if [ "$HTTP_CODE" = "200" ]; then
+              REMAINING="$(jq -r '((.instance_minutes_limit // 0) - (.instance_minutes_used // 0))' "$RESP_FILE" 2>/dev/null || echo 0)"
+              echo "GetMac remaining minutes: ${REMAINING}"
+              if [ "${REMAINING:-0}" -ge 5 ]; then
+                choose "getmac" '"getmac"'
+                exit 0
+              fi
+              echo "GetMac remaining minutes below threshold (<5); falling back to macos-latest."
+            else
+              echo "GetMac Usage API returned HTTP ${HTTP_CODE}; falling back to macos-latest."
+            fi
+          fi
+
+          # 3. Final fallback to GitHub-hosted macOS ARM64 runner
+          choose "macos-latest" '"macos-latest"'
+
   build:
     name: Build ${{ matrix.label }}
-    needs: verify
+    needs: [verify, pick-macos-runner]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -98,7 +182,7 @@ jobs:
             uv_extras: --extra asr --extra ocr --extra lang --extra server --group packaging
             tauri_args: --bundles nsis
           - label: macos_arm64
-            os: macos-latest
+            os: ${{ fromJSON(needs.pick-macos-runner.outputs.runner) }}
             target: aarch64-apple-darwin
             uv_extras: --extra asr --extra ocr --extra lang --extra server --extra mlx --group packaging
             tauri_args: --config src-tauri/tauri.macos.conf.json --bundles app
@@ -121,8 +205,12 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
-          brew install cmake pkg-config nasm libass freetype harfbuzz fribidi fontconfig zimg x264 x265 opus lame webp
-          bash packaging/build_ffmpeg_macos.sh
+          if [ -x "$HOME/.local/ffbuild/bin/ffmpeg" ] && "$HOME/.local/ffbuild/bin/ffmpeg" -hide_banner -decoders | grep -q "libaribcaption"; then
+            echo "Reusing prebuilt ffmpeg from $HOME/.local/ffbuild/bin"
+          else
+            brew install cmake pkg-config nasm libass freetype harfbuzz fribidi fontconfig zimg x264 x265 opus lame webp
+            bash packaging/build_ffmpeg_macos.sh
+          fi
           echo "$HOME/.local/ffbuild/bin" >> "$GITHUB_PATH"
 
       - name: Set up uv
