@@ -1,6 +1,6 @@
 // 作品页：一部作品的东西放一起——各集、默认设置（新建这部作品的集时复制一份）、各集共用的节目说明和术语。
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { api, isCancelledError } from "../api";
 import { Modal } from "../components/Modal";
 import { SongLookupPanel } from "../components/SongLookupModal";
 import { TemplateEditor } from "../components/TemplateEditor";
@@ -17,6 +17,7 @@ function SeriesSongsPanel({ name }: { name: string }) {
   const [songs, setSongs] = useState<SongItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [translatingId, setTranslatingId] = useState<string | null>(null);
   const [editing, setEditing] = useState<SongItem | null>(null);
   const [panelKey, setPanelKey] = useState(0);
 
@@ -29,15 +30,43 @@ function SeriesSongsPanel({ name }: { name: string }) {
   const saveSong = async (song: SongItem) => {
     setSaving(true);
     try {
-      const r = await api.upsertSeriesSong(name, song);
+      const r = await s.runOp(
+        `保存并整首翻译《${song.title}》`,
+        (op) => api.upsertSeriesSong(name, song, true, op),
+        { detail: "正在入库并统一补齐整首译文…" },
+      );
       setSongs(r.songs ?? []);
       setEditing(null);
       setPanelKey((k) => k + 1);
-      s.toast(`已保存《${r.song.title}》（${r.song.lines.length} 句），后续各集将自动对齐复用`);
+      const trNote = r.translated && r.translated > 0 ? `，已统一翻译 ${r.translated} 句` : "";
+      s.toast(`已保存《${r.song.title}》（${r.song.lines.length} 句${trNote}），后续各集将自动对齐复用`);
     } catch (e) {
-      s.setError((e as Error).message);
+      if (!isCancelledError(e)) s.setError((e as Error).message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const translateSong = async (sg: SongItem) => {
+    const sid = sg.id || sg.title;
+    if (!sid || translatingId) return;
+    setTranslatingId(sid);
+    try {
+      const r = await s.runOp(
+        `补齐《${sg.title}》整首译文`,
+        (op) => api.translateSeriesSong(name, sid, undefined, op),
+        { detail: "正在一次性连贯翻译未译歌词行…" },
+      );
+      setSongs(r.songs ?? []);
+      if (editing && (editing.id === sg.id || editing.title === sg.title)) {
+        setEditing(r.song);
+        setPanelKey((k) => k + 1);
+      }
+      s.toast(r.translated > 0 ? `《${r.song.title}》已补齐 ${r.translated} 句标准译文` : `《${r.song.title}》所有行均已有译文`);
+    } catch (e) {
+      if (!isCancelledError(e)) s.setError((e as Error).message);
+    } finally {
+      setTranslatingId(null);
     }
   };
 
@@ -56,7 +85,7 @@ function SeriesSongsPanel({ name }: { name: string }) {
       <div className="card">
         <div className="row" style={{ marginBottom: 8 }}>
           <b>作品歌曲库（跨集复用 OP / ED / 插曲）</b>
-          <span className="hint">按实际唱到的歌词片段自动模糊对齐，不绑死集数；首次翻译后自动沉淀译文并跨集锁定</span>
+          <span className="hint">入库即一次性整首连贯翻完（重复副歌强制同译），各集按实际唱到的片段自动模糊对齐并锁定译文</span>
         </div>
         {loading ? <div className="dim">加载中…</div> : songs.length === 0 ? (
           <div className="dim">还没有收录歌曲。在下方输入歌名（+ 歌手）即可自动搜词并结构化入库，运行翻译时也会自动辨曲入库。</div>
@@ -65,18 +94,30 @@ function SeriesSongsPanel({ name }: { name: string }) {
             <thead><tr><th>歌名</th><th>歌手</th><th>类型</th><th>句数 / 译文</th><th>来源</th><th /></tr></thead>
             <tbody>
               {songs.map((sg) => {
+                const totalLines = sg.lines?.length ?? 0;
                 const trCount = (sg.lines ?? []).filter((ln) => Object.values(ln.tr ?? {}).some((v) => v?.trim())).length;
                 const hasLrc = (sg.lines ?? []).some((ln) => ln.t !== undefined);
+                const sid = sg.id || sg.title;
+                const busyTr = translatingId === sid;
                 return (
-                  <tr key={sg.id || sg.title}>
+                  <tr key={sid}>
                     <td><b>{sg.title}</b>{hasLrc && <span className="chip ok mini" style={{ marginLeft: 6 }}>LRC</span>}</td>
                     <td>{sg.artist || "—"}</td>
                     <td><span className="chip mini">{sg.role || "song"}</span></td>
-                    <td>{sg.lines?.length ?? 0} 句{trCount > 0 ? <span className="dim">（已锁译 {trCount} 句）</span> : ""}</td>
+                    <td>{totalLines} 句{trCount > 0 ? <span className="dim">（已锁译 {trCount} 句）</span> : <span className="dim">（未译）</span>}</td>
                     <td><span className="dim">{sg.source || "manual"}</span></td>
                     <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                      <button className="btn sm" onClick={() => { setEditing(sg); setPanelKey((k) => k + 1); }}>查看/编辑</button>{" "}
-                      <button className="btn sm ghost" onClick={() => removeSong(sg.id || "")}>删除</button>
+                      {trCount < totalLines && (
+                        <>
+                          <button className="btn sm" disabled={!!translatingId || saving}
+                                  title="调用大模型把这首歌未译的行一次性连贯补齐（保留已有译文行，重复副歌同译）"
+                                  onClick={() => void translateSong(sg)}>
+                            {busyTr ? "翻译中…" : `🌐 补齐译文（${totalLines - trCount}）`}
+                          </button>{" "}
+                        </>
+                      )}
+                      <button className="btn sm" disabled={!!translatingId} onClick={() => { setEditing(sg); setPanelKey((k) => k + 1); }}>查看/编辑</button>{" "}
+                      <button className="btn sm ghost" disabled={!!translatingId} onClick={() => removeSong(sg.id || "")}>删除</button>
                     </td>
                   </tr>
                 );

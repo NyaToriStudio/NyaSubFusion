@@ -1140,6 +1140,7 @@ export function EditorPage() {
       {songSheetCue && songSheetCue.song_ref && s.pid && (
         <SongSheetModal
           pid={s.pid}
+          seriesName={String(s.config?.effective?.project?.series ?? "")}
           cue={songSheetCue}
           target={target}
           playhead={time}
@@ -2361,8 +2362,9 @@ function SpeakerModal({
   );
 }
 
-function SongSheetModal({ pid, cue, target, playhead, indexMap, onClose, onJumpCue, onApplied }: {
+function SongSheetModal({ pid, seriesName, cue, target, playhead, indexMap, onClose, onJumpCue, onApplied }: {
   pid: string;
+  seriesName: string;
   cue: Cue;
   target: string;
   playhead: number;
@@ -2382,26 +2384,28 @@ function SongSheetModal({ pid, cue, target, playhead, indexMap, onClose, onJumpC
 
   const songKey = cue.song_ref?.id || cue.song_ref?.title || "";
 
-  useEffect(() => {
-    let alive = true;
+  const loadSheet = useCallback((resetPicked: boolean) => {
     setLoading(true);
     setErr(null);
-    api.songSheet(pid, songKey, cue.id)
+    return api.songSheet(pid, songKey, cue.id)
       .then((res) => {
-        if (!alive) return;
         setSheet(res);
-        const gapSet = new Set(res.lines.filter((l) => l.in_gap).map((l) => l.index));
-        setPicked(gapSet);
+        if (resetPicked) {
+          const gapSet = new Set(res.lines.filter((l) => l.in_gap).map((l) => l.index));
+          setPicked(gapSet);
+        }
       })
       .catch((e) => {
-        if (!alive) return;
         setErr((e as Error).message);
       })
       .finally(() => {
-        if (alive) setLoading(false);
+        setLoading(false);
       });
-    return () => { alive = false; };
   }, [pid, songKey, cue.id]);
+
+  useEffect(() => {
+    void loadSheet(true);
+  }, [loadSheet]);
 
   const toggleLine = (idx: number) => {
     setPicked((prev) => {
@@ -2414,22 +2418,46 @@ function SongSheetModal({ pid, cue, target, playhead, indexMap, onClose, onJumpC
 
   const gapIndices = useMemo(() => (sheet?.lines ?? []).filter((l) => l.in_gap).map((l) => l.index), [sheet]);
   const unmatchedCount = useMemo(() => (sheet?.lines ?? []).filter((l) => l.matched_cues.length === 0).length, [sheet]);
+  const missingTrCount = useMemo(
+    () => (sheet?.lines ?? []).filter((l) => !(l.tr[target] ?? "").trim()).length,
+    [sheet, target],
+  );
   const matchedCount = (sheet?.lines.length ?? 0) - unmatchedCount;
   const activeSpan = cue.song_ref?.lines;
+  const sortedPicked = useMemo(() => [...picked].sort((a, b) => a - b), [picked]);
+  const pickedOrderMap = useMemo(() => new Map(sortedPicked.map((idx, order) => [idx, order])), [sortedPicked]);
 
   const resolveSpan = (lnIdx: number, orderInBatch: number): [number, number] => {
     const ln = sheet?.lines[lnIdx];
-    if (!usePlayhead && ln && ln.est_start != null && ln.est_end != null) {
+    const isMatched = (ln?.matched_cues.length ?? 0) > 0;
+    if (!usePlayhead && !isMatched && ln && ln.est_start != null && ln.est_end != null) {
       return [ln.est_start, ln.est_end];
     }
     const base = Math.max(0, Math.round(playhead * 100) / 100) + orderInBatch * 3.0;
     return [Math.round(base * 1000) / 1000, Math.round((base + 2.8) * 1000) / 1000];
   };
 
+  const runTranslateWholeSong = async () => {
+    if (!sheet || !seriesName || busy) return;
+    setBusy(true);
+    try {
+      const r = await s.runOp(
+        `整首翻译《${sheet.song.title}》`,
+        (op) => api.translateSeriesSong(seriesName, sheet.song.id, target, op),
+        { detail: "正在连贯翻译词库未译行…" },
+      );
+      await loadSheet(false);
+      s.toast(r.translated > 0 ? `已补齐《${sheet.song.title}》词库译文（${r.translated} 句）` : "词库所有行均已有译文");
+    } catch (e) {
+      if (!isCancelledError(e)) s.setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const runInsert = async () => {
-    if (!sheet || picked.size === 0 || busy) return;
-    const sorted = [...picked].sort((a, b) => a - b);
-    const items = sorted.map((line_index, idx) => {
+    if (!sheet || sortedPicked.length === 0 || busy) return;
+    const items = sortedPicked.map((line_index, idx) => {
       const [start, end] = resolveSpan(line_index, idx);
       return { line_index, start, end };
     });
@@ -2442,7 +2470,7 @@ function SongSheetModal({ pid, cue, target, playhead, indexMap, onClose, onJumpC
       );
       const parts = [`已补录 ${r.inserted} 句《${sheet.song.title}》歌词`];
       if (r.locked > 0) parts.push(`复用词库译文 ${r.locked} 句`);
-      if (r.translated > 0) parts.push(`新译并入库 ${r.translated} 句`);
+      if (r.translated > 0) parts.push(`整首补译入库 ${r.translated} 句`);
       parts.push("Ctrl+Z 可撤销");
       await onApplied(r, r.inserted_ids?.[0] ?? null, parts.join(" · "));
     } catch (e) {
@@ -2453,7 +2481,7 @@ function SongSheetModal({ pid, cue, target, playhead, indexMap, onClose, onJumpC
   };
 
   return (
-    <Modal onClose={() => { if (!busy) onClose(); }} width={660}>
+    <Modal onClose={() => { if (!busy) onClose(); }} width={680}>
       <div className="col" style={{ gap: 10 }}>
         <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
           <h3 style={{ margin: 0 }}>♪ 《{sheet?.song.title ?? cue.song_ref?.title}》完整歌词与补漏</h3>
@@ -2465,6 +2493,14 @@ function SongSheetModal({ pid, cue, target, playhead, indexMap, onClose, onJumpC
             <span className="dim" style={{ fontSize: 12 }}>
               本段已对上 {matchedCount} / {sheet.lines.length} 行
             </span>
+          )}
+          <span className="sp" />
+          {sheet && seriesName && missingTrCount > 0 && (
+            <button type="button" className="btn sm" disabled={busy}
+                    title="一次性将这首歌在词库中的所有未译行整首连贯翻完（保留已锁译行、重复副歌强制同译）"
+                    onClick={() => void runTranslateWholeSong()}>
+              🌐 补齐词库整首译文（{missingTrCount}）
+            </button>
           )}
         </div>
 
@@ -2480,7 +2516,7 @@ function SongSheetModal({ pid, cue, target, playhead, indexMap, onClose, onJumpC
         ) : sheet ? (
           <>
             <div className="row wrap" style={{ gap: 8, fontSize: 12 }}>
-              <span className="dim">勾选本段漏听的歌词行，按 LRC / 相邻句自动推算时间一键补录（直接复用词库标准原文与已有译文）：</span>
+              <span className="dim">勾选要补录的歌词行（未用行按 LRC/相邻句预估时间插入；已用行若节目剪辑重复唱到，也可再次勾选插在当前播放头）：</span>
               <span className="sp" />
               {gapIndices.length > 0 && (
                 <button type="button" className="btn sm" disabled={busy}
@@ -2502,7 +2538,8 @@ function SongSheetModal({ pid, cue, target, playhead, indexMap, onClose, onJumpC
                 const isChecked = picked.has(ln.index);
                 const isCurrent = Array.isArray(activeSpan) && ln.index >= activeSpan[0] && ln.index < activeSpan[1];
                 const trText = ln.tr[target] ?? "";
-                const [estS, estE] = !isMatched ? resolveSpan(ln.index, 0) : [0, 0];
+                const batchOrder = pickedOrderMap.get(ln.index) ?? 0;
+                const [estS, estE] = resolveSpan(ln.index, batchOrder);
                 return (
                   <div key={ln.index}
                        className="row"
@@ -2511,40 +2548,43 @@ function SongSheetModal({ pid, cue, target, playhead, indexMap, onClose, onJumpC
                          padding: "6px 8px",
                          borderRadius: 6,
                          alignItems: "flex-start",
-                         background: isCurrent ? "var(--bg3)" : isChecked ? "rgba(80, 160, 255, 0.12)" : ln.in_gap ? "rgba(255, 180, 60, 0.08)" : "transparent",
+                         background: isChecked ? "rgba(80, 160, 255, 0.14)" : isCurrent ? "var(--bg3)" : ln.in_gap ? "rgba(255, 180, 60, 0.08)" : "transparent",
                          border: isCurrent ? "1px solid var(--acc)" : "1px solid transparent",
-                         opacity: isMatched && !isCurrent ? 0.82 : 1,
+                         opacity: isMatched && !isCurrent && !isChecked ? 0.85 : 1,
                        }}>
                     <div style={{ width: 22, paddingTop: 2, textAlign: "center" }}>
-                      {isMatched ? (
-                        <span className="dim" title="本段已有对应字幕" style={{ fontSize: 12 }}>✓</span>
-                      ) : (
-                        <input type="checkbox" checked={isChecked} disabled={busy}
-                               onChange={() => toggleLine(ln.index)} />
-                      )}
+                      <input type="checkbox" checked={isChecked} disabled={busy}
+                             title={isMatched ? "本段已使用过此句；勾选后可在当前播放头位置再次插入一句（应对剪辑重复）" : "勾选补录此句"}
+                             onChange={() => toggleLine(ln.index)} />
                     </div>
                     <span className="dim" style={{ minWidth: 26, fontSize: 11.5, paddingTop: 2 }}>{ln.index + 1}.</span>
-                    <div className="col" style={{ flex: 1, gap: 2, cursor: isMatched ? "default" : "pointer" }}
-                         onClick={() => { if (!isMatched && !busy) toggleLine(ln.index); }}>
+                    <div className="col" style={{ flex: 1, gap: 2, cursor: busy ? "default" : "pointer" }}
+                         onClick={() => { if (!busy) toggleLine(ln.index); }}>
                       <div className="row wrap" style={{ gap: 6 }}>
                         <span className="ja" style={{ fontSize: 13 }}>{ln.orig}</span>
+                        {isMatched && <span className="chip mini" style={{ opacity: 0.75 }}>已用</span>}
                         {ln.in_gap && <span className="chip mini warn">段内漏句</span>}
                         {!isMatched && trText && <span className="chip mini ok">词库已有译文</span>}
                       </div>
                       {trText ? (
                         <div className="dim" style={{ fontSize: 12 }}>{trText}</div>
                       ) : (
-                        !isMatched && <div className="dim" style={{ fontSize: 11.5, fontStyle: "italic" }}>（词库暂无此句译文）</div>
+                        <div className="dim" style={{ fontSize: 11.5, fontStyle: "italic" }}>（词库暂无此句译文）</div>
                       )}
                     </div>
-                    <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+                    <div className="row wrap" style={{ gap: 4, flexShrink: 0, justifyContent: "flex-end", maxWidth: 220 }}>
+                      {isMatched && isChecked && (
+                        <span className="chip mini acc" title="再次补录时将插在当前播放头时间（插入后可在时间轴微调）">
+                          + 播放头 {fmt(estS)}
+                        </span>
+                      )}
                       {isMatched ? (
                         ln.matched_cues.map((mc) => {
                           const num = indexMap.get(mc.id);
                           return (
                             <button key={mc.id} type="button" className="btn sm ghost" disabled={busy}
                                     title={`点击跳转到字幕 #${num ?? mc.id}（${fmt(mc.start)} → ${fmt(mc.end)}）`}
-                                    onClick={() => onJumpCue(mc.id)}>
+                                    onClick={(e) => { e.stopPropagation(); onJumpCue(mc.id); }}>
                               #{num ?? mc.id} · {fmt(mc.start)}
                             </button>
                           );
@@ -2564,13 +2604,13 @@ function SongSheetModal({ pid, cue, target, playhead, indexMap, onClose, onJumpC
               <label className="row" style={{ gap: 6, cursor: "pointer" }}>
                 <input type="checkbox" checked={translateMissing} disabled={busy}
                        onChange={(e) => setTranslateMissing(e.target.checked)} />
-                <span>词库缺失译文时自动调用大模型补译并存回歌曲库</span>
+                <span>词库有未译行时自动整首统一补译并存回歌曲库</span>
               </label>
               <label className="row" style={{ gap: 6, cursor: "pointer" }}
-                     title="勾选后忽略 LRC/相邻句预估时间，直接从当前视频播放头位置开始顺序插入">
+                     title="勾选后忽略 LRC/相邻句预估时间，所有勾选行统一从当前视频播放头位置开始顺序插入">
                 <input type="checkbox" checked={usePlayhead} disabled={busy}
                        onChange={(e) => setUsePlayhead(e.target.checked)} />
-                <span>插在当前播放头（{fmt(playhead)}）而非预估时间</span>
+                <span>全部插在当前播放头（{fmt(playhead)}）而非预估时间</span>
               </label>
             </div>
 

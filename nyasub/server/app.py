@@ -1210,17 +1210,60 @@ def create_app(token: str | None = None) -> FastAPI:
         songs_mod.save_songs(config_mod.series_dir(name), items)
         return {"series": name, "songs": items}
 
+    def _series_cfg_and_targets(series_name: str):
+        sdir = config_mod.series_dir(series_name)
+        st = sdir / "series.toml"
+        cfg, _ = config_mod.load(st if st.is_file() else None)
+        if not cfg.project.series:
+            cfg.project.series = series_name
+        targets = [lang.canonical(t) for t in (cfg.project.targets or ["zh-Hans"]) if t] or ["zh-Hans"]
+        return sdir, cfg, targets
+
     @app.post("/api/series/{name}/songs/upsert")
     def upsert_series_song(name: str, body: dict = Body(...)):
-        """新增或更新单首歌曲到作品歌曲库（自动保留相同原文行的既有译文）。"""
+        """新增或更新单首歌曲到作品歌曲库（自动保留相同原文行的既有译文；默认一次性整首补齐未译行）。"""
         from ..core import songs as songs_mod
 
         song_in = body.get("song") if isinstance(body.get("song"), dict) else body
+        translate_missing = bool(body.get("translate_missing", True)) if isinstance(body, dict) else True
+        sdir, cfg, targets = _series_cfg_and_targets(name)
         try:
-            saved = songs_mod.upsert_song(config_mod.series_dir(name), song_in)
+            saved = songs_mod.upsert_song(sdir, song_in)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
-        return {"series": name, "song": saved, "songs": songs_mod.load_songs(config_mod.series_dir(name))}
+        translated = 0
+        if translate_missing and cfg.llm_mode() == "api":
+            env.op_stage(f"统一翻译《{saved['title']}》整首歌词…")
+            translated = songs_mod.translate_whole_song(saved, cfg, targets)
+            if translated > 0:
+                saved = songs_mod.upsert_song(sdir, saved)
+        return {"series": name, "song": saved, "songs": songs_mod.load_songs(sdir), "translated": translated}
+
+    @app.post("/api/series/{name}/songs/{song_id}/translate")
+    def translate_series_song(name: str, song_id: str, body: dict = Body(default={})):
+        """作品歌曲库中对已有歌曲一键补齐/整首统一翻译未译行（保留已锁译行，重复副歌强制同译）。"""
+        from ..core import songs as songs_mod
+
+        sdir, cfg, targets = _series_cfg_and_targets(name)
+        if body.get("lang"):
+            targets = [lang.canonical(str(body["lang"]))]
+        songs = songs_mod.load_songs(sdir)
+        target_song = (
+            next((s for s in songs if s.get("id") == song_id), None)
+            or next((s for s in songs if s.get("title") == song_id), None)
+        )
+        if not target_song:
+            raise HTTPException(404, "作品歌曲库中未找到这首歌")
+        synced = songs_mod.sync_identical_line_translations(target_song)
+        need_any = any(not str((ln.get("tr") or {}).get(t) or "").strip() for ln in (target_song.get("lines") or []) for t in targets)
+        if need_any and cfg.llm_mode() != "api":
+            raise HTTPException(400, "未配置大模型 API 接口，无法自动翻译歌词")
+        env.op_stage(f"统一翻译《{target_song['title']}》整首歌词…")
+        translated = synced + (songs_mod.translate_whole_song(target_song, cfg, targets) if need_any else 0)
+        if translated > 0:
+            target_song = songs_mod.upsert_song(sdir, target_song)
+            songs = songs_mod.load_songs(sdir)
+        return {"series": name, "song": target_song, "songs": songs, "translated": translated}
 
     @app.get("/api/series/{name}/voices")
     def get_series_voices(name: str):
@@ -2710,14 +2753,36 @@ def create_app(token: str | None = None) -> FastAPI:
         orig_wav = (run.proj / orig_wav_rel) if orig_wav_rel else None
         vocals_wav = run.proj.media("vocals.wav") if run.proj.media("vocals.wav").exists() else None
 
+        pre_locked_lines = {
+            idx for idx, ln in enumerate(song.get("lines") or [])
+            if str((ln.get("tr") or {}).get(primary_tgt) or "").strip()
+        }
+        whole_translated = 0
+        if translate_missing and run.cfg.llm_mode() == "api":
+            env.op_stage(f"统一翻译《{song['title']}》整首歌词…")
+            whole_translated = songs_mod.translate_whole_song(
+                song, run.cfg, targets, cache_dir=run.proj / "llm_cache", src_code=run.src,
+            )
+            if whole_translated > 0 and save_to_library and sdir:
+                song = songs_mod.upsert_song(sdir, song)
+
         env.op_stage(f"对齐《{song['title']}》原文并校准时间…")
         res = songs_mod.align_selected_cues_with_song(
             cues, ids, song, run.cfg, orig_wav=orig_wav, vocals_wav=vocals_wav, tgt_code=primary_tgt,
         )
         updates = res["updates"]
         need_tr = res["need_translate_ids"]
-        translated_count = 0
-        saved_tr_count = 0
+        pre_locked_cues = 0
+        newly_tr_cues = 0
+        for ac in res["aligned_cues"]:
+            if ac.get("song_locked") and primary_tgt in (ac.get("tr") or {}):
+                sp = (ac.get("song_ref") or {}).get("lines")
+                if isinstance(sp, list) and len(sp) == 2 and all(j in pre_locked_lines for j in range(int(sp[0]), int(sp[1]))):
+                    pre_locked_cues += 1
+                else:
+                    newly_tr_cues += 1
+        translated_count = newly_tr_cues
+        saved_tr_count = whole_translated
 
         if translate_missing and need_tr and run.cfg.llm_mode() == "api":
             env.op_stage(f"补齐缺失歌词译文（{len(need_tr)} 句）…")
@@ -2751,7 +2816,7 @@ def create_app(token: str | None = None) -> FastAPI:
             "song": song,
             "matched": res["matched"],
             "total": res["total"],
-            "locked": res["locked"],
+            "locked": pre_locked_cues,
             "translated": translated_count,
             "saved_to_library": bool(save_to_library and sdir),
             "saved_translations": saved_tr_count,
@@ -2792,9 +2857,14 @@ def create_app(token: str | None = None) -> FastAPI:
         """查看当前歌曲的完整歌词清单、当前段落已命中条目与漏句预估时间（供审校页一键跳转或补录漏听歌词）。"""
         run, cues = _current_cues(pid)
         anchor_cue = next((c for c in cues if c["id"] == anchor_cid), None) if anchor_cid else None
-        song, _ = _find_project_song(run, song_id, anchor_cue=anchor_cue)
+        song, sdir = _find_project_song(run, song_id, anchor_cue=anchor_cue)
         if not song:
             raise HTTPException(404, "作品歌曲库中未找到这首歌（可在「设置 › 作品 › 歌曲库」中检查）")
+        if songs_mod_sync := getattr(__import__("nyasub.core.songs", fromlist=["sync_identical_line_translations"]), "sync_identical_line_translations", None):
+            if songs_mod_sync(song) > 0 and sdir:
+                from ..core import songs as songs_mod
+
+                song = songs_mod.upsert_song(sdir, song)
 
         blocks = _song_occurrence_blocks(cues, song)
         active_block: list[dict] = []
@@ -2837,14 +2907,19 @@ def create_app(token: str | None = None) -> FastAPI:
             lrc_anc = [a for a in anchors if a[3] is not None]
             if not lrc_anc:
                 return None
-            prev_a = max((a for a in lrc_anc if a[0] <= j), key=lambda a: a[0], default=None)
-            next_a = min((a for a in lrc_anc if a[0] >= j), key=lambda a: a[0], default=None)
+            prev_a = max((a for a in lrc_anc if a[0] <= j), key=lambda a: (a[0], a[1]), default=None)
+            next_a = min((a for a in lrc_anc if a[0] >= j), key=lambda a: (a[0], a[1]), default=None)
+            # 真实录音速率恒为 1.0x（±6% 以内代表无剪辑连续播放）；超出该范围说明两锚点之间节目裁掉了间奏或做了剪辑拼接，
+            # 此时按 LRC 时间戳距离 |a_lrc_t - t_j| 取同一剪辑段内的最近锚点按 1.0x 推算，避免跨间奏均摊剪辑差值。
             if prev_a and next_a and prev_a[0] < j < next_a[0] and next_a[3] - prev_a[3] > 0.2:
                 rate = (next_a[1] - prev_a[1]) / (next_a[3] - prev_a[3])
-                if 0.7 <= rate <= 1.35:
+                if 0.94 <= rate <= 1.06:
                     return max(0.0, prev_a[1] + (t_j - prev_a[3]) * rate)
-            near_a = min(lrc_anc, key=lambda a: abs(a[0] - j))
-            return max(0.0, near_a[1] + (t_j - near_a[3]))
+            near_a = min(lrc_anc, key=lambda a: (abs(a[3] - t_j), abs(a[0] - j)))
+            est = max(0.0, near_a[1] + (t_j - near_a[3]))
+            if prev_a and next_a and prev_a[0] < j < next_a[0] and next_a[1] > prev_a[2] + 0.8:
+                est = min(max(est, prev_a[2] + 0.06), next_a[1] - 0.4)
+            return est
 
         matched_js = [j for j, cs in by_line.items() if cs]
         min_j = min(matched_js) if matched_js else -1
@@ -2925,9 +3000,41 @@ def create_app(token: str | None = None) -> FastAPI:
             if not song:
                 raise HTTPException(404, "作品歌曲库中未找到这首歌")
 
-            song_lines = song.get("lines") or []
             targets = [lang.canonical(t) for t in run.cfg.project.targets]
             primary_tgt = targets[0] if targets else "zh-Hans"
+            songs_mod.sync_identical_line_translations(song)
+            whole_translated = 0
+            if translate_missing and run.cfg.llm_mode() == "api":
+                need_song_tr = any(
+                    not str((ln.get("tr") or {}).get(t) or "").strip()
+                    for ln in (song.get("lines") or [])
+                    for t in targets
+                )
+                if need_song_tr:
+                    env.op_stage(f"统一补齐《{song['title']}》整首歌词库译文…")
+                    whole_translated = songs_mod.translate_whole_song(
+                        song, run.cfg, targets, cache_dir=run.proj / "llm_cache", src_code=run.src,
+                    )
+                    if whole_translated > 0 and sdir:
+                        song = songs_mod.upsert_song(sdir, song)
+
+            song_lines = song.get("lines") or []
+            # 若当前段落已对齐的歌词带 ♪ 前缀，则补录行自动沿用同样的 ♪ 风格；若不带（如独立 OP/ED 版式），保持纯文本一致
+            peer_blocks = _song_occurrence_blocks(cues, song)
+            peer_cues = (
+                next((b for b in peer_blocks if anchor_cid and any(c["id"] == anchor_cid for c in b)), None)
+                or ([anchor_cue] if anchor_cue else (peer_blocks[0] if peer_blocks else []))
+            )
+            use_note_prefix = any(
+                ((c.get("orig") or {}).get("text") or "").lstrip().startswith(("♪", "♬"))
+                for c in peer_cues if c
+            )
+
+            def _fmt_note(txt: str) -> str:
+                t_clean = (txt or "").strip()
+                if use_note_prefix and t_clean and not t_clean.startswith(("♪", "♬")):
+                    return "♪ " + t_clean
+                return t_clean
 
             ops: list[dict] = []
             temp_cues: list[dict] = []
@@ -2943,17 +3050,18 @@ def create_app(token: str | None = None) -> FastAPI:
                     raise HTTPException(400, f"歌词行号超出范围：{j}")
                 ln = song_lines[j]
                 ln_tr = ln.get("tr") if isinstance(ln.get("tr"), dict) else {}
-                tr_existing = {tgt: str(ln_tr[tgt]).strip() for tgt in targets if str(ln_tr.get(tgt) or "").strip()}
+                tr_existing = {tgt: _fmt_note(str(ln_tr[tgt])) for tgt in targets if str(ln_tr.get(tgt) or "").strip()}
                 is_locked = bool(tr_existing.get(primary_tgt))
                 if is_locked:
                     locked_count += 1
                 sref = {"id": song["id"], "title": song["title"], "lines": [j, j + 1]}
                 tmp_id = f"__song_ins_{idx_item}__"
+                orig_val = _fmt_note(ln.get("orig", ""))
                 op = {
                     "start": s_t,
                     "end": e_t,
                     "type": "song",
-                    "orig": ln.get("orig", ""),
+                    "orig": orig_val,
                     "tr": dict(tr_existing),
                     "song_ref": sref,
                     "song_locked": is_locked,
@@ -2966,13 +3074,13 @@ def create_app(token: str | None = None) -> FastAPI:
                     "type": "song",
                     "sources": [],
                     "onscreen": False,
-                    "orig": {"lang": run.src, "text": ln.get("orig", "")},
+                    "orig": {"lang": run.src, "text": orig_val},
                     "tr": {k: {"text": v} for k, v in tr_existing.items()},
                     "song_ref": sref,
                     "song_locked": is_locked,
                 })
 
-            translated_count = 0
+            translated_count = whole_translated
             if translate_missing and run.cfg.llm_mode() == "api":
                 need_any = any(tgt not in op["tr"] for op in ops for tgt in targets)
                 if need_any:

@@ -174,7 +174,10 @@ export const api = {
   putReadings: (pid: string, body: Record<string, Reading[]>) => call<Record<string, Reading[]>>(`/api/projects/${pid}/readings`, json("PUT", body)),
   seriesSongs: (name: string) => call<{ series: string; songs: SongItem[] }>(`/api/series/${encodeURIComponent(name)}/songs`),
   putSeriesSongs: (name: string, songs: SongItem[]) => call<{ series: string; songs: SongItem[] }>(`/api/series/${encodeURIComponent(name)}/songs`, json("PUT", { songs })),
-  upsertSeriesSong: (name: string, song: SongItem) => call<{ series: string; song: SongItem; songs: SongItem[] }>(`/api/series/${encodeURIComponent(name)}/songs/upsert`, json("POST", { song })),
+  upsertSeriesSong: (name: string, song: SongItem, translateMissing = true, op?: OpRequestOpts) =>
+    call<{ series: string; song: SongItem; songs: SongItem[]; translated?: number }>(`/api/series/${encodeURIComponent(name)}/songs/upsert`, json("POST", { song, translate_missing: translateMissing }), op),
+  translateSeriesSong: (name: string, songId: string, lang?: string, op?: OpRequestOpts) =>
+    call<{ series: string; song: SongItem; songs: SongItem[]; translated: number }>(`/api/series/${encodeURIComponent(name)}/songs/${encodeURIComponent(songId)}/translate`, json("POST", lang ? { lang } : {}), op),
   seriesVoices: (name: string) => call<{ series: string; voices: VoiceSummary[] }>(`/api/series/${encodeURIComponent(name)}/voices`),
   renameSeriesVoice: (name: string, voiceName: string, newName: string) =>
     call<{ series: string; voices: VoiceSummary[] }>(`/api/series/${encodeURIComponent(name)}/voices/${encodeURIComponent(voiceName)}`, json("PATCH", { new_name: newName })),

@@ -16,6 +16,9 @@ def respond(system, user):
     CALLS.append((system, user))
     if "术语整理" in system:
         return {"summary": "测试概要", "terms": [{"src": "深浦町", "reading": "ふかうらまち", "tr": "深浦町", "type": "地名"}]}
+    if '"lines": [{"i":' in system:
+        rows = re.findall(r"^\[(\d+)\] (.*?)(?:　〔.*〕)?$", user, re.M)
+        return {"lines": [{"i": int(i), "tr": "词译:" + t.strip()} for i, t in rows if "〔锁定译文：" not in user.split(f"[{i}]")[1].split("\n")[0]]}
     if '"items": [{"id"' in system:
         if "## 待重译字幕" in user:
             body = user.split("## 待重译字幕")[-1].split("## 后文")[0]

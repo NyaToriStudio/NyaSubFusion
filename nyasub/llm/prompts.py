@@ -396,12 +396,30 @@ def translate_system(src, tgt, context: str, tgt_opts: dict) -> str:
   术语表里没有的，用{tgt.name}观众最熟悉的常用叫法，常用叫法不明确时用学名 / 正式名，不要含糊地译成上位词。当地特有叫法第一次出现时可以在括号里简短注明，之后不再重复注释。"""
 
 
-def cue_line(c) -> str:
+def song_split_note(c, tgt_code: str = "") -> str:
+    """当单行歌词被拆成前后两条半句（split: first/second）且词库已有整行标准译文时，附上整句标准译文供模型沿用切分。"""
+    ref = c.get("song_ref") or {}
+    sp = ref.get("split")
+    if sp not in ("first", "second"):
+        return ""
+    ltr_map = ref.get("line_tr")
+    if not isinstance(ltr_map, dict) or not ltr_map:
+        return ""
+    ltr = (ltr_map.get(tgt_code) or next(iter(ltr_map.values()), "")).strip()
+    if not ltr:
+        return ""
+    lorig = (ref.get("line_orig") or "").strip()
+    half = "前半句" if sp == "first" else "后半句"
+    orig_part = f"「{lorig}」→" if lorig else ""
+    return f"　〔歌词整句标准译文：{orig_part}「{ltr}」，本条为{half}，请直接沿用该标准译文切分〕"
+
+
+def cue_line(c, tgt_code: str = "") -> str:
     from .listen import note_text
 
     spk = f"　〔说话人：{c['speaker']}〕" if c.get("speaker") else ""
     return (f"[{c['id']}] {fmt_time(c['start'])}-{fmt_time(c['end'])} {KIND.get(c.get('type'), c.get('type'))}："
-            f"{c['orig']['text'].replace(chr(10), ' / ')}{spk}{note_text(c)}")
+            f"{c['orig']['text'].replace(chr(10), ' / ')}{spk}{song_split_note(c, tgt_code)}{note_text(c)}")
 
 
 def translate_prompt(chunk, gl_text, summary, context_cues, tgt_code, memory=()) -> str:
@@ -421,7 +439,7 @@ def translate_prompt(chunk, gl_text, summary, context_cues, tgt_code, memory=())
                      "场景变了、指的不是同一回事，按本段的意思译，不要硬套。看前后句判断。\n" + "\n".join(
                          f"[{iid}] 前面 {fmt_time(t)}：{flat(o)} → {tr}　〔前一句：{flat(p) or '（无）'}　后一句：{flat(n) or '（无）'}〕"
                          for iid, t, o, tr, p, n in memory))
-    parts.append("## 本段字幕\n" + "\n".join(cue_line(c) for c in chunk))
+    parts.append("## 本段字幕\n" + "\n".join(cue_line(c, tgt_code) for c in chunk))
     parts.append("请按要求输出 JSON。")
     return "\n\n".join(parts)
 

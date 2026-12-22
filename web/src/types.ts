@@ -75,6 +75,8 @@ export interface StyleOverride {
 export interface SongRef {
   id: string; title: string; lines: [number, number];
   split?: string;
+  line_orig?: string;
+  line_tr?: Record<string, string>;
   orig_before?: string;  // 旧版记录：被歌词库替换前的原文（新版统一记在 auto_edits）
 }
 

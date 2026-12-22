@@ -1269,7 +1269,7 @@ def retranslate_batch(cfg, cache_dir, all_cues, target_ids, src_code, tgt_code, 
             parts.append("## 前文（已翻译，仅供衔接参考，不要输出）\n" + "\n".join(
                 f"{flat(c['orig']['text'])} → {flat(out.get(c['id']) or c.get('tr', {}).get(tgt_code, {}).get('text', ''))}"
                 for c in before))
-        parts.append("## 待重译字幕（请整体理解后逐条输出）\n" + "\n".join(prompts.cue_line(ordered[j]) for j in group_idx))
+        parts.append("## 待重译字幕（请整体理解后逐条输出）\n" + "\n".join(prompts.cue_line(ordered[j], tgt_code) for j in group_idx))
         if after:
             parts.append("## 后文（已翻译，仅供衔接参考，不要输出）\n" + "\n".join(
                 f"{flat(c['orig']['text'])} → {flat(c.get('tr', {}).get(tgt_code, {}).get('text', ''))}"
