@@ -398,15 +398,10 @@ def finalize(cues):
 
 
 def merge_terms(known, new):
-    """作品术语表在前（人工确认过的优先），新术语去重后追加。"""
-    out, seen = [], set()
-    for t in list(known or []) + list(new or []):
-        k = (t.get("src") or "").strip()
-        if not k or k in seen:
-            continue
-        seen.add(k)
-        out.append(t)
-    return out
+    """作品术语表在前（人工确认过的优先），新术语按去空白规范化去重后追加（保留缺失的读音/别名）。"""
+    from ..core.glossary import merge_terms as _merge_terms
+
+    return _merge_terms(known, new)
 
 
 def recall(chunk, done, tgt_code, per_item=2, limit=15):
@@ -654,8 +649,8 @@ def translate_api(cues, glossary, items, cfg, cache_dir, src_code, known_terms, 
     translation_cfg = cfg.model_copy(deep=True)
     translation_cfg.project.context = _translation_context(cfg.project.context, glossary.get("summary", ""))
     fix_terms(llm, glossary["terms"], src, tgt, translation_cfg.project.context)  # 整理时定的译法夹着原文的（旧工程的整理结果）先改好再翻
-    fixed = {t.get("src"): t for t in glossary["terms"]}
-    known_terms = [fixed.get(t.get("src"), t) for t in known_terms or []]  # 分组翻按作品术语表重排术语，用改好的那份
+    fixed = {ws_norm(t.get("src")): t for t in glossary["terms"] if ws_norm(t.get("src"))}
+    known_terms = [fixed.get(ws_norm(t.get("src")), t) for t in known_terms or []]  # 分组翻按作品术语表重排术语，用改好的那份
     if cfg.llm.grouped:
         from . import fine
 
@@ -794,8 +789,9 @@ def terms_in(cues, terms):
     seen, out = set(), []
     for t in terms or []:
         s, tr = (t.get("src") or "").strip(), (t.get("tr") or "").strip()
-        if s and tr and s not in seen and _mentions(text, s):
-            seen.add(s)
+        k = ws_norm(s)
+        if k and tr and k not in seen and _mentions(text, s):
+            seen.add(k)
             out.append(f"{s} → {tr}")
     return out
 
@@ -810,15 +806,18 @@ def restore_labels(cues, terms, tgt_code):
     for t in terms:
         src, tr = (t.get("src") or "").strip(), re.split(r"[（(]", (t.get("tr") or "").strip())[0].strip()
         if src and tr:
-            names.setdefault(src, tr)
-            names.setdefault(re.sub(r"(さん|様|君|ちゃん|くん)$", "", src), tr)
+            for cand in (src, re.sub(r"(さん|様|君|ちゃん|くん)$", "", src)):
+                ck = ws_norm(cand)
+                if ck:
+                    names.setdefault(ck, tr)
     n = 0
     for c in cues:
         m = _LABEL.match(c["orig"]["text"])
         tr = c.get("tr", {}).get(tgt_code, {}).get("text", "")
-        if not m or not tr or _LABEL.match(tr) or m.group(1) not in names:
+        lk = ws_norm(m.group(1)) if m else ""
+        if not m or not tr or _LABEL.match(tr) or not lk or lk not in names:
             continue
-        c["tr"][tgt_code] = {**c["tr"][tgt_code], "text": f"（{names[m.group(1)]}）{tr}"}
+        c["tr"][tgt_code] = {**c["tr"][tgt_code], "text": f"（{names[lk]}）{tr}"}
         n += 1
     if n:
         log(f"补回说话人标签：{n} 条译文把原文开头的（说话人）丢了")

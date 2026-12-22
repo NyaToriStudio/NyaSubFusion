@@ -921,8 +921,7 @@ def create_app(token: str | None = None) -> FastAPI:
             if ep_terms:
                 sf = config_mod.series_dir(name) / "glossary.json"
                 s_terms = gl_mod.load_series_terms(sf)
-                known = {t.get("src") for t in s_terms if t.get("src")}
-                merged = list(s_terms) + [t for t in ep_terms if t.get("src") and t.get("src") not in known]
+                merged = gl_mod.merge_terms(s_terms, ep_terms)
                 save_json(sf, {"version": gl_mod.SCHEMA_VERSION, "terms": merged})
 
         return {"pid": pid, "series": name}
@@ -1192,7 +1191,7 @@ def create_app(token: str | None = None) -> FastAPI:
     def put_series_glossary(name: str, body: dict = Body(...)):
         from ..core import glossary as gl_mod
 
-        terms = [c for t in body.get("terms") or [] if (c := gl_mod.clean_term(t, default_from="manual"))]
+        terms = gl_mod.merge_terms([c for t in body.get("terms") or [] if (c := gl_mod.clean_term(t, default_from="manual"))])
         save_json(config_mod.series_dir(name) / "glossary.json", {"version": gl_mod.SCHEMA_VERSION, "terms": terms})
         return {"terms": terms}
 
@@ -1450,16 +1449,25 @@ def create_app(token: str | None = None) -> FastAPI:
                 stats["files"].append("series.toml")
 
             if "glossary.json" in names:
+                from ..core import glossary as gl_mod
+
                 gf = sdir / "glossary.json"
                 inc = json.loads(zf.read("glossary.json").decode("utf-8"))
                 if mode == "merge" and gf.is_file():
                     cur = load_json(gf, {})
                     if not isinstance(cur, dict):
                         cur = {}
-                    by_src = {(t.get("src") or "").strip(): dict(t) for t in (cur.get("terms") or []) if isinstance(t, dict) and (t.get("src") or "").strip()}
+                    by_src: dict[str, dict] = {}
+                    for t in (cur.get("terms") or []):
+                        if isinstance(t, dict) and (k := gl_mod.term_key(t.get("src"))):
+                            by_src[k] = dict(t)
                     for t in (inc.get("terms") or []):
-                        if isinstance(t, dict) and (t.get("src") or "").strip():
-                            by_src[(t.get("src") or "").strip()] = dict(t)
+                        if isinstance(t, dict) and (k := gl_mod.term_key(t.get("src"))):
+                            prev = by_src.get(k)
+                            item = dict(t)
+                            if prev and not item.get("reading") and prev.get("reading"):
+                                item["reading"] = prev["reading"]
+                            by_src[k] = item
                     merged = {**cur, **{k: v for k, v in inc.items() if k != "terms" and v}, "terms": list(by_src.values())}
                     save_json(gf, merged)
                     stats["terms"] = len(merged["terms"])
@@ -2211,13 +2219,28 @@ def create_app(token: str | None = None) -> FastAPI:
         ocr = src["src"] == "ocr"
         # 画面字：底部正中的当台词（叠加的采访台词），其他位置的当说明（译文放在原文旁边）
         typ = "info" if ocr and not _bottom_center(src["event"]) else "dialogue"
+        s_ins, e_ins = float(src["start"]), float(src["end"])
+        if src["src"] == "asr":
+            # 从 ASR 语音轨补建字幕时，与自动流水线一致施加温和阅读缓冲（避免物理发声起止掐头去尾），且不侵入前后已有主字幕
+            lead_in, lead_out, min_gap = 0.08, 0.35, 0.05
+            main_cues = [c for c in cues if not c.get("onscreen") and c.get("type") not in ("info", "name", "title")]
+            if not any(c["start"] <= s_ins < c["end"] for c in main_cues):
+                prev_end = max((c["end"] for c in main_cues if c["end"] <= s_ins), default=None)
+                pad_in = lead_in if prev_end is None else min(lead_in, max(0.0, s_ins - prev_end - min_gap))
+                if pad_in > 0.005:
+                    s_ins = round(max(0.0, s_ins - pad_in), 3)
+            if not any(c["start"] < e_ins <= c["end"] for c in main_cues):
+                next_start = min((c["start"] for c in main_cues if c["start"] >= e_ins), default=None)
+                pad_out = lead_out if next_start is None else min(lead_out, max(0.0, next_start - e_ins - min_gap))
+                if pad_out > 0.005:
+                    e_ins = round(e_ins + pad_out, 3)
         store = EditStore(run.proj)
-        op = {"start": src["start"], "end": src["end"], "type": typ, "orig": orig, "tr": {}, "sources": [sid]}
+        op = {"start": s_ins, "end": e_ins, "type": typ, "orig": orig, "tr": {}, "sources": [sid]}
         if ocr:
             op.update(rect=src["rect"], onscreen=True)
         if users:  # 来源已经用在别的字幕里，用户特意另建一条：重新翻译后也照样保留
             op["keep"] = True
-        cue = {"id": "__pending__", "start": src["start"], "end": src["end"], "type": typ, "sources": [sid],
+        cue = {"id": "__pending__", "start": s_ins, "end": e_ins, "type": typ, "sources": [sid],
                "orig": {"lang": run.src, "text": orig}, "tr": {}}
         alts, note = _translate_one(run, cues, cue, _SOURCE_HINT[src["src"]], [_source_for_llm(src, typ)])
         op["tr"] = {k: segments.unbar(a["tr"], k) for k, a in alts.items()}
@@ -2441,14 +2464,9 @@ def create_app(token: str | None = None) -> FastAPI:
         sp = run.series_glossary_path()
         series_terms = gl_mod.load_series_terms(sp) if sp else []
         ep_terms = gl_mod.load_episode_terms(run.episode_glossary_path())
-        saved = list(series_terms)
-        known = {t.get("src") for t in saved}
-        for t in ep_terms:
-            if t.get("src") not in known:
-                known.add(t.get("src"))
-                saved.append(t)
+        saved = gl_mod.merge_terms(series_terms, ep_terms)
         gl = (run.results.get("translate") or {}).get("glossary") or {}
-        saved = saved + [dict(t, **{"from": run.proj.stem}) for t in gl.get("terms", []) if t.get("src") not in known]
+        saved = gl_mod.merge_terms(saved, [dict(t, **{"from": run.proj.stem}) for t in gl.get("terms", [])])
         return {"series": run.cfg.project.series, "context": run.cfg.project.context, "summary": gl.get("summary", ""),
                 "path": str(run.glossary_path()), "episode": run.proj.stem, "terms": saved}
 
@@ -2458,7 +2476,7 @@ def create_app(token: str | None = None) -> FastAPI:
         from ..core import glossary as gl_mod
 
         run = make_run(pid)
-        terms = [c for t in body.get("terms") or [] if (c := gl_mod.clean_term(t, default_from="manual"))]
+        terms = gl_mod.merge_terms([c for t in body.get("terms") or [] if (c := gl_mod.clean_term(t, default_from="manual"))])
         sp = run.series_glossary_path()
         if sp and not gl_mod.should_sync_to_series(run.cfg):
             # 纪录片 / 仅单集同步模式：明确属于作品级或人工编辑的共享条目写作品表，单集自动条目写单集表
@@ -2738,6 +2756,267 @@ def create_app(token: str | None = None) -> FastAPI:
             "saved_to_library": bool(save_to_library and sdir),
             "saved_translations": saved_tr_count,
         }
+
+    def _find_project_song(run, song_id: str, anchor_cue: dict | None = None):
+        from ..core import songs as songs_mod
+
+        series_name = run.cfg.project.series or ""
+        sdir = config_mod.series_dir(series_name) if series_name else None
+        lib_songs = songs_mod.load_songs(sdir)
+        ref_title = ((anchor_cue or {}).get("song_ref") or {}).get("title") or ""
+        song = (
+            next((s for s in lib_songs if s.get("id") == song_id), None)
+            or next((s for s in lib_songs if s.get("title") == song_id), None)
+            or (next((s for s in lib_songs if s.get("title") == ref_title), None) if ref_title else None)
+        )
+        return song, sdir
+
+    def _song_occurrence_blocks(cues: list[dict], song: dict) -> list[list[dict]]:
+        sid, stitle = song.get("id"), song.get("title")
+        matched = [
+            c for c in cues
+            if (c.get("song_ref") or {}).get("id") == sid
+            or (stitle and (c.get("song_ref") or {}).get("title") == stitle)
+        ]
+        matched.sort(key=lambda c: (c["start"], c["end"]))
+        blocks: list[list[dict]] = []
+        for c in matched:
+            if blocks and c["start"] - blocks[-1][-1]["end"] <= 45.0:
+                blocks[-1].append(c)
+            else:
+                blocks.append([c])
+        return blocks
+
+    @app.get("/api/projects/{pid}/songs/{song_id}/sheet")
+    def get_project_song_sheet(pid: str, song_id: str, anchor_cid: str = ""):
+        """查看当前歌曲的完整歌词清单、当前段落已命中条目与漏句预估时间（供审校页一键跳转或补录漏听歌词）。"""
+        run, cues = _current_cues(pid)
+        anchor_cue = next((c for c in cues if c["id"] == anchor_cid), None) if anchor_cid else None
+        song, _ = _find_project_song(run, song_id, anchor_cue=anchor_cue)
+        if not song:
+            raise HTTPException(404, "作品歌曲库中未找到这首歌（可在「设置 › 作品 › 歌曲库」中检查）")
+
+        blocks = _song_occurrence_blocks(cues, song)
+        active_block: list[dict] = []
+        block_idx = 0
+        if blocks:
+            if anchor_cid:
+                hit_b = next((bi for bi, b in enumerate(blocks) if any(c["id"] == anchor_cid for c in b)), None)
+                if hit_b is not None:
+                    block_idx = hit_b
+                elif anchor_cue:
+                    at = 0.5 * (anchor_cue["start"] + anchor_cue["end"])
+                    block_idx = min(range(len(blocks)), key=lambda bi: min(abs(0.5 * (c["start"] + c["end"]) - at) for c in blocks[bi]))
+            active_block = blocks[block_idx]
+
+        lines = song.get("lines") or []
+        n_lines = len(lines)
+        by_line: dict[int, list[dict]] = {j: [] for j in range(n_lines)}
+        anchors: list[tuple[int, float, float, float | None]] = []
+        for c in active_block:
+            ref = c.get("song_ref") or {}
+            span = ref.get("lines")
+            if isinstance(span, list) and len(span) == 2:
+                j0, j1 = int(span[0]), int(span[1])
+            elif isinstance(ref.get("line"), int):
+                j0, j1 = int(ref["line"]), int(ref["line"]) + 1
+            else:
+                continue
+            for j in range(max(0, j0), min(n_lines, j1)):
+                by_line[j].append({"id": c["id"], "start": c["start"], "end": c["end"], "split": ref.get("split")})
+            if 0 <= j0 < n_lines and ref.get("split") != "second":
+                lt = lines[j0].get("t")
+                anchors.append((j0, float(c["start"]), float(c["end"]), float(lt) if lt is not None else None))
+        anchors.sort(key=lambda x: (x[0], x[1]))
+
+        def _est_lrc_start(j: int) -> float | None:
+            lt = lines[j].get("t")
+            if lt is None:
+                return None
+            t_j = float(lt)
+            lrc_anc = [a for a in anchors if a[3] is not None]
+            if not lrc_anc:
+                return None
+            prev_a = max((a for a in lrc_anc if a[0] <= j), key=lambda a: a[0], default=None)
+            next_a = min((a for a in lrc_anc if a[0] >= j), key=lambda a: a[0], default=None)
+            if prev_a and next_a and prev_a[0] < j < next_a[0] and next_a[3] - prev_a[3] > 0.2:
+                rate = (next_a[1] - prev_a[1]) / (next_a[3] - prev_a[3])
+                if 0.7 <= rate <= 1.35:
+                    return max(0.0, prev_a[1] + (t_j - prev_a[3]) * rate)
+            near_a = min(lrc_anc, key=lambda a: abs(a[0] - j))
+            return max(0.0, near_a[1] + (t_j - near_a[3]))
+
+        matched_js = [j for j, cs in by_line.items() if cs]
+        min_j = min(matched_js) if matched_js else -1
+        max_j = max(matched_js) if matched_js else -1
+
+        rows = []
+        for j, ln in enumerate(lines):
+            mcs = by_line[j]
+            est_s: float | None = None
+            est_e: float | None = None
+            if not mcs and anchors:
+                est_s = _est_lrc_start(j)
+                if est_s is not None:
+                    nxt_s = _est_lrc_start(j + 1) if j + 1 < n_lines else None
+                    if nxt_s is not None and nxt_s > est_s + 0.5:
+                        est_e = min(est_s + 6.0, max(est_s + 1.4, nxt_s - 0.08))
+                    else:
+                        est_e = est_s + 3.2
+                else:
+                    prev_a = max((a for a in anchors if a[0] < j), key=lambda a: a[0], default=None)
+                    next_a = min((a for a in anchors if a[0] > j), key=lambda a: a[0], default=None)
+                    if prev_a and next_a and next_a[1] > prev_a[2] + 0.3:
+                        slots = max(1, next_a[0] - prev_a[0] - 1)
+                        k_slot = j - prev_a[0] - 1
+                        win_s, win_e = prev_a[2] + 0.06, next_a[1] - 0.06
+                        step_d = max(0.5, (win_e - win_s) / slots)
+                        est_s = win_s + k_slot * step_d
+                        est_e = min(win_e, est_s + max(0.45, step_d - 0.05))
+                    elif prev_a:
+                        k_after = j - prev_a[0]
+                        est_s = prev_a[2] + 0.15 + (k_after - 1) * 3.2
+                        est_e = est_s + 3.0
+                    elif next_a:
+                        k_before = next_a[0] - j
+                        est_e = max(0.5, next_a[1] - 0.15 - (k_before - 1) * 3.2)
+                        est_s = max(0.0, est_e - 3.0)
+                if est_s is not None and est_e is not None:
+                    next_a = min((a for a in anchors if a[0] > j and a[1] > est_s + 0.35), key=lambda a: a[1], default=None)
+                    if next_a and est_e > next_a[1] - 0.05:
+                        est_e = max(est_s + 0.35, next_a[1] - 0.05)
+                    est_s, est_e = round(est_s, 3), round(max(est_s + 0.35, est_e), 3)
+
+            rows.append({
+                "index": j,
+                "orig": ln.get("orig", ""),
+                "tr": ln.get("tr") or {},
+                "lrc_t": ln.get("t"),
+                "matched_cues": mcs,
+                "in_gap": bool(not mcs and min_j >= 0 and min_j < j < max_j),
+                "est_start": est_s,
+                "est_end": est_e,
+            })
+
+        return {
+            "song": {"id": song["id"], "title": song["title"], "artist": song.get("artist", ""), "role": song.get("role", "")},
+            "occurrence_index": block_idx,
+            "occurrence_count": len(blocks),
+            "matched_range": [min_j, max_j] if min_j >= 0 else None,
+            "lines": rows,
+        }
+
+    @app.post("/api/projects/{pid}/songs/{song_id}/insert_lines")
+    def insert_project_song_lines(pid: str, song_id: str, body: dict = Body(...)):
+        """从作品歌曲库一键补录漏听的歌词行（复用已有锁译文，缺失译文可选自动补译并沉淀回歌曲库，整批算一步撤销）。"""
+        from ..core import songs as songs_mod
+        from ..llm.translate import retranslate_batch as do_batch
+
+        items_in = list(body.get("items") or [])
+        if not items_in:
+            raise HTTPException(400, "请先勾选要补录的歌词行")
+        translate_missing = bool(body.get("translate_missing", True))
+        anchor_cid = str(body.get("anchor_cid") or "")
+
+        with _edit_lock(pid):
+            run, cues = _current_cues(pid)
+            anchor_cue = next((c for c in cues if c["id"] == anchor_cid), None) if anchor_cid else None
+            song, sdir = _find_project_song(run, song_id, anchor_cue=anchor_cue)
+            if not song:
+                raise HTTPException(404, "作品歌曲库中未找到这首歌")
+
+            song_lines = song.get("lines") or []
+            targets = [lang.canonical(t) for t in run.cfg.project.targets]
+            primary_tgt = targets[0] if targets else "zh-Hans"
+
+            ops: list[dict] = []
+            temp_cues: list[dict] = []
+            locked_count = 0
+            for idx_item, it in enumerate(items_in):
+                try:
+                    j = int(it["line_index"])
+                    s_t = round(max(0.0, float(it["start"])), 3)
+                    e_t = round(max(s_t + 0.3, float(it["end"])), 3)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise HTTPException(400, "补录歌词参数无效（缺少行号或起止时间）") from exc
+                if not (0 <= j < len(song_lines)):
+                    raise HTTPException(400, f"歌词行号超出范围：{j}")
+                ln = song_lines[j]
+                ln_tr = ln.get("tr") if isinstance(ln.get("tr"), dict) else {}
+                tr_existing = {tgt: str(ln_tr[tgt]).strip() for tgt in targets if str(ln_tr.get(tgt) or "").strip()}
+                is_locked = bool(tr_existing.get(primary_tgt))
+                if is_locked:
+                    locked_count += 1
+                sref = {"id": song["id"], "title": song["title"], "lines": [j, j + 1]}
+                tmp_id = f"__song_ins_{idx_item}__"
+                op = {
+                    "start": s_t,
+                    "end": e_t,
+                    "type": "song",
+                    "orig": ln.get("orig", ""),
+                    "tr": dict(tr_existing),
+                    "song_ref": sref,
+                    "song_locked": is_locked,
+                }
+                ops.append(op)
+                temp_cues.append({
+                    "id": tmp_id,
+                    "start": s_t,
+                    "end": e_t,
+                    "type": "song",
+                    "sources": [],
+                    "onscreen": False,
+                    "orig": {"lang": run.src, "text": ln.get("orig", "")},
+                    "tr": {k: {"text": v} for k, v in tr_existing.items()},
+                    "song_ref": sref,
+                    "song_locked": is_locked,
+                })
+
+            translated_count = 0
+            if translate_missing and run.cfg.llm_mode() == "api":
+                need_any = any(tgt not in op["tr"] for op in ops for tgt in targets)
+                if need_any:
+                    tr_stage = run.results.get("translate") or {}
+                    gl_file = load_json(run.proj / "glossary.json")
+                    terms = (gl_file or tr_stage.get("glossary") or {}).get("terms", [])
+                    ep_summary = tr_stage.get("summary") or ""
+                    song_hint = f"本段为歌曲《{song['title']}》（{song.get('artist') or '未知歌手'}），请按歌词风格准确优美翻译，保持韵律与连贯。"
+                    work_cues = sorted(list(cues) + temp_cues, key=lambda c: (c["start"], c["end"]))
+                    for tgt in targets:
+                        need_ids = [tc["id"] for tc, op in zip(temp_cues, ops) if tgt not in op["tr"]]
+                        if not need_ids:
+                            continue
+                        env.op_stage(f"翻译补录歌词（{len(need_ids)} 句）…")
+                        try:
+                            got = do_batch(
+                                run.cfg, run.proj / "llm_cache", work_cues, need_ids, run.src, tgt, terms,
+                                summary=ep_summary, instruction=song_hint,
+                            )
+                        except env.Cancelled:
+                            raise
+                        except Exception as exc:
+                            env.log(f"  补录歌词自动翻译失败（{exc}），译文留空供手填")
+                            got = {}
+                        for tc, op in zip(temp_cues, ops):
+                            tr_text = (got.get(tc["id"]) or "").strip()
+                            if tr_text:
+                                op["tr"][tgt] = tr_text
+                                tc["tr"][tgt] = {"text": tr_text}
+                                if tgt == primary_tgt:
+                                    translated_count += 1
+                    if sdir:
+                        for tgt in targets:
+                            songs_mod.save_translated_songs(temp_cues, sdir, tgt)
+
+            nids = EditStore(run.proj).add_insert_ops(ops)
+            env.op_stage("写入字幕并重新注音…")
+            return {
+                **_edit_result(pid, nids[0]),
+                "inserted_ids": nids,
+                "inserted": len(nids),
+                "locked": locked_count,
+                "translated": translated_count,
+            }
 
     @app.post("/api/projects/{pid}/export")
     def export(pid: str, body: dict = Body(default={})):

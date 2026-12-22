@@ -665,8 +665,10 @@ def align_selected_cues_with_song(cues: list[dict], target_ids: list[str], song_
             upd["orig"] = c["orig"]["text"]
             upd["start"] = c["start"]
             upd["end"] = c["end"]
+            upd["song_ref"] = c["song_ref"]
             if c.get("song_locked") and tgt_code in (c.get("tr") or {}):
                 upd["tr"] = {tgt_code: c["tr"][tgt_code]["text"]}
+                upd["song_locked"] = True
                 locked += 1
             else:
                 need_translate_ids.append(cid)

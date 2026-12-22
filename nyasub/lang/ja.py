@@ -126,7 +126,10 @@ class Japanese(LanguagePack):
                 f"同一条字幕里的换行（“ / ”）只是排版，不要变成“｜”。{where}不要保留“➡”。")
 
     def display(self, text, opts):
-        lines = [re.sub(r"[。、\s　]+$", "", l.strip()) for l in (text or "").replace("\\N", "\n").split("\n")]
+        if opts.get("keep_punct"):
+            lines = [l.strip() for l in (text or "").replace("\\N", "\n").split("\n")]
+        else:
+            lines = [re.sub(r"[。、\s　]+$", "", l.strip()) for l in (text or "").replace("\\N", "\n").split("\n")]
         return "　".join(l for l in lines if l)
 
     # ---------- 注音 ----------

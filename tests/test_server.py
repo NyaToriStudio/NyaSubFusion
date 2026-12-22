@@ -311,7 +311,7 @@ def test_new_cue_from_any_source_and_attach(client, sample):
     r = client.post(f"/api/projects/{pid}/sources/a1/cue").json()
     cue = r["cue"]
     assert cue["sources"] == ["a1"] and cue["type"] == "dialogue" and not cue["onscreen"]
-    assert (cue["start"], cue["end"]) == (15.6, 17.0) and cue["orig"]["text"] == "寒いからね"
+    assert (cue["start"], cue["end"]) == (15.52, 17.35) and cue["orig"]["text"] == "寒いからね"
     assert cue["tr"]["zh-Hans"]["text"] == "因为很冷嘛" and r["note"] is None
     # 已经用在 q2 里的字幕：照样新建，提示重复
     r = client.post(f"/api/projects/{pid}/sources/c2/cue").json()

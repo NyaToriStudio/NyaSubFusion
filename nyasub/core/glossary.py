@@ -15,11 +15,49 @@ from collections import Counter
 from pathlib import Path
 
 from ..env import log
+from ..textutil import ws_norm
 from .store import load_json, save_json
 
 SCHEMA_VERSION = 2
 USER_SOURCES = ("manual", "import")
 ALLOWED_FIELDS = ("src", "reading", "tr", "type", "note", "from", "edited", "aliases", "relations", "scope")
+
+
+def term_key(src: str | None) -> str:
+    """术语去重规范化键：NFKC + 忽略中日韩字符间空白（保留纯英文词间单空格）。"""
+    return ws_norm(src or "")
+
+
+def merge_terms(known, new=()) -> list[dict]:
+    """按 term_key(src) 合并去重：靠前条目优先保留译法；同键后置条目仅回填缺失的 reading / aliases。"""
+    out: list[dict] = []
+    by_key: dict[str, dict] = {}
+    for t in list(known or []) + list(new or []):
+        if not isinstance(t, dict):
+            continue
+        raw_src = (t.get("src") or "").strip()
+        k = term_key(raw_src)
+        if not k:
+            continue
+        prev = by_key.get(k)
+        if prev is None:
+            item = dict(t, src=raw_src)
+            by_key[k] = item
+            out.append(item)
+            continue
+        if not prev.get("reading") and t.get("reading"):
+            prev["reading"] = t["reading"]
+        if t.get("aliases"):
+            cur_al = list(prev.get("aliases") or [])
+            seen_al = {term_key(a) for a in cur_al if term_key(a)}
+            for a in t["aliases"]:
+                ak = term_key(a)
+                if ak and ak != k and ak not in seen_al:
+                    seen_al.add(ak)
+                    cur_al.append(a)
+            if cur_al:
+                prev["aliases"] = cur_al
+    return out
 
 
 def clean_term(t: dict, default_from: str | None = None) -> dict | None:
@@ -86,25 +124,23 @@ def migrate_series_glossary(path: Path) -> dict:
     # 统计同一原文在多少不同集里出现（跨集共现视为真正复用的作品术语）
     src_episodes: dict[str, set[str]] = {}
     for t in terms:
-        src = (t.get("src") or "").strip()
+        k = term_key(t.get("src"))
         frm = t.get("from") or ""
-        if src and frm and frm not in USER_SOURCES:
-            src_episodes.setdefault(src, set()).add(frm)
-    # 有些旧数据里同名术语只留了一条，也检查同 tr 跨集出现次数较少的普通情况；这里以 src 跨集共现为准
-    multi_ep = {src for src, eps in src_episodes.items() if len(eps) >= 2}
+        if k and frm and frm not in USER_SOURCES:
+            src_episodes.setdefault(k, set()).add(frm)
+    # 有些旧数据里同名术语只留了一条，也检查同 tr 跨集出现次数较少的普通情况；这里以规范化 src 跨集共现为准
+    multi_ep = {k for k, eps in src_episodes.items() if len(eps) >= 2}
 
-    kept, archived = [], []
-    seen_kept = set()
+    kept_cands, archived = [], []
     for t in terms:
-        src = (t.get("src") or "").strip()
-        if not src:
+        k = term_key(t.get("src"))
+        if not k:
             continue
-        if is_user_term(t) or src in multi_ep:
-            if src not in seen_kept:
-                seen_kept.add(src)
-                kept.append(t)
+        if is_user_term(t) or k in multi_ep:
+            kept_cands.append(t)
         else:
             archived.append(t)
+    kept = merge_terms(kept_cands)
 
     if archived:
         save_json(backup_dir / "glossary.v1.archived_episode_terms.json", {
@@ -122,56 +158,47 @@ def migrate_series_glossary(path: Path) -> dict:
 def load_series_terms(series_path: Path | None) -> list[dict]:
     if not series_path:
         return []
-    return list(migrate_series_glossary(series_path).get("terms") or [])
+    return merge_terms(migrate_series_glossary(series_path).get("terms") or [])
 
 
 def load_episode_terms(episode_path: Path) -> list[dict]:
     if not episode_path.exists():
         return []
-    return list(load_json(episode_path, {"terms": []}).get("terms") or [])
+    return merge_terms(load_json(episode_path, {"terms": []}).get("terms") or [])
 
 
 def merge_tiered_terms(series_terms: list[dict], episode_terms: list[dict], episode_stem: str) -> list[dict]:
     """合并「作品共享术语」与「本集确认/人工术语」（排除本集未编辑的旧自动条目，避免指纹循环）。"""
-    out, seen = [], set()
-    for t in series_terms:
-        src = (t.get("src") or "").strip()
-        if not src or src in seen:
-            continue
-        if t.get("from") == episode_stem and not t.get("edited"):
-            continue
-        seen.add(src)
-        out.append(t)
-    for t in episode_terms:
-        src = (t.get("src") or "").strip()
-        if not src or src in seen:
-            continue
-        if t.get("from") == episode_stem and not t.get("edited"):
-            continue
-        seen.add(src)
-        out.append(t)
-    return out
+    s_keep = [t for t in (series_terms or []) if term_key(t.get("src")) and not (t.get("from") == episode_stem and not t.get("edited"))]
+    e_keep = [t for t in (episode_terms or []) if term_key(t.get("src")) and not (t.get("from") == episode_stem and not t.get("edited"))]
+    return merge_terms(s_keep, e_keep)
 
 
 def save_episode_glossary(episode_path: Path, terms: list[dict], episode_stem: str) -> int:
     """保存本集完整术语表（保留本集内手工/编辑过的条目，其余替换为本次结果）。返回新增条数。"""
-    saved = load_episode_terms(episode_path)
+    raw_saved = list(load_json(episode_path, {"terms": []}).get("terms") or []) if episode_path.exists() else []
+    saved = merge_terms(raw_saved)
     keep = [t for t in saved if not (t.get("from") == episode_stem and not t.get("edited"))]
-    known = {t.get("src") for t in keep}
-    new = [dict(t, **{"from": episode_stem}) for t in terms if t.get("src") and t.get("src") not in known]
-    if not new and len(keep) == len(saved) and episode_path.exists():
+    known = {term_key(t.get("src")) for t in keep}
+    incoming = [dict(t, **{"from": episode_stem}) for t in (terms or []) if term_key(t.get("src"))]
+    merged = merge_terms(keep, incoming)
+    new_cnt = sum(1 for t in merged if term_key(t.get("src")) not in known)
+    if merged == raw_saved and episode_path.exists():
         return 0
-    save_json(episode_path, {"version": SCHEMA_VERSION, "terms": keep + new})
-    return len(new)
+    save_json(episode_path, {"version": SCHEMA_VERSION, "terms": merged})
+    return new_cnt
 
 
 def save_series_glossary(series_path: Path, terms: list[dict], episode_stem: str) -> tuple[int, int]:
     """将本集术语回写到作品级术语表（替换本集旧自动条目，保留其他集和手工条目）。返回 (新增条数, 总条数)。"""
-    saved = load_series_terms(series_path)
+    raw_saved = list(migrate_series_glossary(series_path).get("terms") or []) if series_path else []
+    saved = merge_terms(raw_saved)
     keep = [t for t in saved if not (t.get("from") == episode_stem and not t.get("edited"))]
-    known = {t.get("src") for t in keep}
-    new = [dict(t, **{"from": episode_stem}) for t in terms if t.get("src") and t.get("src") not in known]
-    if not new and len(keep) == len(saved):
+    known = {term_key(t.get("src")) for t in keep}
+    incoming = [dict(t, **{"from": episode_stem}) for t in (terms or []) if term_key(t.get("src"))]
+    merged = merge_terms(keep, incoming)
+    new_cnt = sum(1 for t in merged if term_key(t.get("src")) not in known)
+    if merged == raw_saved:
         return 0, len(saved)
-    save_json(series_path, {"version": SCHEMA_VERSION, "terms": keep + new})
-    return len(new), len(keep) + len(new)
+    save_json(series_path, {"version": SCHEMA_VERSION, "terms": merged})
+    return new_cnt, len(merged)

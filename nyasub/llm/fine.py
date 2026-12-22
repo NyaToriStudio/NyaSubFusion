@@ -205,8 +205,8 @@ def run(deep, plain, cues, cfg, src, tgt, tgt_code, glossary, known_terms, frame
         log("  " + "；".join("、".join(f"{n['src']}→{n['tr']}" for n in ch["names"][:4]) for ch in cast[:12])
             + ("……" if len(cast) > 12 else ""))
         # 人物表的叫法排在这一集自动收的术语前面（同一个名字以人物表为准，最后统一术语时不会改回去）；作品术语表仍然最优先
-        known_src = {t.get("src") for t in known_terms or []}
-        rest = [t for t in glossary.get("terms") or [] if t.get("src") not in known_src]
+        known_src = {ws_norm(t.get("src")) for t in known_terms or [] if ws_norm(t.get("src"))}
+        rest = [t for t in glossary.get("terms") or [] if ws_norm(t.get("src")) not in known_src]
         glossary["terms"] = merge_terms(known_terms, cast_terms(cast) + rest)
         glossary["cast"] = cast
     terms = glossary.get("terms") or []

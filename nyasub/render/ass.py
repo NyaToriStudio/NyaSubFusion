@@ -757,22 +757,38 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46, rows=None, allow_shift_x=True
                 if try_slot(bx0_def, by0_sink, cost=15 + (base - mv_sink) * 0.6, explicit_x=False):
                     break
 
+    def _shift_cx_cands(obs, by0_try, gap=20):
+        row_boxes = _row_rects(rows, 0.0, by0_try, w, col_a)
+        lefts, rights = [], []
+        for rx_rel, ry0, rw, rh in row_boxes:
+            for b in obs:
+                if b["bottom"] > ry0 and b["top"] < ry0 + rh:
+                    lefts.append(b["x0"] - gap - rx_rel - rw)
+                    rights.append(b["x1"] + gap - rx_rel)
+        cands_bx = []
+        if lefts:
+            cands_bx.append(min(lefts))
+        if rights:
+            cands_bx.append(max(rights))
+        for bx_full in (min(b["x0"] for b in obs) - gap - w, max(b["x1"] for b in obs) + gap):
+            if all(abs(bx_full - x) > 0.5 for x in cands_bx):
+                cands_bx.append(bx_full)
+        return [bx + w / 2 for bx in cands_bx]
+
     # C. 底部左右微挪
     if allow_shift_x:
         for mv_try in (base, 20):
             by0_try = py - mv_try - h
             band_hits = [b for b in conc if b["bottom"] > by0_try and b["top"] < by0_try + h]
-            if not band_hits:
+            center_hits = _hits_rows(band_hits, it, rows, bx0_def, by0_try, w, h, col_align=col_a, pad_x=16, pad_y=0)
+            if not center_hits:
                 try_slot(bx0_def, by0_try, cost=(base - mv_try) * 0.6, explicit_x=False)
                 continue
-            center_hits = [b for b in band_hits if b["x1"] > bx0_def - 16 and b["x0"] < bx0_def + w + 16]
-            if center_hits:
-                for cx_cand in (min(b["x0"] for b in center_hits) - 20 - w / 2,
-                                max(b["x1"] for b in center_hits) + 20 + w / 2):
-                    dx = abs(cx_cand - cx0)
-                    if dx <= px * 0.24:
-                        try_slot(cx_cand - w / 2, by0_try,
-                                 cost=_side_cost(dx, cx_cand, center_hits, mv_try), explicit_x=True)
+            for cx_cand in _shift_cx_cands(center_hits, by0_try, gap=20):
+                dx = abs(cx_cand - cx0)
+                if dx <= px * 0.24:
+                    try_slot(cx_cand - w / 2, by0_try,
+                             cost=_side_cost(dx, cx_cand, center_hits, mv_try), explicit_x=True)
 
     # D. 障碍物之间 / 离底边最近的上方空槽（跳过高瘦/竖排障碍物，不为了侧边竖条把台词踢上天）
     non_tall = [b for b in conc if not b.get("tall")]
@@ -786,11 +802,10 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46, rows=None, allow_shift_x=True
         if try_slot(bx0_def, by0_try, cost=40 + lift * 1.0 + mid_pen, explicit_x=False):
             continue
         if allow_shift_x:
-            hs = [b for b in conc if b["bottom"] > by0_try and b["top"] < by0_try + h
-                  and b["x1"] > bx0_def - 16 and b["x0"] < bx0_def + w + 16]
+            band_hs = [b for b in conc if b["bottom"] > by0_try and b["top"] < by0_try + h]
+            hs = _hits_rows(band_hs, it, rows, bx0_def, by0_try, w, h, col_align=col_a, pad_x=16, pad_y=0)
             if hs:
-                for cx_cand in (min(b["x0"] for b in hs) - 20 - w / 2,
-                                max(b["x1"] for b in hs) + 20 + w / 2):
+                for cx_cand in _shift_cx_cands(hs, by0_try, gap=20):
                     dx = abs(cx_cand - cx0)
                     if dx <= px * 0.22:
                         try_slot(cx_cand - w / 2, by0_try,

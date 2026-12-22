@@ -940,7 +940,8 @@ def _refine_frames(llm, events, todo, cfg, workdir, video, size, unread=(), work
     chunk = 12  # 原分辨率的整帧一张几 MB：一次截一小批，用完就删
     try:
         _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width, regions, frame_dir, read_dir,
-                     gone, added, short, n, workdir, hints, workers=workers, skip_small_scene=skip_small_scene)
+                     gone, added, short, n, workdir, hints, workers=workers, skip_small_scene=skip_small_scene,
+                     unread=unread)
     except FatalLLMError as ex:  # 鉴权 / 余额 / 模型不存在（含中途 402 欠费）直接中断，已成功帧在 llm_cache 里可秒续；仅不支持图片等温和跳过
         if getattr(ex, "status", None) in (401, 402, 403, 404):
             raise
@@ -1030,7 +1031,38 @@ def _plan_unseen_crops(entries, frame, key, boxes, recheck_jobs, frame_tag):
                 recheck_jobs.append(((frame_tag, "g", ei), p, [local]))
 
 
-def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, frame_tag):
+def _dbnet_span_anchor(box, t, events, gone, unread):
+    """若 VLM 确认的静态框 box 内已有覆盖其空间主体的本地 DBNet 非滚动文字检测框（已识字子块 + unread 未识字笔画框），
+    返回这些文字检测框的联合在屏区间 (min_start, max_end)，防止 track_region 在高纹理静止背景上向外盲扩数秒。"""
+    hits = []
+    for e in events or ():
+        if e["id"] in gone or e.get("moving") or e.get("dropped") == "logo":
+            continue
+        r = e.get("crop_rect") or e["rect"]
+        if e["start"] - NEAR_T <= t <= e["end"] + NEAR_T and _covered(box, r) >= 0.65:
+            hits.append((e["start"], e["end"], r))
+    for u in unread or ():
+        r = u.get("rect")
+        if r and u["start"] - NEAR_T <= t <= u["end"] + NEAR_T and _covered(box, r) >= 0.65:
+            hits.append((u["start"], u["end"], r))
+    if not hits:
+        return None
+    ub = _union([r for _, _, r in hits])
+    bw, bh = max(1e-6, box[2] - box[0]), max(1e-6, box[3] - box[1])
+    if (ub[2] - ub[0]) < 0.5 * bw or (ub[3] - ub[1]) < 0.5 * bh:
+        return None
+    s0 = min(s for s, _, _ in hits)
+    e0 = max(e for _, e, _ in hits)
+    for e in events or ():
+        if e["id"] in gone or e.get("moving") or e.get("dropped") == "logo":
+            continue
+        r = e.get("crop_rect") or e["rect"]
+        if s0 - 0.3 <= e["start"] <= e0 + 0.3 and _covered(box, r) >= 0.65:
+            s0, e0 = min(s0, e["start"]), max(e0, e["end"])
+    return round(s0, 3), round(e0, 3)
+
+
+def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, frame_tag, events=(), gone=(), unread=()):
     """按原顺序把并发特写复核结果写回各组，并做超框补找时间。"""
     from ..sources.ocr import _zone, tight_rect, track_region
 
@@ -1127,7 +1159,7 @@ def _plan_frame_misses(frame, key, misses, only, events, gone, added, W, H, aspe
 
 
 def _apply_frame_misses(frame, key, cands, events, gone, added, aspect, video, workdir, t, n, rechecks, frame_tag,
-                        skip_small_scene=False):
+                        skip_small_scene=False, unread=()):
     """按原顺序确认一帧内漏检候选项，补进 added 并回视频确定起止时间。"""
     from ..sources.ocr import _zone, track_region
 
@@ -1155,6 +1187,20 @@ def _apply_frame_misses(frame, key, cands, events, gone, added, aspect, video, w
         elif _needs_small_recheck(b, text, vertical, kind, aspect, skip_small_scene):
             text, kind = g.get("text") or text, g.get("kind", kind)
         start, end = track_region(str(video), t, b, aspect)
+        anchor = _dbnet_span_anchor(b, t, events, gone, unread)
+        if anchor is not None:
+            start = round(max(start, min(t, anchor[0]) - 0.8), 3)
+            end = round(min(end, max(t, anchor[1]) + 0.8), 3)
+        else:
+            bh = max(1e-6, b[3] - b[1])
+            moving_peers = sum(
+                1 for e in events
+                if e["id"] not in gone and e.get("moving") and e["start"] - 1.0 <= t <= e["end"] + 1.0
+                and (min(b[3], e["rect"][3]) - max(b[1], e["rect"][1])) >= 0.5 * bh
+            )
+            if moving_peers >= 2:
+                start = round(max(start, max(0.0, t - 2.0)), 3)
+                end = round(min(end, t + 2.0), 3)
         ev = {"id": f"v{len(added) + 1}", "start": start, "end": end, "text": text, "text_local": "",
               "rect": b, "vertical": vertical, "lines": len([ln for ln in text.split("\n") if ln.strip()]) or 1,
               "zone": _zone(b, vertical), "score": 1.0, "crop_rect": b, "snap_t": round(t, 3), "snap_rect": b,
@@ -1170,7 +1216,7 @@ def _apply_frame_misses(frame, key, cands, events, gone, added, aspect, video, w
 
 
 def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width, regions, frame_dir, read_dir,
-                 gone, added, short, n, workdir, hints=None, workers=1, skip_small_scene=False):
+                 gone, added, short, n, workdir, hints=None, workers=1, skip_small_scene=False, unread=()):
     from ..sources import media
     from .client import FatalLLMError
 
@@ -1283,9 +1329,10 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
         # 阶段 4：严格按原时间顺序写回特写结果、补出漏检与重找时间
         for ti, t, frame, key, boxes, g_entries, m_cands in plans:
             check_cancel()
-            _apply_frame_groups(g_entries, boxes, short, aspect, video, t, n, rechecks, ti)
+            _apply_frame_groups(g_entries, boxes, short, aspect, video, t, n, rechecks, ti,
+                                events=events, gone=gone, unread=unread)
             _apply_frame_misses(frame, key, m_cands, events, gone, added, aspect, video, workdir, t, n, rechecks, ti,
-                                skip_small_scene=skip_small_scene)
+                                skip_small_scene=skip_small_scene, unread=unread)
         progress(ci + len(part), len(times), "复核")
         shutil.rmtree(frame_dir, ignore_errors=True)
 

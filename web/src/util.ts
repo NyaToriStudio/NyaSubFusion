@@ -143,7 +143,8 @@ export function shownFlags(c: Cue, open: AutoEdit[] = openAutoEdits(c)): string[
 /** 一条机器改动的简短说明（悬停提示用） */
 export function autoEditTip(e: AutoEdit): string {
   const k = AUTO_KIND[e.kind];
-  const head = `${k?.title ?? e.kind}${e.applied ? "（已自动修改）" : "（建议，未修改）"}`;
+  const suffix = e.applied ? "（已自动修改）" : e.after ? "（建议，未修改）" : "（已复核，保持不变）";
+  const head = `${k?.title ?? e.kind}${suffix}`;
   return [head, e.reason, e.applied && e.before ? `原：${e.before}` : "", !e.applied && e.after ? `建议：${e.after}` : ""]
     .filter(Boolean).join("\n");
 }

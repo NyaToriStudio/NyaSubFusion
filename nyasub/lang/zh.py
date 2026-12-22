@@ -96,6 +96,9 @@ class Chinese(LanguagePack):
                 f"中文字幕标点规范：{punct}方言台词译成自然的口语，不要加注释；旁白译得书面、流畅一些。")
 
     def display(self, text, opts):
+        if opts.get("keep_punct"):
+            lines = [line.strip() for line in (text or "").replace("\\N", "\n").split("\n")]
+            return "\n".join(line for line in lines if line)
         comma_to_space = opts.get("comma_to_space", True)
         lines = []
         for line in (text or "").replace("\\N", "\n").split("\n"):

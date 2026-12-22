@@ -62,6 +62,7 @@ export interface StyleOverride {
   size_scale?: number | null;  // 字号缩放倍率（0.5 ~ 2.0）
   max_rows?: number | null;    // 竖排单列最大字数（调高可拉长单列避免分列）
   no_wrap?: boolean | null;    // 横排禁止自动折行（仅保留手动换行）
+  keep_punct?: boolean | null; // 单条保留标点（不自动去句末标点或句中逗号转空格）
   color?: string | null;       // #RRGGBB
   outline?: number | null;     // 描边粗细
   shadow?: number | null;      // 阴影深度
@@ -342,6 +343,25 @@ export interface SongIdentifyResult {
   score: number;
   identified: { title: string; artist: string; role: string } | null;
   lookup: SongLookupResult | null;
+}
+
+export interface SongSheetLine {
+  index: number;
+  orig: string;
+  tr: Record<string, string>;
+  lrc_t?: number | null;
+  matched_cues: { id: string; start: number; end: number; split?: string | null }[];
+  in_gap: boolean;
+  est_start: number | null;
+  est_end: number | null;
+}
+
+export interface SongSheet {
+  song: { id: string; title: string; artist?: string; role?: string };
+  occurrence_index: number;
+  occurrence_count: number;
+  matched_range: [number, number] | null;
+  lines: SongSheetLine[];
 }
 
 export type ProviderKind = "openai" | "agy" | "codex";

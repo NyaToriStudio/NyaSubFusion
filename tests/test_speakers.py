@@ -83,29 +83,30 @@ def test_split_two_speakers_by_speech_timing():
     subs = [{"id": "c470", "start": 3111.6, "end": 3115.0, "text": "（取材者）百姓たちが作り上げた野菜。\nそう　農家が。", "voices": [0, 1]},
             {"id": "c471", "start": 3115.4, "end": 3121.0, "text": "雪菜の歴史は\n江戸時代中ごろに遡ります。"}]
     out = split_speakers(subs, segs)
+    # 第一位说话人按 ASR 真实收尾 + 0.35s 阅读缓冲收起（不在两句中间 2s 空档死挂）；第二位按 ASR 开口起
     assert [(c["id"], c["start"], c["end"], c["text"]) for c in out[:2]] == [
-        ("c470", 3111.6, 3114.045, "（取材者）百姓たちが作り上げた野菜。"), ("c470b", 3114.045, 3115.0, "そう　農家が。")]
+        ("c470", 3111.6, 3112.15, "（取材者）百姓たちが作り上げた野菜。"), ("c470b", 3113.965, 3115.0, "そう　農家が。")]
     assert out[1]["split_from"] == "c470" and "voices" not in out[0]
     assert out[2]["id"] == "c471" and out[2]["text"] == "雪菜の歴史は\n江戸時代中ごろに遡ります。"  # 一个人的折行不拆
-    # 没有语音识别：按字数估；太短拆不开的保持原样，且保留 voices 供下游标记换人
+    # 没有语音识别：不再盲按字数比硬切，保留整卡区间并发排布；太短拆不开的保持原样并保留 voices
     est = split_speakers([dict(subs[0])], [])
-    assert est[1]["start"] == round(3111.6 + 3.4 * 15 / 20, 3)  # 按规范化后的字数（不算括号、标点）：15 / 20
+    assert [(c["id"], c["start"], c["end"]) for c in est] == [("c470", 3111.6, 3115.0), ("c470b", 3111.6, 3115.0)]
     unsplit = split_speakers([dict(subs[0], end=3112.3)], [])
     assert len(unsplit) == 1 and unsplit[0]["voices"] == [0, 1]
 
 
 def test_split_speakers_segment_asr_and_short_reply_clamp():
-    """云端 ASR 只有段级时间（无 words）也能对上开口时刻；长句 + 短应答总时长足够时钳制保底，不整条放弃拆分。"""
+    """云端 ASR 只有段级时间（无 words）也能对上开口时刻；无 ASR 时整卡并发保底，有部分 ASR 命中时未命中短问句嵌入剩余空窗。"""
     from nyasub.fusion.speakers import MIN_PART, split_speakers
 
     c59 = {"id": "c59", "start": 322.834, "end": 327.501,
            "text": "５か月かな…。\n５か月？\n５か月ぐらいですね。\nへえ〜。", "voices": [0, 1, 2, 3]}
-    # 无 ASR：第 4 段按字数只分到 0.491s，钳制到 0.5s 后 4 段都能拆开
+    # 无 ASR：总时长 >= 4 * MIN_PART，4 段并发保留整卡时间，不做盲切
     out_no_asr = split_speakers([c59], [])
     assert [c["id"] for c in out_no_asr] == ["c59", "c59b", "c59c", "c59d"]
-    assert all(c["end"] - c["start"] >= MIN_PART - 1e-6 for c in out_no_asr)
+    assert all((c["start"], c["end"]) == (322.834, 327.501) for c in out_no_asr)
 
-    # 段级 ASR（无 words）：应精准落到各段起点附近
+    # 段级 ASR（无 words）：应精准落到各段起点附近，且每段 >= MIN_PART
     segs = [
         {"start": 319.18, "end": 323.70, "text": "これはまだ何ヶ月かしら？5ヶ月かな、6ヶ月？5ヶ月…"},
         {"start": 323.74, "end": 326.00, "text": "5ヶ月、5ヶ月ぐらいですね。"},
@@ -113,8 +114,20 @@ def test_split_speakers_segment_asr_and_short_reply_clamp():
     ]
     out_asr = split_speakers([c59], segs)
     assert [c["id"] for c in out_asr] == ["c59", "c59b", "c59c", "c59d"]
-    assert out_asr[3]["start"] == 326.0
+    assert out_asr[3]["start"] >= 325.9
     assert all(c["end"] - c["start"] >= MIN_PART - 1e-6 for c in out_asr)
+
+    # 多人齐声（如碰杯同声说「よろしくお願いします」后接「乾杯」）：共用匹配的真实语音区间，不挂到下一句末尾
+    c374 = {"id": "c374", "start": 2030.5, "end": 2035.03,
+            "text": "よろしくお願いします。\nよろしくお願いします。", "voices": [0, 1]}
+    segs_chorus = [
+        {"start": 2030.54, "end": 2031.93, "text": "よろしくお願いします。"},
+        {"start": 2033.20, "end": 2034.60, "text": "乾杯！"},
+    ]
+    out_chorus = split_speakers([c374], segs_chorus)
+    assert len(out_chorus) == 2
+    assert out_chorus[0]["start"] == out_chorus[1]["start"]
+    assert out_chorus[0]["end"] == out_chorus[1]["end"] < 2032.5
 
 
 def test_model_judges_unsure_items():

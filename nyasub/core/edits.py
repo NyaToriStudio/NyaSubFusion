@@ -99,7 +99,7 @@ def _fields(cues, fields):
             continue
         c = dict(c, tr={k: dict(v) for k, v in c.get("tr", {}).items()}, orig=dict(c["orig"]))
         old_s, old_e, old_p = float(c["start"]), float(c["end"]), c.get("parts")
-        for k in ("start", "end", "type", "review", "parts", "rect", "show_orig", "pos", "near", "vertical", "align", "text_align", "layout", "sources", "style_override", "auto_edits") + tuple(SEG_KEYS):
+        for k in ("start", "end", "type", "review", "parts", "rect", "show_orig", "pos", "near", "vertical", "align", "text_align", "layout", "sources", "style_override", "auto_edits", "song_ref", "song_locked") + tuple(SEG_KEYS):
             if k in e:
                 c[k] = e[k]
         if "speaker" in e:
@@ -244,7 +244,7 @@ def _insert(cues, op, src_lang, fields=None):
             k += 1
         cid = f"{cid}_{k}"
     # 纯手工插入的空字幕（无机器来源 sources）起止由用户指定；从画面字/语音/字幕轨新建或恢复的条目沿用机器候选时间
-    pure_manual = not bool(op.get("sources"))
+    pure_manual = bool(op["manual_time"]) if "manual_time" in op else not bool(op.get("sources"))
     cue = {"id": cid, "start": op["start"], "end": op["end"], "type": op.get("type", "dialogue"),
            "sources": list(op.get("sources") or []), "onscreen": bool(op.get("onscreen")),
            "orig": {"lang": src_lang, "text": op.get("orig", "")},
@@ -252,6 +252,10 @@ def _insert(cues, op, src_lang, fields=None):
            "manual_start": pure_manual, "manual_end": pure_manual, "manual_time": pure_manual}
     if op.get("rect"):  # 恢复的画面字：位置用它的框
         cue["rect"] = op["rect"]
+    if op.get("song_ref"):
+        cue["song_ref"] = op["song_ref"]
+    if op.get("song_locked"):
+        cue["song_locked"] = True
     return cues + [cue]
 
 
@@ -408,14 +412,16 @@ def piece_isolate_ops(cue, seg):
 FIELD_LBL = {"orig": "原文", "tr": "译文", "start": "时间", "end": "时间", "parts": "分段时间", "type": "类型",
              "review": "审校状态", "delete": "删除", "rect": "位置", "near": "位置", "show_orig": "原文显示", "vertical": "排布方向",
              "align": "画面位置", "text_align": "文字对齐", "pos": "位置", "layout": "版式", "style_override": "单条样式",
-             "speaker": "说话人",
+             "speaker": "说话人", "song_ref": "关联歌曲",
              "parts_type": "分段类型", "parts_show": "分段原文显示", "parts_layout": "分段版式", "sources": "关联的来源"}
 OP_LBL = {"split": "拆分", "merge": "合并", "insert": "插入"}
 SRC_LBL = {"o": "画面字", "c": "字幕轨", "a": "语音"}  # 来源 id 的开头
 
 
 def _insert_label(op):
-    """插入的是哪种：没用上的画面字恢复成字幕 / 从时间轴上的一块来源新建 / 手动插入。"""
+    """插入的是哪种：没用上的画面字恢复成字幕 / 从时间轴上的一块来源新建 / 补录歌词 / 手动插入。"""
+    if op.get("song_ref"):
+        return "补录歌词"
     src = (op.get("sources") or [""])[0][:1]
     if not src:
         return OP_LBL["insert"]
@@ -691,10 +697,19 @@ class Store:
 
     def add_insert_op(self, op):
         """在锁内分配唯一 insert id 并原子写入，避免并发新建（如等待大模型翻译期间连续点击）撞号或覆盖。"""
+        return self.add_insert_ops([op])[0]
+
+    def add_insert_ops(self, ops):
+        """批量分配连续唯一 insert id 并作为单步操作原子写入（Ctrl+Z 一次全部撤销）。"""
+        if not ops:
+            return []
         with self._lock:
             e = self.load()
-            nid = next_insert_id(e)
-            entry = dict(op, op="insert", id=nid)
-            e["ops"].append(entry)
+            nids = []
+            for op in ops:
+                nid = next_insert_id(e)
+                entry = dict(op, op="insert", id=nid)
+                e["ops"].append(entry)
+                nids.append(nid)
             self.save(e)
-            return nid
+            return nids

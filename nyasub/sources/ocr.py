@@ -670,6 +670,7 @@ def _in_regions(rect, W, H, include, exclude):
 
 CHANGE_SECONDS = 0.5   # 同一处的字换成另一句、稳定显示这么久才算真换了一句（短的多是认错 / 闪一下）
 BOX_CHANGE = 6.0       # 画面整体没变（跳过不识别）时，上一次认出字的框里平均亮度差到这么多，也重新识别（小字在不动的画面上消失）
+BOX_CHANGE_P95 = 16.0  # 细笔画字在静止画面淡出尾帧时笔画仅占框面积 15% 左右，均值会被背景稀释，95 分位数捕捉笔画残影消失
 SHORT_MIN = 0.3        # 比 min_duration 短、但认得干净（每帧都认出、置信度高、字数够）的字：至少这么长也留下（只闪半秒的采访字幕）
 SHORT_SCORE = 0.9
 SHORT_CHARS = 3
@@ -705,7 +706,8 @@ def _boxes_changed(gray, prev, dets, roi):
         y0, y1 = max(0, y0 - roi[1]), min(gray.shape[0], y1 - roi[1])
         if x1 - x0 < 2 or y1 - y0 < 2:
             continue
-        if cv2.absdiff(gray[y0:y1, x0:x1], prev[y0:y1, x0:x1]).mean() >= BOX_CHANGE:
+        diff = cv2.absdiff(gray[y0:y1, x0:x1], prev[y0:y1, x0:x1])
+        if diff.mean() >= BOX_CHANGE or np.percentile(diff, 95) >= BOX_CHANGE_P95:
             return True
     return False
 
@@ -1007,9 +1009,46 @@ def track_region(video, t, rect, aspect=16 / 9, window=15.0, fps=5.0, height=720
         return fallback
     if not crops:
         return fallback
+    def cut(a, b):
+        return np.abs(thumbs[a] - thumbs[b]).mean() > 25
+
     i0 = min(len(crops) - 1, max(0, round((t - t0) * fps)))
+    # 若采样时刻 t 恰好落在淡入/淡出半途（半透明残影帧），在同一镜头 ±0.6s 内推进到线性渐变收敛后的稳定帧做参考模板；
+    # 要求 i0 像素在变化区域严格满足渐变前帧与收敛帧的凸组合关系，绝不越过换句劫持相邻短字幕。
+    i_ref = i0
+    step_prev = np.abs(crops[i0].astype(np.int16) - crops[i0 - 1].astype(np.int16)).mean() if i0 > 0 and not cut(i0, i0 - 1) else 0.0
+    step_next = np.abs(crops[i0 + 1].astype(np.int16) - crops[i0].astype(np.int16)).mean() if i0 + 1 < len(crops) and not cut(i0, i0 + 1) else 0.0
+    if max(step_prev, step_next) >= 6.0:
+        c0 = crops[i0].astype(np.int16)
+        for direction in (1, -1):
+            ia = i0 - direction
+            if not (0 <= ia < len(crops)) or cut(i0, ia):
+                continue
+            ca = crops[ia].astype(np.int16)
+            done_ramp = False
+            for dist in (2, 3):
+                ib = i0 + direction * dist
+                ib_next = ib + direction
+                if not (0 <= ib < len(crops) and 0 <= ib_next < len(crops)):
+                    continue
+                if any(cut(k, k + direction) for k in range(i0, ib_next, direction)):
+                    break
+                if np.abs(crops[ib_next].astype(np.int16) - crops[ib].astype(np.int16)).mean() >= 4.5:
+                    continue
+                cb = crops[ib].astype(np.int16)
+                changed = np.abs(cb - ca) >= 25
+                if int(changed.sum()) < 50:
+                    continue
+                lo, hi = np.minimum(ca, cb) - 8, np.maximum(ca, cb) + 8
+                between = float(((c0[changed] >= lo[changed]) & (c0[changed] <= hi[changed])).mean())
+                if between >= 0.85:
+                    i_ref = ib
+                    done_ramp = True
+                    break
+            if done_ramp:
+                break
     edges = [cv2.Canny(c, 60, 160) > 0 for c in crops]
-    ref = edges[i0]
+    ref = edges[i_ref]
     n = int(ref.sum())
     if n < 30:
         return fallback
@@ -1021,20 +1060,17 @@ def track_region(video, t, rect, aspect=16 / 9, window=15.0, fps=5.0, height=720
         chance = near.mean()
         return ((ref & near).sum() / n - chance) / max(1e-6, 1 - chance)
 
-    # 门槛按这块字自己定：t 前后 1 秒内得分的中位数（字在的时候）的一半。碎石背景上字只有 0.25 左右，
+    # 门槛按这块字自己定：参考帧前后 1 秒内得分的中位数（字在的时候）的一半。碎石背景上字只有 0.25 左右，
     # 草地上 0.5 左右；字没了、只剩不动的背景时只有这个的一半不到
     scores = {i: score(i) for i in range(len(crops))}
-    near_t = [scores[i] for i in range(max(0, i0 - int(fps)), min(len(crops), i0 + int(fps) + 1)) if i != i0]
+    near_t = [scores[i] for i in range(max(0, i_ref - int(fps)), min(len(crops), i_ref + int(fps) + 1)) if i != i_ref]
     th = max(0.08, 0.5 * float(np.median(near_t))) if near_t else 0.08
 
     def present(i):
         return scores[i] >= th
 
-    def cut(a, b):
-        return np.abs(thumbs[a] - thumbs[b]).mean() > 25
-
     def walk(step):
-        i, last, miss = i0, i0, 0
+        i, last, miss = i_ref, i_ref, 0
         while 0 <= i + step < len(crops):
             if cut(i, i + step):
                 break
@@ -1048,7 +1084,9 @@ def track_region(video, t, rect, aspect=16 / 9, window=15.0, fps=5.0, height=720
         return last
 
     half = 0.5 / fps
-    return round(max(0.0, t0 + walk(-1) / fps - half), 3), round(t0 + walk(1) / fps + half, 3)
+    s_idx = min(i0, walk(-1))
+    e_idx = max(i0, walk(1))
+    return round(max(0.0, t0 + s_idx / fps - half), 3), round(t0 + e_idx / fps + half, 3)
 
 
 def _zone(rect, vertical):

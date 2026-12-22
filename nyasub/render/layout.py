@@ -72,8 +72,11 @@ def resolve_layers(layout_cfg, src_code, targets, label=""):
     return out
 
 
-def _opts(cfg, code):
-    return cfg.render.lang_options.get(code, {})
+def _opts(cfg, code, style_ov=None):
+    base = cfg.render.lang_options.get(code, {})
+    if isinstance(style_ov, dict) and style_ov.get("keep_punct"):
+        return {**base, "keep_punct": True}
+    return base
 
 
 def _max_chars(ly, pack, opts, style_ov=None):
@@ -460,7 +463,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
         lys, lidxs = [], []
         first_shown = ""
         for orig_idx, ly, code, t, key in texts:
-            pack, opts = lang.get(code), _opts(cfg, code)
+            pack, opts = lang.get(code), _opts(cfg, code, style_ov)
             shown = pack.display(t, opts)
             if not first_shown:
                 first_shown = shown
@@ -490,7 +493,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
     pi = next((i for i, x in enumerate(texts) if x[1].role == "translation"),
               next(i for i, x in enumerate(texts) if x[1].role != "transliteration"))
     _, p_ly, p_code, p_text, _ = texts[pi]
-    p_pack, p_opts = lang.get(p_code), _opts(cfg, p_code)
+    p_pack, p_opts = lang.get(p_code), _opts(cfg, p_code, style_ov)
     p_pieces = [p for p in p_text.split("｜") if p.strip()] or [p_text]
     groups = []  # [(piece_index, [主图层行])]
     for k, piece in enumerate(p_pieces):
@@ -503,7 +506,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
         if i == pi:
             per_layer.append([g for _, g in groups])
             continue
-        pack, opts = lang.get(code), _opts(cfg, code)
+        pack, opts = lang.get(code), _opts(cfg, code, style_ov)
         pieces = [p for p in t.split("｜") if p.strip()]
         parts = []
         if len(pieces) == len(p_pieces):
@@ -552,7 +555,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
                 for orig_idx, _, code, t_raw, _ in texts:
                     if orig_idx == first_lidx:
                         pk = lang.get(code)
-                        raw_vtext = pk.display(t_raw.replace("｜", " " if pk.word_based else ""), _opts(cfg, code))
+                        raw_vtext = pk.display(t_raw.replace("｜", " " if pk.word_based else ""), _opts(cfg, code, style_ov))
                         break
             out.append({
                 "start": round(t0, 3), "end": round(t0 + d, 3), "kind": kind, "placement": placement,
@@ -632,7 +635,11 @@ def _resolve_overlaps(items, min_dur=0.6, merge=False):
             prev["sources"] = prev.get("sources", []) + c.get("sources", [])
             continue
         for p in out:
-            if not p.get("manual_end") and p["end"] > c["start"] and c["start"] - p["start"] >= min_dur:
+            if p.get("manual_end") or p["end"] <= c["start"] or c["start"] - p["start"] < min_dur:
+                continue
+            ov = p["end"] - c["start"]
+            # 仅修剪顺序交替台词的首尾短尾影（<=0.8s 且后句结束不早于前句）；真正持续并发/抢话保留各自时间做 2D 排布
+            if ov <= 0.8 and c["end"] >= p["end"] - 0.05:
                 p["end"] = c["start"]
         out.append(dict(c))
     return out

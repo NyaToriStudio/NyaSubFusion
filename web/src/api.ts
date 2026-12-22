@@ -1,6 +1,6 @@
 // 内核接口客户端。开发时由 Vite 代理到本地服务，打包后同源访问。
 import type { AvoidZone, MediaInfo, OpRequestOpts, Queued, UsageStats } from "./types";
-import type { Cfg, CliModel, ConfigState, LocalModelsStatus, ModelListResult, OverwriteDir, PresetDoc, PresetInfo, SeriesDoc, SeriesInfo, SongIdentifyResult, SongItem, SongLookupResult, TemplateInfo, ComponentStatus, EditResult, Glossary, QueueOptions, QueueState, Reading, Settings, Term, LangInfo, LiveEvent, PlanItem, Preview, ProjectData, ProjectEntry, ProjectSummary, VoiceSummary } from "./types";
+import type { Cfg, CliModel, ConfigState, LocalModelsStatus, ModelListResult, OverwriteDir, PresetDoc, PresetInfo, SeriesDoc, SeriesInfo, SongIdentifyResult, SongItem, SongLookupResult, SongSheet, TemplateInfo, ComponentStatus, EditResult, Glossary, QueueOptions, QueueState, Reading, Settings, Term, LangInfo, LiveEvent, PlanItem, Preview, ProjectData, ProjectEntry, ProjectSummary, VoiceSummary } from "./types";
 
 const params = new URLSearchParams(location.search);
 // 桌面壳会注入 token；浏览器里调试时可以写在地址栏 ?token=
@@ -192,6 +192,10 @@ export const api = {
     call<SongIdentifyResult>(`/api/projects/${pid}/cues/identify_song`, json("POST", { ids }), op),
   alignSong: (pid: string, body: { ids: string[]; song: SongItem; translate_missing?: boolean; save_to_library?: boolean }, op?: OpRequestOpts) =>
     call<EditResult & { song: SongItem; matched: number; total: number; locked: number; translated: number; saved_to_library: boolean; saved_translations: number }>(`/api/projects/${pid}/cues/align_song`, json("POST", body), op),
+  songSheet: (pid: string, songId: string, anchorCid?: string) =>
+    call<SongSheet>(`/api/projects/${pid}/songs/${encodeURIComponent(songId)}/sheet${anchorCid ? `?anchor_cid=${encodeURIComponent(anchorCid)}` : ""}`),
+  insertSongLines: (pid: string, songId: string, body: { items: { line_index: number; start: number; end: number }[]; translate_missing?: boolean; anchor_cid?: string }, op?: OpRequestOpts) =>
+    call<EditResult & { inserted_ids: string[]; inserted: number; locked: number; translated: number }>(`/api/projects/${pid}/songs/${encodeURIComponent(songId)}/insert_lines`, json("POST", body), op),
   researchSeries: (name: string, body: { query?: string; content_kind?: string; pasted_text?: string; provider?: string; online_fallback?: boolean } = {}, op?: OpRequestOpts) => call<{ context: string; terms: Term[]; songs: { title: string; artist?: string; role?: string }[]; sources: string[] }>(`/api/series/${encodeURIComponent(name)}/research`, json("POST", body), op),
   researchProject: (pid: string, body: { query?: string; episode?: string; pasted_text?: string; provider?: string; online_fallback?: boolean } = {}, op?: OpRequestOpts) => call<{ context: string; terms: Term[]; songs: { title: string; artist?: string; role?: string }[]; sources: string[] }>(`/api/projects/${pid}/research`, json("POST", body), op),
   components: () => call<ComponentStatus>("/api/components"),

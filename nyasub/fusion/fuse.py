@@ -227,14 +227,14 @@ def _latin(text):
 
 
 def _unrelated(speech, hit):
-    """同时只有画面字（没有广播字幕）、语音和画面字一个词都对不上（连两个字连续相同的都没有）、
-    去掉语气词还有至少 4 个字：是画面字之外的另一句话（片尾标题卡挂着十几秒，旁白说“ぜひご覧ください”），
-    附到画面字上当参考就丢了，单独成条。
+    """同时只有画面字（没有广播字幕）、语音和画面字只是碰巧撞上一两个字（重叠度很低）、
+    去掉语气词还有至少 4 个字：是画面字之外的另一句话（片尾标题卡或预告角标挂着，旁白说“ぜひご覧ください”“美しい街並みから”），
+    附到画面字上当参考就丢了，单独成条放行给 organize。
     有广播字幕的地方，字幕没打的话是电视台有意不打的，照旧；英文的话配日文画面字
     （“Good night”和「グッドナイト」）是翻译关系、写法不同对不上，也照旧。"""
     c = _content(speech)
     texts = [x["text"] for x in hit]
-    return (not any(x["src"] == "subs" for x in hit) and len(norm(c)) >= 4 and _share(c, texts) == 0
+    return (not any(x["src"] == "subs" for x in hit) and len(norm(c)) >= 4 and _share(c, texts) < 0.35
             and not _latin(speech) and not any(_latin(t) for t in texts))
 
 
@@ -584,17 +584,20 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         if len(norm(e["text"])) >= 6:
             q_ok = (not bc) or any(("?" in c["text"] or "？" in c["text"]) == q_e for c in near)
             et, st = norm(e["text"]), norm(said)
-            # 非底部居中的短说明/人名/地名牌（如「四十物 正子さん」「山口県 長門市」）若只是长旁白里的一个小片段，
-            # 它本身是独立画面说明条而不是整句台词硬字幕，不按 dup_of 吞掉（交给 organize 决定是否出说明卡）
-            short_card_in_long_sub = (
-                e.get("kind") != "scene" and not bc and len(et) <= 12 and len(st) > 0 and len(et) < 0.45 * len(st)
+            is_name_card = bool(pack.name_super and pack.name_super.search(e["text"]))
+            # 非底部居中的人名条、地名牌、短说明卡即使被旁白念到，本身也是独立画面标签而非台词硬字幕，
+            # 不在规则层按 dup_of 吞掉，统一交给 organize 按 info 共存处理（避免“三个名字少一个”）
+            non_bc_info_card = (
+                e.get("kind") != "scene" and not bc
+                and (is_name_card or (len(et) <= 12 and len(st) > 0 and len(et) < 0.65 * len(st)))
             )
-            is_dup = bool(near and q_ok and not short_card_in_long_sub
+            is_dup = bool(near and q_ok and not non_bc_info_card
                           and (best >= dup_th or sim(e["text"], said) >= dup_th)
                           and _mostly_said(e["text"], said, strict=not bc))
         else:
-            is_dup = any(full_sim(e["text"], c["text"]) >= dup_th and ("?" in c["text"] or "？" in c["text"]) == q_e
-                         for c in near)
+            # 短句（< 6 字）硬去重仅限底部居中台词（如一问一答「全部」），角落地名/短人名牌（「新潟港」「鮎飛つや」）一律放行给 organize
+            is_dup = bool(bc and any(full_sim(e["text"], c["text"]) >= dup_th
+                                     and ("?" in c["text"] or "？" in c["text"]) == q_e for c in near))
         if is_dup:
             e["dup_of"] = [c["id"] for c in hit]
             continue
@@ -617,10 +620,19 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         large_display = not e.get("vertical") and line_h >= 0.16 and char_w >= 0.062 and s < asr_th
         # 人名条：语言包的人名条格式，或靠左下的单行
         name_super = bool(pack.name_super and pack.name_super.search(e["text"])) or (e["lines"] == 1 and cx < 0.35)
-        # 底部居中的基本都是台词；语音识别常漏掉方言，不能只靠它判断
-        if s >= asr_th or (not large_display and (
+        dur_e = e["end"] - e["start"]
+        # 常驻 >= 15s 且字数远少于时长或同期语音量的角标/下期预告牌（如片尾 58s 左下角「世界ふれあい 街歩き」）：
+        # 即便旁白在其中某两秒提到了该节目名（局部 sim >= asr_th），它也是常驻说明牌而非台词硬字幕，绝不能当成 telop 吞掉整段旁白语音
+        persistent_card = (
+            not e.get("moving")
+            and dur_e >= 15.0
+            and (s < asr_th or len(norm(e["text"])) / dur_e < 1.2 or len(norm(a_text)) > 2 * max(1, len(norm(e["text"]))))
+        )
+        # 底部居中的基本都是台词（语音识别常漏掉方言，不能只靠它判断）
+        if not persistent_card and (s >= asr_th or (not large_display and (
                 (_bottom_center(e) and not name_super and len(e["text"]) >= 3)
-                or (e["zone"] == "bottom" and long_line and speech_ratio >= 0.3 and e["lines"] <= 3 and not name_super))):
+                or (e["zone"] == "bottom" and long_line and speech_ratio >= 0.3
+                    and e["lines"] <= 3 and not name_super)))):
             kind = "telop"
         else:
             kind = "info"

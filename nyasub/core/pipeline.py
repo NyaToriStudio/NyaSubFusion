@@ -1269,18 +1269,14 @@ class Run:
         from . import glossary as gl_mod
 
         all_terms = gl_mod.load_series_terms(self.series_glossary_path()) + gl_mod.load_episode_terms(self.episode_glossary_path())
-        out, seen = [], set()
-        for t in all_terms:
-            src = (t.get("src") or "").strip()
-            if src and src not in seen and t.get("from") in ("manual", "import"):
-                seen.add(src)
-                out.append(t)
-        return out
+        return gl_mod.merge_terms([t for t in all_terms if t.get("from") in ("manual", "import")])
 
     def _asr_names(self):
         """给云端多模态 ASR 的专词表：人工术语表 + 已有广播/外挂字幕中提取的专名与高频领域词。"""
+        from . import glossary as gl_mod
+
         out = list(self._user_terms())
-        seen = {(t.get("src") or "").strip() for t in out}
+        seen = {gl_mod.term_key(t.get("src")) for t in out if gl_mod.term_key(t.get("src"))}
         subs = self.results.get("subs")
         if subs is None:
             subs = load_json(self._out_path("subs"), [])
@@ -1289,9 +1285,9 @@ class Run:
 
             src_lang = self.cfg.project.source if self.cfg.project.source != "auto" else ""
             for t in extract_asr_terms(subs, src_lang=src_lang):
-                s = (t.get("src") or "").strip()
-                if s and s not in seen:
-                    seen.add(s)
+                k = gl_mod.term_key(t.get("src"))
+                if k and k not in seen:
+                    seen.add(k)
                     out.append(t)
         return out
 
@@ -1447,10 +1443,19 @@ class Run:
                   "proper": t.get("type") in ("地名", "人名", "团体", "场所"), "from": "glossary"}
                  for t in (glossary or {}).get("terms", []) if t.get("reading") and t.get("reading") != "—"]
         for e in self._user_readings() + sub_ruby + screen + terms:
-            k = (lang.canonical(e.get("lang") or self.src), e.get("src"))
-            if e.get("src") and e.get("reading") and k not in seen:
+            lcode = lang.canonical(e.get("lang") or self.src)
+            src, rd = e.get("src"), e.get("reading")
+            k = (lcode, src)
+            if src and rd and k not in seen:
                 seen.add(k)
                 out.append(e)
+                if lcode == "ja" and (" " in src or "　" in src):
+                    src_ns = re.sub(r"\s+", "", src)
+                    rd_ns = re.sub(r"\s+", "", rd)
+                    k_ns = (lcode, src_ns)
+                    if src_ns and rd_ns and k_ns not in seen:
+                        seen.add(k_ns)
+                        out.append({**e, "src": src_ns, "reading": rd_ns})
         return out
 
     def _fresh_start(self):

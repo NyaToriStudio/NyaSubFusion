@@ -8,7 +8,7 @@ import { DROP } from "../components/SubtitleOverlay";
 import { Timeline } from "../components/Timeline";
 import { usePeaks, usePreview } from "../hooks";
 import { useStore } from "../store";
-import type { AutoEdit, AvoidZone, Candidate, Cue, EditResult, FusedItem, Layout as SubLayout, Profile, SongIdentifyResult, SongItem, VoiceSummary, Word } from "../types";
+import type { AutoEdit, AvoidZone, Candidate, Cue, EditResult, FusedItem, Layout as SubLayout, Profile, SongIdentifyResult, SongItem, SongSheet, VoiceSummary, Word } from "../types";
 import { AUTO_KIND, autoEditTip, FLAG_LBL, fmt, fmtHms, langName, openAutoEdits, shownFlags, spkColor, SRC_LBL, TYPE_LBL } from "../util";
 
 type Filter = "all" | "todo" | "flag" | "asr" | "ocr";
@@ -197,6 +197,7 @@ export function EditorPage() {
   const [batchNote, setBatchNote] = useState("");
   const [songAlignOpen, setSongAlignOpen] = useState(false);
   const [speakerTarget, setSpeakerTarget] = useState<Cue | null>(null);
+  const [songSheetCue, setSongSheetCue] = useState<Cue | null>(null);
   const [addingCount, setAddingCount] = useState(0);        // 正在通过时间轴新建/翻译中的条数（展示加载提示）
   const [hint, setHint] = useState<string | null>(null);   // 鼠标停在合并按钮上时，高亮将被合并进来的那一条
   const [filter, setFilter] = useState<Filter>("all");
@@ -717,8 +718,9 @@ export function EditorPage() {
                   <div className="sdiff-hud">
                     {activeAutoEdits.map(({ c, ae }) => {
                       const k = AUTO_KIND[ae.kind];
+                      const stateTag = ae.applied ? "（已自动修改）" : ae.after ? "（建议）" : "（已复核）";
                       const title = ae.kind === "song" && c.song_ref?.title ? `♪ ${k?.title} · 《${c.song_ref.title}》`
-                        : `${k?.title ?? ae.kind}${ae.applied ? "（已自动修改）" : "（建议）"}`;
+                        : `${k?.title ?? ae.kind}${stateTag}`;
                       const sub = ae.applied && ae.before ? `原：${ae.before}` : !ae.applied && ae.after ? `建议：${ae.after}` : (ae.reason || "");
                       return (
                         <button key={`${c.id}-${ae.kind}-${ae.field}`} type="button" className="sdiff-hud-item" title="点击选中这条字幕"
@@ -1135,10 +1137,31 @@ export function EditorPage() {
           }}
         />
       )}
+      {songSheetCue && songSheetCue.song_ref && s.pid && (
+        <SongSheetModal
+          pid={s.pid}
+          cue={songSheetCue}
+          target={target}
+          playhead={time}
+          indexMap={indexMap}
+          onClose={() => setSongSheetCue(null)}
+          onJumpCue={(cid) => {
+            setSongSheetCue(null);
+            select(cid, true);
+          }}
+          onApplied={async (r, firstId, msg) => {
+            await s.applyEdit(r);
+            setSongSheetCue(null);
+            if (firstId) setSel(firstId);
+            s.toast(msg);
+          }}
+        />
+      )}
       {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show, selected.parts_layout, selected.speaker ?? ""])} cue={selected} index={selectedIdx} onStep={step}
                                time={time} prev={cues[selectedIdx - 1]} next={cues[selectedIdx + 1]} target={target} onHint={setHint} onJump={setSel} indexMap={indexMap}
                                panels={panels} onTogglePanel={togglePanel}
                                onEditSpeaker={() => setSpeakerTarget(selected)}
+                               onOpenSongSheet={() => setSongSheetCue(selected)}
                                alts={altsMap[selected.id] ?? null}
                                heard={heardMap[selected.id] ?? null}
                                onClearAlts={() => setAltsMap((m) => { const n = { ...m }; delete n[selected.id]; return n; })}
@@ -1210,11 +1233,11 @@ type PieceAction = { action: "split" | "join"; at: number | "all" } | { action: 
 
 const splitBars = (text: string) => text.split("｜").filter((p) => p.trim());
 
-function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJump, indexMap, panels, onTogglePanel, onEditSpeaker, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onMergeUp, onMergeDown, onDelete, deleting }: {
+function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJump, indexMap, panels, onTogglePanel, onEditSpeaker, onOpenSongSheet, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onMergeUp, onMergeDown, onDelete, deleting }: {
   cue: Cue; index: number; onStep: (d: number) => void; time: number; prev?: Cue; next?: Cue; target: string;
   onHint: (id: string | null) => void; onJump: (id: string) => void; indexMap: Map<string, number>;
   panels: InspectorPanels; onTogglePanel: (k: keyof InspectorPanels) => void;
-  onEditSpeaker: () => void;
+  onEditSpeaker: () => void; onOpenSongSheet: () => void;
   alts: { orig: string; tr: string }[] | "loading" | null;
   heard: { orig: string; tr: string; reason: string; lang: string } | "loading" | null;
   onClearAlts: () => void; onClearHeard: () => void;
@@ -1377,8 +1400,12 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJum
                   title="为本条设置说话人标签" onClick={(e) => { e.currentTarget.blur(); onEditSpeaker(); }}>＋ 说话人</button>
         )}
         {flags.map((f) => <span key={f} className="chip mini warn">{FLAG_LBL[f] ?? f}</span>)}
-        {cue.song_ref && !hasSongDiff && (
-          <span className="chip mini tpl" title="已套用作品歌曲库">♪ 《{cue.song_ref.title}》</span>
+        {cue.song_ref && (
+          <button type="button" className="chip mini tpl" style={{ cursor: "pointer", border: "none" }}
+                  title="已关联作品歌曲库 — 点击查看完整歌词清单、定位已对上的句子或一键补录漏听歌词"
+                  onClick={(e) => { e.currentTarget.blur(); onOpenSongSheet(); }}>
+            ♪ 《{cue.song_ref.title}》{hasSongDiff ? "" : " ▾"}
+          </button>
         )}
         <span className="sp" />
         <button type="button" className={`btn sm${cue.review === "ok" ? " okb" : " pri"}`} disabled={busy}
@@ -1404,8 +1431,9 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJum
           {edits.map((ae) => {
             const k = AUTO_KIND[ae.kind];
             const isOrig = ae.field === "orig";
+            const headState = ae.applied ? " · 已自动修改" : ae.after ? " · 建议（未修改）" : ` · 已复核（${isOrig ? "保持原文" : "保持原译"}）`;
             const head = ae.kind === "song" && cue.song_ref?.title ? `♪ ${k?.title}（《${cue.song_ref.title}》）`
-              : `${k?.title ?? ae.kind}${ae.applied ? " · 已自动修改" : " · 建议（未修改）"}`;
+              : `${k?.title ?? ae.kind}${headState}`;
             return (
               <div key={`${ae.kind}-${ae.field}`} className="sdiff-box">
                 <div className="row" style={{ gap: 6 }}>
@@ -1424,19 +1452,22 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJum
                         保留
                       </button>
                     </>
-                  ) : (
+                  ) : ae.after ? (
                     <>
-                      {ae.after && (
-                        <button type="button" className="btn sm pri" disabled={busy}
-                                onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "kept", ae.after, "已采用建议"); }}>
-                          采用
-                        </button>
-                      )}
+                      <button type="button" className="btn sm pri" disabled={busy}
+                              onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "kept", ae.after, "已采用建议"); }}>
+                        {`改为建议${isOrig ? "原文" : "译文"}`}
+                      </button>
                       <button type="button" className="btn sm" disabled={busy}
-                              onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "ignored", undefined, "已忽略，下次不再提示"); }}>
-                        不采纳
+                              onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "ignored", undefined, isOrig ? "已保持原文，下次不再提示" : "已保持原译，下次不再提示"); }}>
+                        {`保持${isOrig ? "原文" : "原译"}`}
                       </button>
                     </>
+                  ) : (
+                    <button type="button" className="btn sm" disabled={busy}
+                            onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "ignored", undefined, "已确认"); }}>
+                      知道了
+                    </button>
                   )}
                 </div>
                 {ae.reason && <div className="sdiff-box-reason">{ae.reason}</div>}
@@ -1850,6 +1881,12 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJum
                         不自动折行（保持单行）
                       </label>
                     </>)}
+                    <span className="lbl">标点</span>
+                    <label className="row dim" style={{ gap: 6, cursor: "pointer" }} title="勾选后保留本条句中与句末的句号、逗号等标点（适合带句号的作品标题或引用），不自动去句号或转成空格">
+                      <input type="checkbox" checked={!!ov.keep_punct}
+                             onChange={(e) => { setOv({ keep_punct: e.target.checked ? true : null }, e.target.checked ? "已开启保留标点" : "已恢复默认标点规范"); e.currentTarget.blur(); }} />
+                      保留句中/句末标点（不去句号、不转空格）
+                    </label>
                     <span className="lbl">底框</span>
                     <div className="row" style={{ gap: 8 }}>
                       <div className="seg">
@@ -2319,6 +2356,232 @@ function SpeakerModal({
             </button>
           )}
         </div>
+      </div>
+    </Modal>
+  );
+}
+
+function SongSheetModal({ pid, cue, target, playhead, indexMap, onClose, onJumpCue, onApplied }: {
+  pid: string;
+  cue: Cue;
+  target: string;
+  playhead: number;
+  indexMap: Map<string, number>;
+  onClose: () => void;
+  onJumpCue: (cid: string) => void;
+  onApplied: (r: EditResult, firstId: string | null, msg: string) => Promise<void>;
+}) {
+  const s = useStore();
+  const [sheet, setSheet] = useState<SongSheet | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState<string | null>(null);
+  const [picked, setPicked] = useState<Set<number>>(() => new Set());
+  const [translateMissing, setTranslateMissing] = useState(true);
+  const [usePlayhead, setUsePlayhead] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const songKey = cue.song_ref?.id || cue.song_ref?.title || "";
+
+  useEffect(() => {
+    let alive = true;
+    setLoading(true);
+    setErr(null);
+    api.songSheet(pid, songKey, cue.id)
+      .then((res) => {
+        if (!alive) return;
+        setSheet(res);
+        const gapSet = new Set(res.lines.filter((l) => l.in_gap).map((l) => l.index));
+        setPicked(gapSet);
+      })
+      .catch((e) => {
+        if (!alive) return;
+        setErr((e as Error).message);
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => { alive = false; };
+  }, [pid, songKey, cue.id]);
+
+  const toggleLine = (idx: number) => {
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  };
+
+  const gapIndices = useMemo(() => (sheet?.lines ?? []).filter((l) => l.in_gap).map((l) => l.index), [sheet]);
+  const unmatchedCount = useMemo(() => (sheet?.lines ?? []).filter((l) => l.matched_cues.length === 0).length, [sheet]);
+  const matchedCount = (sheet?.lines.length ?? 0) - unmatchedCount;
+  const activeSpan = cue.song_ref?.lines;
+
+  const resolveSpan = (lnIdx: number, orderInBatch: number): [number, number] => {
+    const ln = sheet?.lines[lnIdx];
+    if (!usePlayhead && ln && ln.est_start != null && ln.est_end != null) {
+      return [ln.est_start, ln.est_end];
+    }
+    const base = Math.max(0, Math.round(playhead * 100) / 100) + orderInBatch * 3.0;
+    return [Math.round(base * 1000) / 1000, Math.round((base + 2.8) * 1000) / 1000];
+  };
+
+  const runInsert = async () => {
+    if (!sheet || picked.size === 0 || busy) return;
+    const sorted = [...picked].sort((a, b) => a - b);
+    const items = sorted.map((line_index, idx) => {
+      const [start, end] = resolveSpan(line_index, idx);
+      return { line_index, start, end };
+    });
+    setBusy(true);
+    try {
+      const r = await s.runOp(
+        `补录《${sheet.song.title}》歌词`,
+        (op) => api.insertSongLines(pid, sheet.song.id, { items, translate_missing: translateMissing, anchor_cid: cue.id }, op),
+        { detail: `正在补录 ${items.length} 句歌词…` },
+      );
+      const parts = [`已补录 ${r.inserted} 句《${sheet.song.title}》歌词`];
+      if (r.locked > 0) parts.push(`复用词库译文 ${r.locked} 句`);
+      if (r.translated > 0) parts.push(`新译并入库 ${r.translated} 句`);
+      parts.push("Ctrl+Z 可撤销");
+      await onApplied(r, r.inserted_ids?.[0] ?? null, parts.join(" · "));
+    } catch (e) {
+      if (!isCancelledError(e)) s.setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal onClose={() => { if (!busy) onClose(); }} width={660}>
+      <div className="col" style={{ gap: 10 }}>
+        <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+          <h3 style={{ margin: 0 }}>♪ 《{sheet?.song.title ?? cue.song_ref?.title}》完整歌词与补漏</h3>
+          {sheet?.song.artist && <span className="dim" style={{ fontSize: 12.5 }}>{sheet.song.artist}</span>}
+          {sheet && sheet.occurrence_count > 1 && (
+            <span className="chip mini">本集第 {sheet.occurrence_index + 1} / {sheet.occurrence_count} 段</span>
+          )}
+          {sheet && (
+            <span className="dim" style={{ fontSize: 12 }}>
+              本段已对上 {matchedCount} / {sheet.lines.length} 行
+            </span>
+          )}
+        </div>
+
+        {loading ? (
+          <div className="dim" style={{ padding: "20px 0" }}>正在读取作品歌曲库与当前段落对齐明细…</div>
+        ) : err ? (
+          <div className="col" style={{ gap: 8 }}>
+            <div style={{ color: "var(--err)", fontSize: 13 }}>{err}</div>
+            <div className="row" style={{ justifyContent: "flex-end" }}>
+              <button type="button" className="btn" onClick={onClose}>关闭</button>
+            </div>
+          </div>
+        ) : sheet ? (
+          <>
+            <div className="row wrap" style={{ gap: 8, fontSize: 12 }}>
+              <span className="dim">勾选本段漏听的歌词行，按 LRC / 相邻句自动推算时间一键补录（直接复用词库标准原文与已有译文）：</span>
+              <span className="sp" />
+              {gapIndices.length > 0 && (
+                <button type="button" className="btn sm" disabled={busy}
+                        onClick={() => setPicked(new Set(gapIndices))}>
+                  勾选段内漏句（{gapIndices.length}）
+                </button>
+              )}
+              {picked.size > 0 && (
+                <button type="button" className="btn sm ghost" disabled={busy}
+                        onClick={() => setPicked(new Set())}>
+                  清空勾选
+                </button>
+              )}
+            </div>
+
+            <div className="col" style={{ maxHeight: 380, overflowY: "auto", gap: 4, padding: "4px 2px", borderTop: "1px solid var(--bd)", borderBottom: "1px solid var(--bd)" }}>
+              {sheet.lines.map((ln) => {
+                const isMatched = ln.matched_cues.length > 0;
+                const isChecked = picked.has(ln.index);
+                const isCurrent = Array.isArray(activeSpan) && ln.index >= activeSpan[0] && ln.index < activeSpan[1];
+                const trText = ln.tr[target] ?? "";
+                const [estS, estE] = !isMatched ? resolveSpan(ln.index, 0) : [0, 0];
+                return (
+                  <div key={ln.index}
+                       className="row"
+                       style={{
+                         gap: 8,
+                         padding: "6px 8px",
+                         borderRadius: 6,
+                         alignItems: "flex-start",
+                         background: isCurrent ? "var(--bg3)" : isChecked ? "rgba(80, 160, 255, 0.12)" : ln.in_gap ? "rgba(255, 180, 60, 0.08)" : "transparent",
+                         border: isCurrent ? "1px solid var(--acc)" : "1px solid transparent",
+                         opacity: isMatched && !isCurrent ? 0.82 : 1,
+                       }}>
+                    <div style={{ width: 22, paddingTop: 2, textAlign: "center" }}>
+                      {isMatched ? (
+                        <span className="dim" title="本段已有对应字幕" style={{ fontSize: 12 }}>✓</span>
+                      ) : (
+                        <input type="checkbox" checked={isChecked} disabled={busy}
+                               onChange={() => toggleLine(ln.index)} />
+                      )}
+                    </div>
+                    <span className="dim" style={{ minWidth: 26, fontSize: 11.5, paddingTop: 2 }}>{ln.index + 1}.</span>
+                    <div className="col" style={{ flex: 1, gap: 2, cursor: isMatched ? "default" : "pointer" }}
+                         onClick={() => { if (!isMatched && !busy) toggleLine(ln.index); }}>
+                      <div className="row wrap" style={{ gap: 6 }}>
+                        <span className="ja" style={{ fontSize: 13 }}>{ln.orig}</span>
+                        {ln.in_gap && <span className="chip mini warn">段内漏句</span>}
+                        {!isMatched && trText && <span className="chip mini ok">词库已有译文</span>}
+                      </div>
+                      {trText ? (
+                        <div className="dim" style={{ fontSize: 12 }}>{trText}</div>
+                      ) : (
+                        !isMatched && <div className="dim" style={{ fontSize: 11.5, fontStyle: "italic" }}>（词库暂无此句译文）</div>
+                      )}
+                    </div>
+                    <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+                      {isMatched ? (
+                        ln.matched_cues.map((mc) => {
+                          const num = indexMap.get(mc.id);
+                          return (
+                            <button key={mc.id} type="button" className="btn sm ghost" disabled={busy}
+                                    title={`点击跳转到字幕 #${num ?? mc.id}（${fmt(mc.start)} → ${fmt(mc.end)}）`}
+                                    onClick={() => onJumpCue(mc.id)}>
+                              #{num ?? mc.id} · {fmt(mc.start)}
+                            </button>
+                          );
+                        })
+                      ) : (
+                        <span className="dim" style={{ fontSize: 11.5, paddingTop: 3 }} title="补录时的预估起止时间（插入后仍可在时间轴微调）">
+                          {!usePlayhead && ln.est_start != null ? `约 ${fmt(estS)}–${fmt(estE)}` : `播放头 ${fmt(estS)}`}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="row wrap" style={{ gap: 14, fontSize: 12.5 }}>
+              <label className="row" style={{ gap: 6, cursor: "pointer" }}>
+                <input type="checkbox" checked={translateMissing} disabled={busy}
+                       onChange={(e) => setTranslateMissing(e.target.checked)} />
+                <span>词库缺失译文时自动调用大模型补译并存回歌曲库</span>
+              </label>
+              <label className="row" style={{ gap: 6, cursor: "pointer" }}
+                     title="勾选后忽略 LRC/相邻句预估时间，直接从当前视频播放头位置开始顺序插入">
+                <input type="checkbox" checked={usePlayhead} disabled={busy}
+                       onChange={(e) => setUsePlayhead(e.target.checked)} />
+                <span>插在当前播放头（{fmt(playhead)}）而非预估时间</span>
+              </label>
+            </div>
+
+            <div className="row" style={{ justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
+              <button type="button" className="btn" disabled={busy} onClick={onClose}>关闭</button>
+              <button type="button" className="btn pri" disabled={busy || picked.size === 0} onClick={() => void runInsert()}>
+                {busy ? "补录中…" : `补录选中歌词（${picked.size} 句）`}
+              </button>
+            </div>
+          </>
+        ) : null}
       </div>
     </Modal>
   );
