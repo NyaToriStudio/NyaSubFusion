@@ -2198,7 +2198,7 @@ dependencies = [
 
 [[package]]
 name = "nyasubfusion"
-version = "0.10.1-beta.5"
+version = "0.10.1-beta.6"
 dependencies = [
  "chrono",
  "libc",
