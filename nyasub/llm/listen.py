@@ -177,6 +177,12 @@ RELISTEN_SYSTEM = """你是影视字幕精听与校对专家。给你一小段�
 只输出 JSON：{"orig": "听清后的准确原文", "tr": "对应的目标语言译文", "reason": "简短说明"}"""
 
 
+def relisten_system(tgt_pack=None, tgt_opts: dict | None = None) -> str:
+    if tgt_pack is None:
+        return RELISTEN_SYSTEM
+    return f"{RELISTEN_SYSTEM}\n目标语言（{tgt_pack.name}）译文规范：{tgt_pack.prompt_target_rules(tgt_opts or {})}"
+
+
 def _pick_audio_purpose(cfg):
     """挑一个能听音频的用途：优先 listen，未配置时回退 asr。返回 (purpose, ep) 或 (None, None)。"""
     for purpose in ("listen", "asr"):
@@ -265,7 +271,8 @@ def relisten_one(cue, context_cues, cfg, cache_dir, wav, video, clip_dir, src_pa
     op_stage(f"请 {ep['model']} 精听原声…")
     llm = LLM(cfg, cache_dir=cache_dir, no_cache=True, effort=cfg.effort(purpose), purpose=purpose)
     images = [{"path": str(frame_path), "label": "当前画面"}] if frame_path else None
-    res = llm.chat_json(RELISTEN_SYSTEM, "\n".join(lines), images=images, audio=(audio_path, fmt))
+    tgt_opts = cfg.render.lang_options.get(tgt_pack.code, {})
+    res = llm.chat_json(relisten_system(tgt_pack, tgt_opts), "\n".join(lines), images=images, audio=(audio_path, fmt))
     if llm.usage is not None and not _received(llm.usage, b - a):
         raise RuntimeError(f"接口没有收到音频（{ep['model']} 或当前中转不支持音频输入）")
     orig = src_pack.normalize_orthography(str((res or {}).get("orig") or "").strip())

@@ -15,11 +15,14 @@ class English(LanguagePack):
     meaningful = re.compile(r"[A-Za-z]{2,}")
     foreign = re.compile(r"[ぁ-ゖァ-ヺ㐀-鿿가-힣]")
 
+    def prompt_lexicon_rules(self) -> str:
+        return ("用词与专名规范：严格使用标准英语拼写、地道母语影视/纪录片词汇与国际通行官方英文译名/标准罗马字"
+                "（如日语地名人名采用官方英文名或标准 Hepburn 罗马字：飛騨→Hida、新潟→Niigata、東京→Tokyo、人間国宝→Living National Treasure），"
+                "避免生硬直译（calque），严禁在英文译文中残留任何汉字、假名或谚文。")
+
     def prompt_target_rules(self, opts: dict) -> str:
         n = int(opts.get("line_chars") or self.line_chars)
-        orth = ("用字与专名规范：严格使用标准英语拼写与国际通行官方译名/标准罗马字（如日语地名人名采用标准 Hepburn 罗马字与官方英文名，如 飛騨→Hida、東京→Tokyo），"
-                "严禁在英文译文中残留任何汉字、假名或谚文。")
-        return f"字幕长度：英语每行不超过 {n} 个字符，每条最多 2 行（行之间用换行符，JSON 里写作 \\n）。" + LINE_RULES + orth
+        return f"字幕长度：英语每行不超过 {n} 个字符，每条最多 2 行（行之间用换行符，JSON 里写作 \\n）。" + LINE_RULES + self.prompt_lexicon_rules()
 
 
 class Korean(LanguagePack):
@@ -33,9 +36,11 @@ class Korean(LanguagePack):
     meaningful = re.compile(r"[가-힣]")
     foreign = re.compile(r"[ぁ-ゖァ-ヺ㐀-鿿]")
 
+    def prompt_lexicon_rules(self) -> str:
+        return ("用词与专名规范：严格遵循现代韩语标准正字法（한글 맞춤법）与韩国国立国语院外来语表记规范"
+                "（외래어 표기법，如 飛騨→히다、新潟→니가타、東京→도쿄），使用自然地道的现代韩语词汇与恰当敬语阶，严禁夹杂汉字、日文假名或生搬直译词。")
+
     def prompt_target_rules(self, opts: dict) -> str:
         n = int(opts.get("line_chars") or self.line_chars)
-        orth = ("用字与专名规范：严格遵循现代韩语标准正字法（한글 맞춤법）与韩国国立国语院外来语表记规范（외래어 표기법，如 飛騨→히다、東京→도쿄），"
-                "全部使用规范韩文谚文书写，严禁夹杂汉字或日文假名。")
-        return f"字幕长度：韩语每行不超过 {n} 个字符，每条最多 2 行（行之间用换行符，JSON 里写作 \\n）。" + LINE_RULES + orth
+        return f"字幕长度：韩语每行不超过 {n} 个字符，每条最多 2 行（行之间用换行符，JSON 里写作 \\n）。" + LINE_RULES + self.prompt_lexicon_rules()
 

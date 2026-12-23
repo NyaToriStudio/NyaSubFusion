@@ -58,18 +58,24 @@ class LanguagePack:
         """作为源语言时，给大模型的额外说明（字幕习惯、方言等）。"""
         return ""
 
+    def prompt_lexicon_rules(self) -> str:
+        """作为目标语言时的用词准确性、官方标准译名与规范正字法要求（供建档、建表、翻译、复核、精听共用）。"""
+        lname = self.name or self.code or "目标语言"
+        return (f"用词与正字法规范：全部采用规范标准的{lname}正字法，地名、人名、机构、历史文化与行业术语优先采用{lname}官方或权威百科通行标准译名；"
+                f"一般词汇须符合{lname}母语出版/播出级地道表达，严禁生搬源语言同形“假朋友”、生造直译词或混入源语言异体字与未译字符。")
+
     def prompt_target_rules(self, opts: dict) -> str:
         """作为目标语言时的长度、标点与正字法要求。"""
         n = int(opts.get("line_chars") or self.line_chars)
         unit = "个字符" if self.word_based else "个字"
-        lname = self.name or self.code or "目标语言"
-        orth = f"用字与译名规范：全部采用规范标准的{lname}正字法及官方/权威通行标准译名，严禁混入源语言的异体字、错码字符或未译原文。"
-        return f"字幕长度：每行不超过 {n} {unit}，每条最多 2 行（行之间用换行符，JSON 里写作 \\n）。" + LINE_RULES + orth
+        return f"字幕长度：每行不超过 {n} {unit}，每条最多 2 行（行之间用换行符，JSON 里写作 \\n）。" + LINE_RULES + self.prompt_lexicon_rules()
 
     # ---------- 显示前的规范化 ----------
     def display(self, text: str, opts: dict) -> str:
-        """先归正规范字形，再去掉多余空白；按词计的语言把换行并成空格，之后统一重新断行。"""
-        normed = self.normalize_orthography(text or "")
+        """仅做无损底层 Unicode NFC 与零宽乱码清理（不改人工审校选字）；去掉多余空白后重新断行。"""
+        from . import orthography
+
+        normed = orthography.normalize_universal(text or "")
         lines = [l.strip() for l in normed.replace("\\N", "\n").split("\n")]
         joiner = " " if self.word_based else ""
         return joiner.join(l for l in lines if l)

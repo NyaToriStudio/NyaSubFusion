@@ -258,7 +258,7 @@ RESEARCH_SYSTEM = """你是影视字幕翻译的资料整理助手。
 {
   "context": "精简的作品/单集背景说明（中文，150~400字，交代时代、地点、主线、关键人物关系与称呼习惯）",
   "terms": [
-    {"src": "日文/原文专有名词", "reading": "读音（知道才填）", "tr": "中文标准译名",
+    {"src": "日文/原文专有名词", "reading": "读音（知道才填）", "tr": "目标语言官方/权威标准译名",
      "type": "人名|地名|团体|场所|物品|其他", "aliases": ["常见简称或昵称"],
      "relations": "人物关系或前后期称呼变化（可选）", "note": "简短备注（可选）"}
   ],
@@ -267,6 +267,16 @@ RESEARCH_SYSTEM = """你是影视字幕翻译的资料整理助手。
   ]
 }
 要求：只输出纯 JSON；专有名词不超过 60 条，优先收核心角色、地名和世界观专词。"""
+
+
+def research_system(tgt_pack=None) -> str:
+    if tgt_pack is None:
+        from .. import lang as lang_mod
+
+        tgt_pack = lang_mod.get("zh-Hans")
+    return (f"{RESEARCH_SYSTEM}\n"
+            f"专名与正字法要求：整理出的 context 与 terms[i].tr 必须采用{tgt_pack.name}官方或权威通行的标准译名与规范用字，"
+            f"严禁照抄源语言独有异体字或网传俗讹别字。{tgt_pack.prompt_lexicon_rules()}")
 
 
 ONLINE_SUPPLEMENT_HINT = (
@@ -645,6 +655,13 @@ def research_work(query: str, content_kind: str = "auto", cfg=None, cache_dir=No
         "sources": sources,
     }
 
+    from .. import lang as lang_mod
+    from .translate import normalize_terms_orthography
+
+    raw_tgts = getattr(getattr(rcfg, "project", None), "targets", None) or ["zh-Hans"]
+    primary_tgt_pack = lang_mod.get(lang_mod.canonical(raw_tgts[0]))
+    sys_prompt = research_system(primary_tgt_pack)
+
     # 若有配置 LLM：无第一层结果且允许联网补缺 → 第二层主动联网；有第一层结果 → 整理（若开启联网补缺且支持联网，可顺带补缺）
     if rcfg is not None and rcfg.llm_mode() == "api":
         base_prompt = (f"检索目标：{query}"
@@ -654,7 +671,7 @@ def research_work(query: str, content_kind: str = "auto", cfg=None, cache_dir=No
         parsed = None
         if not is_pasted and online_fallback and (not raw_blocks or not direct_terms):
             try:
-                parsed, online_tag = _call_online_llm(rcfg, RESEARCH_SYSTEM, base_prompt + ONLINE_SUPPLEMENT_HINT, cache_dir=cache_dir)
+                parsed, online_tag = _call_online_llm(rcfg, sys_prompt, base_prompt + ONLINE_SUPPLEMENT_HINT, cache_dir=cache_dir)
                 if parsed and online_tag:
                     sources.append(online_tag)
             except Exception as e:
@@ -664,7 +681,7 @@ def research_work(query: str, content_kind: str = "auto", cfg=None, cache_dir=No
                 from .client import LLM
 
                 llm = LLM(rcfg, cache_dir=cache_dir, purpose="organize")
-                parsed = llm.chat_json(RESEARCH_SYSTEM, base_prompt)
+                parsed = llm.chat_json(sys_prompt, base_prompt)
             except Exception as e:
                 log(f"联网资料 LLM 整理失败，返回原始检索结果：{e}")
         if isinstance(parsed, dict):
@@ -682,11 +699,6 @@ def research_work(query: str, content_kind: str = "auto", cfg=None, cache_dir=No
                 result["terms"] = list(by_src.values())
             if parsed.get("songs"):
                 result["songs"] = [s for s in parsed["songs"] if isinstance(s, dict) and (s.get("title") or "").strip()]
-    from .. import lang as lang_mod
-    from .translate import normalize_terms_orthography
-
-    raw_tgts = getattr(getattr(rcfg, "project", None), "targets", None) or ["zh-Hans"]
-    primary_tgt_pack = lang_mod.get(lang_mod.canonical(raw_tgts[0]))
     if result.get("context") and primary_tgt_pack.code.startswith("zh"):
         result["context"] = primary_tgt_pack.normalize_orthography(result["context"])
     if result.get("terms"):

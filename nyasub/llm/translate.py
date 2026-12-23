@@ -881,6 +881,7 @@ def enforce_terms(llm, cues, terms, src, tgt_code, cfg, batch=10, frames=None):
               "- 原文这里确实指术语表里的那个人 / 地方 / 东西：ok 为 true，只把这些名字 / 叫法改成指定译名，语句其他部分尽量不动；\n"
               "- 原文这里指的不是那个东西（同形异义、只是字面碰巧包含），或者指定译名放在这句里明显不通：ok 为 false，不改，用一句话说明理由。\n"
               "拿不准就 ok 为 false。译文里的“｜”分段、“ / ”换行保持原样。\n"
+              f"微调语句衔接时须遵守：{tgt.prompt_lexicon_rules()}\n"
               '输出 JSON：{"items": [{"id": "q12", "ok": true, "tr": "改好的译文", "reason": "一句话理由"}]}，每条都要输出。')
     ask = Asker(llm, frames)
     fixed = kept = 0
@@ -940,11 +941,13 @@ def fix_terms(llm, terms, src, tgt, context):
     log(f"术语表：{len(bad)} 条译法里夹着{src.name}假名 / 英文（" + "、".join(terms[i]["tr"] for i in bad[:5])
         + ("……" if len(bad) > 5 else "") + f"），改成{tgt.name}")
     system = (f"你是{src.name}→{tgt.name}影视字幕的术语校对。节目信息：{context or '（未提供）'}\n"
-              f"下面这些术语的译法里还留着{src.name}的假名或英文单词，{tgt.name}观众看不懂。请给出只用{tgt.name}写的译法：\n"
+              f"下面这些术语的译法里还留着{src.name}假名、英文单词，或存在一对多待按语境消歧的异体/繁简残字（如「鍾→钟/锺」「鍊→炼/链」「发→發/髮」）。"
+              f"请给出只用规范{tgt.name}书写的准确译法：\n"
               f"- 动物、植物、食物、器物用{tgt.name}最常用的叫法，常用名不明确时用学名 / 正式名；"
               f"当地特有的叫法写成“常用名（当地叫法的音译或直译）”；\n"
-              f"- 人名、地名、店名、作品名音译或意译；人名不带敬称（「さん」「ちゃん」去掉）；\n"
+              f"- 人名、地名、店名、作品名采用官方或权威通行标准译名（无通行译名的规范音译或意译），人名不带敬称（「さん」「ちゃん」去掉），有歧义字时按词义准确消歧；\n"
               "- 要简短，是字幕里直接用的写法。\n"
+              f"- {tgt.prompt_lexicon_rules()}\n"
               '输出 JSON：{"terms": [{"id": "t1", "tr": "新的译法"}]}')
     lines = [f"[t{k}] {terms[i]['src']}" + (f"（读音 {terms[i]['reading']}）" if terms[i].get("reading") else "")
              + f"　现在的译法：{terms[i]['tr']}　类型：{terms[i].get('type') or '其他'}"
@@ -979,9 +982,11 @@ def fix_leftover(llm, cues, terms, src, tgt, tgt_code, cfg, batch=30):
         return
     log(f"译文里还夹着{src.name}假名 / 英文：{len(todo)} 条，改成{tgt.name}")
     system = (f"你是{src.name}→{tgt.name}字幕校对。节目信息：{cfg.project.context or '（未提供）'}\n"
-              f"下面每条字幕的译文里还留着{src.name}的假名、或者原文没有的英文单词，{tgt.name}观众看不懂。请只把这些地方改成{tgt.name}"
-              "（名字音译或意译，事物用常用名，术语表里有的用术语表的译法），语句其他部分尽量不动；"
-              '译文里的“｜”分段、“ / ”换行保持原样。输出 JSON：{"items": [{"id": "q12", "tr": "改好的译文"}]}')
+              f"下面每条字幕的译文里还留着{src.name}假名、原文没有的英文单词，或一对多待按语境消歧的异体/繁简残字（如「錢鍾書→钱锺书」与「時鐘→时钟」、「頭髮→头发」与「出發→出发」）。"
+              f"请结合上下文只把这些地方改成规范{tgt.name}"
+              "（名字采用官方/通行译名或规范音译，歧义字按语境准确选字，事物用常用名，术语表里有的用术语表的译法），语句其他部分尽量不动；"
+              f"译文里的“｜”分段、“ / ”换行保持原样。\n{tgt.prompt_lexicon_rules()}\n"
+              '输出 JSON：{"items": [{"id": "q12", "tr": "改好的译文"}]}')
     flat = lambda t: t.replace("\n", " / ")
     fixed = 0
     for k in range(0, len(todo), batch):

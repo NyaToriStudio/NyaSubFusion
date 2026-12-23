@@ -109,10 +109,13 @@ class Japanese(LanguagePack):
         orig_set = set(orig or "")
         return any(ch not in orig_set for ch in orthography.JA_UNMAPPED_SIMP_RE.findall(text or ""))
 
+    def prompt_lexicon_rules(self) -> str:
+        return ("用词与表记规范：严格遵循日本内阁告示《常用漢字表》/标准日语新字体、现代假名遣与正确送假名规范；"
+                "地名、人名、机构与外来语采用日本外务省/NHK/权威辞书通行表记，使用自然地道的日语词汇与敬体/常体语感，严禁混入中文简体字或生造中式汉词。")
+
     def prompt_target_rules(self, opts: dict) -> str:
         n = int(opts.get("line_chars") or self.line_chars)
-        orth = "用字与表记规范：严格使用日本常用汉字/标准日语新字体与通行假名表记，严禁混入中文简体字或外文残留字符。"
-        return f"字幕长度：日语每行不超过 {n} 个字，每条最多 2 行（行之间用换行符，JSON 里写作 \\n）。" + LINE_RULES + orth
+        return f"字幕长度：日语每行不超过 {n} 个字，每条最多 2 行（行之间用换行符，JSON 里写作 \\n）。" + LINE_RULES + self.prompt_lexicon_rules()
 
     def break_levels(self, text):
         """空格 / 标点后（3）之外，按分词补上：助词、助动词之后（文节的边界，2）、其他词与词之间（1）；
@@ -141,7 +144,7 @@ class Japanese(LanguagePack):
                 f"同一条字幕里的换行（“ / ”）只是排版，不要变成“｜”。{where}不要保留“➡”。")
 
     def display(self, text, opts):
-        normed = self.normalize_orthography(text or "")
+        normed = orthography.normalize_universal(text or "")
         if opts.get("keep_punct"):
             lines = [l.strip() for l in normed.replace("\\N", "\n").split("\n")]
         else:

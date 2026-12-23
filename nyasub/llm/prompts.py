@@ -56,6 +56,7 @@ def glossary_system(src, tgt, context: str = "", synopsis: str = "", asr_only: b
   当地特有的叫法、方言名：tr 写成“{tgt.name}常用名（当地叫法的音译或直译）”，note 里写清楚是什么。
   拿不准具体物种时，按节目里的描述（样子、产地、季节）判断，并在 note 里写出依据。
 - tr 就是字幕里直接要用的写法，要简短；不要在 tr 里写长篇解释。{_script_rule(src, tgt)}
+- {tgt.prompt_lexicon_rules()}
 - OCR 错字明显时按正确写法收录。
 - 本集简介只是背景资料。概要可以补充简介里没有、但能从本集字幕、语音或画面材料确认的地点、人物和主题。
 - 不要把简介或推测中没有来源的内容写进概要，不要凭简介新增字幕事实。
