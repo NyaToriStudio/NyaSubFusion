@@ -170,6 +170,7 @@ jobs:
     name: Build ${{ matrix.label }}
     needs: [verify, pick-macos-runner]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     permissions:
       contents: read
     strategy:
@@ -202,6 +203,7 @@ jobs:
 
       - name: Build ffmpeg with libaribcaption (macOS)
         if: runner.os == 'macOS' && steps.macos-ffmpeg-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 20
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |

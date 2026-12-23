@@ -20,7 +20,8 @@ export PKG_CONFIG_PATH="$DEPS_PREFIX/lib/pkgconfig:$BREW_PREFIX/lib/pkgconfig:$B
 mkdir -p "$PREFIX" "$DEPS_PREFIX"
 
 echo "==> Building libaribcaption ${LIBARIBCAPTION_VERSION}"
-curl -fsSL "https://github.com/xqq/libaribcaption/archive/refs/tags/v${LIBARIBCAPTION_VERSION}.tar.gz" \
+curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 20 --max-time 180 \
+  "https://github.com/xqq/libaribcaption/archive/refs/tags/v${LIBARIBCAPTION_VERSION}.tar.gz" \
   | tar -xz -C "$WORK_DIR"
 ARIB_SRC="$WORK_DIR/libaribcaption-${LIBARIBCAPTION_VERSION}"
 cmake -S "$ARIB_SRC" -B "$ARIB_SRC/build" \
@@ -33,7 +34,8 @@ cmake --build "$ARIB_SRC/build" -j"$JOBS"
 cmake --install "$ARIB_SRC/build"
 
 echo "==> Building FFmpeg ${FFMPEG_VERSION}"
-curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
+curl -fsSL --retry 3 --retry-delay 5 --connect-timeout 20 --max-time 300 \
+  "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" \
   | tar -xJ -C "$WORK_DIR"
 FF_SRC="$WORK_DIR/ffmpeg-${FFMPEG_VERSION}"
 cd "$FF_SRC"
