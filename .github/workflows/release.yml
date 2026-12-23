@@ -11,14 +11,17 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: "macOS runner selection (auto: local ARM64 -> getmac -> macos-latest)"
+        description: "macOS runner selection (auto: local ARM64 -> macos-latest)"
         type: choice
         default: auto
         options:
           - auto
           - local
-          - getmac
           - macos-latest
+      release_tag:
+        description: "Optional tag to rebuild and publish (e.g. v0.10.1-beta.9; leave empty for dry-run)"
+        type: string
+        default: ""
 
 permissions: {}
 
@@ -26,7 +29,7 @@ env:
   PYTHONUTF8: "1"
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.release_tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -38,21 +41,38 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.release_tag || '' }}
           persist-credentials: false
 
       - name: Check versions and tag
         id: meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag || '' }}
         run: |
-          if [ "${GITHUB_REF_TYPE}" = tag ]; then
-            version="$(python3 packaging/check_version.py --tag "${GITHUB_REF_NAME}" --print)"
+          if [ -n "${INPUT_TAG}" ]; then
+            target_tag="${INPUT_TAG}"
+            should_publish="true"
+          elif [ "${GITHUB_REF_TYPE}" = tag ]; then
+            target_tag="${GITHUB_REF_NAME}"
+            should_publish="true"
+          else
+            target_tag=""
+            should_publish="false"
+          fi
+          if [ -n "${target_tag}" ]; then
+            version="$(python3 packaging/check_version.py --tag "${target_tag}" --print)"
           else
             version="$(python3 packaging/check_version.py --print)"
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${target_tag}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${should_publish}" >> "$GITHUB_OUTPUT"
           case "$version" in
             *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
             *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
@@ -99,12 +119,11 @@ jobs:
       runner: ${{ steps.pick.outputs.runner }}
       selected: ${{ steps.pick.outputs.selected }}
     steps:
-      - name: Pick macOS ARM64 runner (local -> getmac -> macos-latest)
+      - name: Pick macOS ARM64 runner (local -> macos-latest)
         id: pick
         env:
           OVERRIDE: ${{ inputs.macos_runner || 'auto' }}
           GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
-          GETMAC_USAGE_TOKEN: ${{ secrets.GETMAC_CLOUD_API_KEY }}
         run: |
           set -euo pipefail
 
@@ -117,10 +136,6 @@ jobs:
           case "$OVERRIDE" in
             local)
               choose "local-arm64" '["self-hosted","macOS","ARM64"]'
-              exit 0
-              ;;
-            getmac)
-              choose "getmac" '"getmac"'
               exit 0
               ;;
             macos-latest)
@@ -137,33 +152,12 @@ jobs:
               choose "local-arm64" '["self-hosted","macOS","ARM64"]'
               exit 0
             fi
-            echo "No online self-hosted macOS ARM64 runner found."
+            echo "No online self-hosted macOS ARM64 runner found; falling back to macos-latest."
           else
             echo "RUNNER_CHECK_TOKEN unavailable; falling back to macos-latest."
-            choose "macos-latest" '"macos-latest"'
-            exit 0
           fi
 
-          # 2. Fallback to GetMac if Usage API reports >= 5 minutes remaining
-          if [ -n "${GETMAC_USAGE_TOKEN}" ]; then
-            RESP_FILE="$(mktemp)"
-            HTTP_CODE="$(curl -sS --max-time 10 -o "$RESP_FILE" -w '%{http_code}' \
-              -H "Authorization: Bearer ${GETMAC_USAGE_TOKEN}" \
-              "https://usage.getmac.io/v1/usage" || echo 000)"
-            if [ "$HTTP_CODE" = "200" ]; then
-              REMAINING="$(jq -r '((.instance_minutes_limit // 0) - (.instance_minutes_used // 0))' "$RESP_FILE" 2>/dev/null || echo 0)"
-              echo "GetMac remaining minutes: ${REMAINING}"
-              if [ "${REMAINING:-0}" -ge 5 ]; then
-                choose "getmac" '"getmac"'
-                exit 0
-              fi
-              echo "GetMac remaining minutes below threshold (<5); falling back to macos-latest."
-            else
-              echo "GetMac Usage API returned HTTP ${HTTP_CODE}; falling back to macos-latest."
-            fi
-          fi
-
-          # 3. Final fallback to GitHub-hosted macOS ARM64 runner
+          # 2. Fallback to GitHub-hosted macOS ARM64 runner
           choose "macos-latest" '"macos-latest"'
 
   build:
@@ -191,6 +185,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.release_tag || '' }}
           persist-credentials: false
 
       - name: Cache macOS ffmpeg (libaribcaption)
@@ -331,19 +326,22 @@ jobs:
       contents: write
     steps:
       - name: Check out repository
-        if: github.ref_type == 'tag'
+        if: needs.verify.outputs.should_publish == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: refs/tags/${{ needs.verify.outputs.release_tag }}
           persist-credentials: false
 
       - name: Extract tag release notes
         id: notes
-        if: github.ref_type == 'tag'
+        if: needs.verify.outputs.should_publish == 'true'
+        env:
+          TARGET_TAG: ${{ needs.verify.outputs.release_tag }}
         run: |
-          if [ "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}" 2>/dev/null || true)" = "tag" ]; then
+          if [ "$(git cat-file -t "refs/tags/${TARGET_TAG}" 2>/dev/null || true)" = "tag" ]; then
             {
               echo "body<<EOF_RELEASE_NOTES"
-              git for-each-ref --format='%(contents)' "refs/tags/${GITHUB_REF_NAME}"
+              git for-each-ref --format='%(contents)' "refs/tags/${TARGET_TAG}"
               echo "EOF_RELEASE_NOTES"
             } >> "$GITHUB_OUTPUT"
           else
@@ -366,10 +364,11 @@ jobs:
           cat SHA256SUMS
 
       - name: Publish
-        if: github.ref_type == 'tag'
+        if: needs.verify.outputs.should_publish == 'true'
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
         with:
-          name: NyaSubFusion ${{ github.ref_name }}
+          tag_name: ${{ needs.verify.outputs.release_tag }}
+          name: NyaSubFusion ${{ needs.verify.outputs.release_tag }}
           body: ${{ steps.notes.outputs.body }}
           prerelease: ${{ needs.verify.outputs.prerelease == 'true' }}
           generate_release_notes: true

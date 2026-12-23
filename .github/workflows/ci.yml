@@ -7,13 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: "macOS runner selection (auto: local -> getmac -> macos-latest)"
+        description: "macOS runner selection (auto: local -> macos-latest)"
         type: choice
         default: auto
         options:
           - auto
           - local
-          - getmac
           - macos-latest
 
 permissions: {}
@@ -82,12 +81,11 @@ jobs:
       runner: ${{ steps.pick.outputs.runner }}
       selected: ${{ steps.pick.outputs.selected }}
     steps:
-      - name: Pick macOS runner (local -> getmac -> macos-latest)
+      - name: Pick macOS runner (local -> macos-latest)
         id: pick
         env:
           OVERRIDE: ${{ inputs.macos_runner || 'auto' }}
           GH_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
-          GETMAC_USAGE_TOKEN: ${{ secrets.GETMAC_CLOUD_API_KEY }}
         run: |
           set -euo pipefail
 
@@ -100,10 +98,6 @@ jobs:
           case "$OVERRIDE" in
             local)
               choose "local" '["self-hosted","macOS"]'
-              exit 0
-              ;;
-            getmac)
-              choose "getmac" '"getmac"'
               exit 0
               ;;
             macos-latest)
@@ -125,33 +119,12 @@ jobs:
               choose "local-macos" '["self-hosted","macOS"]'
               exit 0
             fi
-            echo "No online self-hosted macOS runner found."
+            echo "No online self-hosted macOS runner found; falling back to macos-latest."
           else
-            echo "RUNNER_CHECK_TOKEN unavailable (e.g. fork PR); skipping self-hosted and GetMac."
-            choose "macos-latest" '"macos-latest"'
-            exit 0
+            echo "RUNNER_CHECK_TOKEN unavailable (e.g. fork PR); falling back to macos-latest."
           fi
 
-          # 2. Fallback to GetMac if Usage API reports >= 5 minutes remaining
-          if [ -n "${GETMAC_USAGE_TOKEN}" ]; then
-            RESP_FILE="$(mktemp)"
-            HTTP_CODE="$(curl -sS --max-time 10 -o "$RESP_FILE" -w '%{http_code}' \
-              -H "Authorization: Bearer ${GETMAC_USAGE_TOKEN}" \
-              "https://usage.getmac.io/v1/usage" || echo 000)"
-            if [ "$HTTP_CODE" = "200" ]; then
-              REMAINING="$(jq -r '((.instance_minutes_limit // 0) - (.instance_minutes_used // 0))' "$RESP_FILE" 2>/dev/null || echo 0)"
-              echo "GetMac remaining minutes: ${REMAINING}"
-              if [ "${REMAINING:-0}" -ge 5 ]; then
-                choose "getmac" '"getmac"'
-                exit 0
-              fi
-              echo "GetMac remaining minutes below threshold (<5); falling back to macos-latest."
-            else
-              echo "GetMac Usage API returned HTTP ${HTTP_CODE} (ensure GETMAC_CLOUD_API_KEY is a Usage Monitoring API Key); falling back to macos-latest."
-            fi
-          fi
-
-          # 3. Final fallback to GitHub-hosted macOS runner
+          # 2. Fallback to GitHub-hosted macOS runner
           choose "macos-latest" '"macos-latest"'
 
   tauri:
