@@ -1,6 +1,6 @@
 [package]
 name = "nyasubfusion"
-version = "0.10.1-beta.9"
+version = "0.10.1-beta.10"
 description = "NyaSubFusion 桌面版：多源字幕生成与翻译"
 edition = "2021"
 
