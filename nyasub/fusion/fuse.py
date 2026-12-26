@@ -538,6 +538,65 @@ def _group_layout_cards(ocr_events):
     return out
 
 
+def _match_asr(item, asr, slack=0.5):
+    """把一条字幕 / 画面字对齐到同期最匹配的语音段（ASR）。
+    返回 (matched_asr_list, speaker_or_None, word_start_or_None)。
+    - speaker 直接复用 ASR 声纹/角色标注，避免用脆弱启发式猜说话人；
+    - word_start 优先定位该条目自身文字在 ASR 词级时间戳里的起点，防止后半句画面字被向前吸附到前半句字幕之前。"""
+    hits = [a for a in asr if overlap(a["start"] - slack, a["end"] + slack, item["start"], item["end"]) > 0]
+    if not hits:
+        return [], None, None
+    txt = spoken(item["text"]) if item.get("src") == "subs" else item["text"]
+    nt = norm(txt)
+    if not nt:
+        return [], None, None
+    scored = []
+    for a in hits:
+        ov = overlap(a["start"], a["end"], item["start"], item["end"])
+        if len(nt) < 2:
+            if ov > 0 and (full_sim(txt, a["text"]) >= 80 or nt in norm(a["text"])):
+                scored.append((80.0 + ov * 10, ov, a))
+            continue
+        s = sim(txt, a["text"])
+        c_cov = covered(txt, a["text"])
+        if s >= 65 or c_cov >= 0.5:
+            scored.append((max(s, c_cov * 100.0) + ov * 10, ov, a))
+    if not scored:
+        return [], None, None
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    matched = [a for _, _, a in scored]
+    best_a = matched[0]
+    spk = (best_a.get("speaker") or "").strip() or None
+    w_start = None
+    words = best_a.get("words") or []
+    prefix = nt[:min(3, len(nt))]
+    if words and len(nt) >= 2:
+        w_chars = []
+        for w in words:
+            for ch in norm(w.get("w", "")):
+                w_chars.append((ch, float(w["s"])))
+        w_str = "".join(ch for ch, _ in w_chars)
+        pos = w_str.find(prefix)
+        if pos >= 0:
+            w_start = w_chars[pos][1]
+    if w_start is None and len(nt) >= 2:
+        # 没有词级时间戳时，仅当画面字与语音段开头一致或几乎整句相同时才安全吸附到段首
+        a_norm = norm(best_a["text"])
+        if a_norm.startswith(prefix) or full_sim(txt, best_a["text"]) >= 75:
+            w_start = best_a["start"]
+    return matched, spk, w_start
+
+
+def _same_asr_utterance(e_asr_ids, e_spk, c):
+    """若画面字与广播字幕各自都对齐到了语音，且映射到互不相交的语音段或不同说话人，说明不是同一句话。"""
+    c_ids = c.get("_asr_ids")
+    if e_asr_ids and c_ids and not (e_asr_ids & c_ids):
+        return False
+    if e_spk and c.get("speaker") and e_spk != c["speaker"]:
+        return False
+    return True
+
+
 def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
     """m 是 FusionCfg 的 dict，pack 是源语言的语言包。"""
     dup_th, asr_th = m["dup_similarity"], m["asr_match_similarity"]
@@ -561,28 +620,43 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
     asr = [a for a in asr if not any(h in a["text"] for h in pack.hallucinations)
            and not (a.get("no_speech", 0) > 0.6 and a.get("logprob", 0) < -1.0)]
 
-    # 1. 画面字分类
+    # 0. 广播字幕先过滤纯音乐记号并向 ASR 对齐（继承真实说话人与语音段归属，供后续零歧义去重和 organize 使用）
+    sub_items = [dict(c, src="subs") for c in subs if not music_only(c["text"])]
+    # 只有音乐记号的字幕（「♬〜」）只从广播字幕里去掉，不再拿来屏蔽音频流（ASR）：
+    # 放音乐时的歌声歌词或漏打的对话正常放行，交由 organize 结合上下文判断去留。
+    n_music = len(subs) - len(sub_items)
+    for c in sub_items:
+        m_asr, c_spk, _ = _match_asr(c, asr, slack=0.6)
+        c["_asr_ids"] = {a["id"] for a in m_asr}
+        if c_spk and not c.get("speaker"):
+            c["speaker"] = c_spk
+
+    # 1. 画面字分类（先对齐 ASR，再做零歧义硬去重与词级安全吸附）
     reviewed = any("text_local" in e for e in ocr_all)  # 做过视觉复核（没复核过的条目才值得怀疑）
     ocr_items = []
     for e in ocr_events:
         e.pop("dup_of", None)
-        hit, _ = _concat(subs, e["start"], e["end"], slack=1.0)
+        m_asr, e_spk, w_start = _match_asr(e, asr, slack=0.5)
+        e_asr_ids = {a["id"] for a in m_asr}
+        hit, _ = _concat(sub_items, e["start"], e["end"], slack=1.0)
         # 对得上的字幕得和画面字同时在屏幕上：前后差一点、只是靠时间余量带进来的（画面字消失后才说的
         # “失敗しない清志さんも…”）不算；底部居中台词与字幕前后错开（A 说完 B 紧接着复述 / 反问，
         # 仅尾韵重叠）也不在这里硬去重，放行交给 organize 大模型结合上下文与说话人判断。
         bc = _bottom_center(e)
         near = [c for c in hit if overlap(e["start"], e["end"], c["start"], c["end"]) >= 0.3
-                and not (bc and _staggered(e, c))]
-        best = max((sim(e["text"], c["text"]) for c in near), default=0)
-        said = "\n".join(c["text"] for c in near)
+                and not (bc and _staggered(e, c))
+                and _same_asr_utterance(e_asr_ids, e_spk, c)]
+        near_spoken = [spoken(c["text"]) or c["text"] for c in near]
+        best = max((sim(e["text"], t) for t in near_spoken), default=0)
+        said = "\n".join(near_spoken)
         q_e = "?" in e["text"] or "？" in e["text"]
         # 硬去重边界：
         # - 长句（>= 6 字）：按 _mostly_said 判断整句重复（省掉大量一字不差的重复台词）；
-        #   底部居中台词还要求问号一致（陈述与反问不硬去重）；
+        #   底部居中台词还要求问号一致（陈述与反问不硬去重）；人名年龄卡要求更严（不吞掉带年龄/头衔的独立信息卡）；
         # - 短句（< 6 字，如一问一答「（取材者）全部？」vs「全部」、角落地名/人名卡「新潟港」「ラナさん」）：
         #   必须与某条字幕整条几乎完全一致且问号一致才硬去重，否则放行交给 organize 大模型按语义判断。
         if len(norm(e["text"])) >= 6:
-            q_ok = (not bc) or any(("?" in c["text"] or "？" in c["text"]) == q_e for c in near)
+            q_ok = (not bc) or any(("?" in t or "？" in t) == q_e for t in near_spoken)
             et, st = norm(e["text"]), norm(said)
             is_name_card = bool(pack.name_super and pack.name_super.search(e["text"]))
             # 非底部居中的人名条、地名牌、短说明卡即使被旁白念到，本身也是独立画面标签而非台词硬字幕，
@@ -593,11 +667,11 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
             )
             is_dup = bool(near and q_ok and not non_bc_info_card
                           and (best >= dup_th or sim(e["text"], said) >= dup_th)
-                          and _mostly_said(e["text"], said, strict=not bc))
+                          and _mostly_said(e["text"], said, strict=(not bc) or is_name_card))
         else:
             # 短句（< 6 字）硬去重仅限底部居中台词（如一问一答「全部」），角落地名/短人名牌（「新潟港」「鮎飛つや」）一律放行给 organize
-            is_dup = bool(bc and any(full_sim(e["text"], c["text"]) >= dup_th
-                                     and ("?" in c["text"] or "？" in c["text"]) == q_e for c in near))
+            is_dup = bool(bc and any(full_sim(e["text"], t) >= dup_th
+                                     and ("?" in t or "？" in t) == q_e for t in near_spoken))
         if is_dup:
             e["dup_of"] = [c["id"] for c in hit]
             continue
@@ -646,19 +720,16 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
                 "zone": e["zone"], "rect": e["rect"], "ocr_score": e["score"]}
         if e.get("crop"):
             item["crop"] = e["crop"]
+        if e_spk and kind == "telop":
+            item["speaker"] = e_spk
         if other_talk:
             item["over_speech"] = True
-        if kind == "telop" and a_hit:  # 起点吸附到语音开始
-            first = min(a_hit, key=lambda a: abs(a["start"] - e["start"]))
-            if abs(first["start"] - e["start"]) <= m["snap_seconds"]:
-                item["start"] = round(min(item["start"], first["start"]), 3)
+        if kind == "telop" and w_start is not None and abs(w_start - e["start"]) <= m["snap_seconds"]:
+            # 词级安全吸附：仅吸附到画面字自身文字在语音里的起点，不把后半句画面字倒挂拉到前半句字幕之前
+            item["start"] = round(min(item["start"], w_start), 3)
         ocr_items.append(item)
 
-    # 2. 语音：没被覆盖的单独成条；重叠但对不上的作为参考附到那条上（否则会被当成另一句话翻译，叠在一起显示）
-    sub_items = [dict(c, src="subs") for c in subs if not music_only(c["text"])]
-    # 只有音乐记号的字幕（「♬〜」）只从广播字幕里去掉，不再拿来屏蔽音频流（ASR）：
-    # 放音乐时的歌声歌词或漏打的对话正常放行，交由 organize 结合上下文判断去留。
-    n_music = len(subs) - len(sub_items)
+    # 2. 语音：按真实内容覆盖率决定保留/丢弃/附参考；互补拼齐的两半附完整语音作语序参考
     text_items = sub_items + [o for o in ocr_items if o["src"] == "telop"]
     asr_items, n_hint = [], 0
     for a in asr:
@@ -674,11 +745,33 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
                               "uncovered": True, **({"second_pass": True} if a.get("second_pass") else {}),
                               **({"speaker": a["speaker"]} if a.get("speaker") else {})})
             continue
-        s = sim(a["text"], txt) if txt else 0
-        if s >= asr_th:
+        hit_texts = [spoken(x["text"]) if x["src"] == "subs" else x["text"] for x in hit]
+        a_content = _content(a["text"])
+        a_norm = norm(a_content)
+        if len(a_norm) >= 3:
+            share_all = _share(a_content, hit_texts)
+            is_covered = share_all >= 0.55
+        else:
+            share_all = 0.0
+            is_covered = bool(txt and sim(a["text"], txt) >= asr_th)
+        if is_covered:
+            # 若该段语音需 2+ 条互补条目共同覆盖（如半句字幕 + 半句画面字），附完整原声作语序参考
+            if len(a_norm) >= 3 and len(hit) >= 2:
+                best_single = max((_share(a_content, [t]) for t in hit_texts), default=0.0)
+                if best_single < 0.70:
+                    target = max(hit, key=lambda x: overlap(x["start"], x["end"], a["start"], a["end"]))
+                    hint = target.get("asr_hint", "")
+                    if a["text"] not in hint:
+                        target["asr_hint"] = (hint + " " + a["text"]).strip()
+                        n_hint += 1
             continue
         cov = _coverage([(x["start"], x["end"]) for x in hit], a["start"], a["end"])
-        if cov < m["asr_uncovered_ratio"] or _unrelated(a["text"], hit):
+        diff_speaker_longer = (
+            bool(a.get("speaker")) and bool(hit)
+            and all(x.get("speaker") and x["speaker"] != a["speaker"] for x in hit)
+            and len(a_norm) >= 6 and share_all < 0.45
+        )
+        if cov < m["asr_uncovered_ratio"] or _unrelated(a["text"], hit) or diff_speaker_longer:
             asr_items.append({"id": a["id"], "src": "asr", "start": a["start"], "end": a["end"], "text": a["text"],
                               "uncovered": True, **({"second_pass": True} if a.get("second_pass") else {}),
                               **({"speaker": a["speaker"]} if a.get("speaker") else {})})
@@ -686,6 +779,9 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         target = max(hit, key=lambda x: overlap(x["start"], x["end"], a["start"], a["end"]))
         target["asr_hint"] = (target.get("asr_hint", "") + " " + a["text"]).strip()
         n_hint += 1
+
+    for c in sub_items:
+        c.pop("_asr_ids", None)
 
     items = sub_items + ocr_items + asr_items
     items.sort(key=lambda x: (x["start"], x["end"]))

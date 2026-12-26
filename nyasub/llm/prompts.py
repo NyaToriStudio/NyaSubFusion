@@ -118,7 +118,8 @@ def chunk_system(src, tgt, context: str, tgt_opts: dict, synopsis: str = "",
         "- 语音识别（asr）：本集没有自带字幕和画面字，语音识别是唯一主来源，请尽量保留有意义的台词、独白和歌词。"
         if asr_only else
         "- 语音识别（asr）：只列出没有任何字幕覆盖的语音，文字不可靠（尤其方言）。\n"
-        "  另外，部分条目后面附有「语音参考」，是同一时段语音识别听到的内容，常有听错，只用来帮助纠正 OCR 错字、理解句意，不要当成另一句话。"
+        "  另外，部分字幕和画面字后面附有「说话人：xxx」（由语音声纹对齐得到），可辅助区分画外解说与现场人物、以及两人交替或接话；\n"
+        "  部分条目后面附有「语音参考」，是同一时段语音识别听到的内容，常有听错，只用来帮助纠正 OCR 错字、理解句意，以及在半句字幕与半句画面字合并时对照原声实际说话语序（说话人括号标签放在该人台词开头），不要当成另一句话。"
     )
     rule5 = (
         "5. 语音识别条目是本集唯一主来源：正常台词、独白、外语短句和歌词都应保留成 cue；"
@@ -213,13 +214,12 @@ def item_line(it, asr_only: bool = False) -> str:
             extra.append("OCR 置信度低")
     if it.get("split_from"):  # 原来一条字幕里两个人各说一句，拆开了（见 fusion/speakers.py）
         extra.append("原字幕里和相邻那条是不同的人在同一时刻说的，单独成一条")
-    if it["src"] == "asr":
-        if not asr_only:
-            extra.append("无字幕覆盖")
-        if it.get("speaker"):
-            extra.append(f"说话人：{it['speaker']}")
-        if it.get("second_pass"):
-            extra.append("补识别：可能是哭喊、歌声，也可能是噪音或幻觉")
+    if it["src"] == "asr" and not asr_only:
+        extra.append("无字幕覆盖")
+    if it.get("speaker"):
+        extra.append(f"说话人：{it['speaker']}")
+    if it["src"] == "asr" and it.get("second_pass"):
+        extra.append("补识别：可能是哭喊、歌声，也可能是噪音或幻觉")
     extra = [e for e in extra if e]
     tag = label + (f"（{'，'.join(extra)}）" if extra else "")
     text = lines_text(it)
@@ -301,7 +301,8 @@ def organize_system(src, context: str, synopsis: str = "",
         "- 语音识别（asr）：本集没有自带字幕和画面字，语音识别是唯一主来源，请尽量保留有意义的台词、独白和歌词。"
         if asr_only else
         "- 语音识别（asr）：只列出没有任何字幕覆盖的语音，文字不可靠（尤其方言）。\n"
-        "  另外，部分条目后面附有「语音参考」，是同一时段语音识别听到的内容，常有听错，只用来帮助纠正 OCR 错字、理解句意，不要当成另一句话。"
+        "  另外，部分字幕和画面字后面附有「说话人：xxx」（由语音声纹对齐得到），可辅助区分画外解说与现场人物、以及两人交替或接话；\n"
+        "  部分条目后面附有「语音参考」，是同一时段语音识别听到的内容，常有听错，只用来帮助纠正 OCR 错字、理解句意，以及在半句字幕与半句画面字合并时对照原声实际说话语序（说话人括号标签放在该人台词开头），不要当成另一句话。"
     )
     rule5 = (
         "5. 语音识别条目是本集唯一主来源：正常台词、独白、外语短句和歌词都应保留成 cue；"
@@ -371,6 +372,13 @@ def organize_prompt(chunk, gl_text, summary, context_cues, asr_only: bool = Fals
     parts.append("## 本段候选条目\n" + "\n".join(item_line(it, asr_only=asr_only) for it in chunk))
     parts.append("请按规则输出 JSON。")
     return "\n\n".join(parts)
+
+
+ORGANIZE_GRIDS_NOTE = (
+    "\n\n## 参考画面拼图\n"
+    "附带的 3×3 画面网格拼图（每格约 5 秒，按从左到右、从上到下排列）仅供判断当前场景、人物切换以及台词/旁白/画面说明属性，"
+    "不要凭画面编造原文。"
+)
 
 
 KIND = {"narration": "旁白", "monologue": "独白", "dialogue": "对话", "info": "说明", "name": "人名条", "title": "标题", "sfx": "音效", "song": "歌"}

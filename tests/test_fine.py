@@ -91,7 +91,8 @@ def test_organize_has_no_translation_and_translate_runs_once(sample, api_config,
     assert organize_calls and translate_calls and not any("译文" in s.split("输出 JSON")[1][:80] for s in organize_calls)
     assert {e for _, e, _ in translate_calls} == {"high"}
     assert {e for s, e, _ in seen if '"items": [{"ids"' not in s} == {""}
-    assert any(img for _, _, img in translate_calls) and not any(img for s, _, img in seen if "不翻译" in s)
+    # 参考画面开启时：翻译附逐条关键帧，整理附 3×3 缩略画面拼图（数量远少于逐条截图）
+    assert any(img for _, _, img in translate_calls) and any(img for s, _, img in seen if "不翻译" in s)
     data = json.loads((stages / "translate.json").read_text(encoding="utf-8"))
     assert all(c["tr"]["zh-Hans"]["text"].startswith("译:") for c in data["cues"])
 

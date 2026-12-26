@@ -1,0 +1,251 @@
+"""多轨 ASR 轴对齐、整理 3×3 画面拼图、精听人声轨优先与听音旁白语境回归测试。
+
+覆盖尾道集审校发现的 6 类结构性场景：
+- #118：半句字幕 + 半句画面字不再因段首吸附而语序倒挂，且互补覆盖的整句语音自动附为语序参考；
+- #125：两人接话/附和（不同 ASR 语音段或不同说话人）绝不被规则层 dup_of 硬删；
+- #205：短尾字幕不再借 partial_ratio 吞掉同段更长原声（尤其不同说话人或时间覆盖不足时）；
+- o621：底部居中带年龄的人名卡（丹藤 美智子さん(94歳)）不被旁白念到名字就当成重复台词吞掉；
+- #8 / #128：字幕与画面字继承 ASR 真实说话人标签并在 organize 提示词可见，听音窗口附相邻旁白只读语境；
+- organize 3×3 画面拼图发送绝对时间戳并在不支持图片的接口上自动降级；精听优先使用 vocals.wav 并做响度均衡。
+"""
+import wave
+
+from nyasub import lang
+from nyasub.core import config
+from nyasub.fusion.fuse import fuse
+from nyasub.llm import client, listen, prompts, translate
+from nyasub.sources import asr_api, asr_visual
+
+FUSION = config.FusionCfg().model_dump()
+
+
+def _ocr(id_, start, end, text, rect=(0.3, 0.88, 0.7, 0.98), zone="bottom", lines=1, score=0.98):
+    return {
+        "id": id_, "start": start, "end": end, "text": text,
+        "rect": list(rect), "zone": zone, "lines": lines, "score": score, "vertical": False,
+    }
+
+
+def test_fuse_word_level_snap_prevents_order_inversion_and_attaches_order_hint():
+    """#118：前半句字幕 (恒夫)そうそう｡ + 后半句画面字 個人です：
+    画面字按词级时间戳安全吸附，不拉到字幕之前；两条均继承说话人 S11，且完整原声附为语序参考。"""
+    ja = lang.get("ja")
+    subs = [{"id": "c69", "start": 506.4, "end": 507.6, "text": "（恒夫）そうそう。"}]
+    ocr = [_ocr("o443", 507.5, 509.1, "個人です")]
+    asr = [{
+        "id": "a153", "start": 506.0, "end": 509.0, "text": "そうそう、個人です。", "speaker": "S11",
+        "words": [
+            {"w": "そうそう", "s": 506.0, "e": 507.0},
+            {"w": "個人", "s": 507.4, "e": 508.2},
+            {"w": "です", "s": 508.2, "e": 508.9},
+        ],
+    }]
+    out = fuse(subs, ocr, asr, FUSION, ja, 1000.0)
+    by_id = {it["id"]: it for it in out["items"]}
+    assert [it["id"] for it in out["items"]] == ["c69", "o443"]
+    assert by_id["c69"]["start"] == 506.4 and by_id["o443"]["start"] == 507.4
+    assert by_id["c69"]["speaker"] == "S11" and by_id["o443"]["speaker"] == "S11"
+    assert "そうそう、個人です" in (by_id["c69"].get("asr_hint", "") + by_id["o443"].get("asr_hint", ""))
+
+    # 无逐词时间戳时，后半句画面字也不应吸附到整段语音开头（506.0）而倒挂到字幕之前
+    asr_no_words = [{k: v for k, v in asr[0].items() if k != "words"}]
+    out2 = fuse(subs, [dict(ocr[0])], asr_no_words, FUSION, ja, 1000.0)
+    assert [it["id"] for it in out2["items"]] == ["c69", "o443"]
+    assert out2["items"][1]["start"] == 507.5
+
+
+def test_fuse_does_not_hard_drop_echo_with_different_asr_utterance_or_speaker():
+    """#125：记者说「やめられないですね。」(a161, S11) 后受访者紧接着回应画面字「やめられんな」(a162, S14)：
+    即使时间重叠 >= 0.3s 且文字相似，因各自对齐到不同语音段/说话人，绝不被 dup_of 硬删。"""
+    ja = lang.get("ja")
+    subs = [{"id": "c71", "start": 528.2, "end": 530.5, "text": "（取材者）やめられないですね。"}]
+    ocr = [_ocr("o461", 529.6, 532.0, "やめられんな")]
+    asr = [
+        {"id": "a161", "start": 528.1, "end": 530.1, "text": "やめられないですね。", "speaker": "S11"},
+        {"id": "a162", "start": 529.8, "end": 531.8, "text": "やめられんな。", "speaker": "S14"},
+    ]
+    out = fuse(subs, ocr, asr, FUSION, ja, 1000.0)
+    by_id = {it["id"]: it for it in out["items"]}
+    assert "c71" in by_id and "o461" in by_id
+    assert not ocr[0].get("dup_of")
+    assert by_id["c71"]["speaker"] == "S11" and by_id["o461"]["speaker"] == "S14"
+
+
+def test_fuse_does_not_swallow_longer_asr_behind_short_tail_sub():
+    """#205：19 字完整语音 a261（母亲）不能被末尾短字幕 c119（「いただきます」して。）借 partial_ratio 吞掉。"""
+    ja = lang.get("ja")
+    # 1) 真实 #205 时序：a261 仅末尾 0.48s 与 c119 重叠，旧版因 partial_ratio >= 70 误吞 a261
+    subs = [{"id": "c119", "start": 872.49, "end": 875.29, "text": "｢いただきます｣して｡"}]
+    asr = [{"id": "a261", "start": 869.53, "end": 872.97, "text": "ほら、合掌土偶さんもいただきますしてる。", "speaker": "S21"}]
+    out = fuse(subs, [], asr, FUSION, ja, 1200.0)
+    by_id = {it["id"]: it for it in out["items"]}
+    assert "c119" in by_id and "a261" in by_id and by_id["a261"]["src"] == "asr"
+
+    # 2) 即使不同说话人的短字幕覆盖了 >= asr_uncovered_ratio 时长，只要说话人不同且缺失大片原声内容，仍应单独放行 ASR
+    subs_overlap = [{"id": "c119", "start": 869.8, "end": 872.6, "text": "（息子）いただきます。", "speaker": "S20"}]
+    out2 = fuse(subs_overlap, [], asr, FUSION, ja, 1200.0)
+    assert "a261" in {it["id"] for it in out2["items"]}
+
+
+def test_fuse_keeps_centered_name_age_card_over_narration():
+    """o621：底部居中的人名年龄卡「丹藤 美智子さん(94歳)」在旁白念到姓名时不被当成重复台词吞掉。"""
+    ja = lang.get("ja")
+    subs = [{"id": "c120", "start": 900.0, "end": 904.0, "text": "丹藤美智子さんです。"}]
+    ocr = [_ocr("o621", 900.2, 904.2, "丹藤 美智子さん(94歳)", rect=(0.35, 0.88, 0.65, 0.96))]
+    out = fuse(subs, ocr, [], FUSION, ja, 1200.0)
+    by_id = {it["id"]: it for it in out["items"]}
+    assert "o621" in by_id and not ocr[0].get("dup_of")
+    assert by_id["o621"]["src"] == "info"
+
+
+def test_item_line_prints_speaker_for_subs_and_telop_and_preserves_plain_format():
+    sub_plain = {"id": "c1", "src": "subs", "start": 10.0, "end": 12.0, "text": "ぴっぴ。"}
+    sub_spk = {**sub_plain, "speaker": "S15"}
+    telop_spk = {
+        "id": "o1", "src": "telop", "start": 12.0, "end": 14.0, "text": "個人です",
+        "zone": "bottom", "rect": [0.4, 0.88, 0.6, 0.96], "speaker": "S11",
+    }
+    assert prompts.item_line(sub_plain) == "[c1] 00:10.00-00:12.00 字幕：ぴっぴ。"
+    assert prompts.item_line(sub_spk) == "[c1] 00:10.00-00:12.00 字幕（说话人：S15）：ぴっぴ。"
+    line_t = prompts.item_line(telop_spk)
+    assert "说话人：S11" in line_t and "像台词" in line_t
+
+
+def test_organize_api_sends_visual_grids_and_falls_back_on_400(tmp_path, monkeypatch):
+    """organize_api 在提供视频和拼图目录时发送 3×3 画面拼图；遇到 400 不支持图片时自动降级并通知调用方。"""
+    cfg = config.Config.model_validate({"llm": {"mode": "api", "model": "fake", "api_key": "k"}})
+    vid = tmp_path / "demo.mp4"
+    vid.write_bytes(b"fake-video")
+    grid_img = tmp_path / "grid_01.jpg"
+    grid_img.write_bytes(b"\xff\xd8\xff\xd9")
+
+    monkeypatch.setattr(
+        asr_visual,
+        "extract_chunk_grids",
+        lambda video, start, end, out_dir, interval=5.0, abs_time=False: [
+            {"path": str(grid_img), "label": "参考画面拼图 1/1（视频 00:00–00:10）"}
+        ] if abs_time else [],
+    )
+    items = [
+        {"id": "c1", "src": "subs", "start": 1.0, "end": 3.0, "text": "ぴっぴ。", "speaker": "S15"},
+        {"id": "c2", "src": "subs", "start": 4.0, "end": 6.0, "text": "あいにくの雨。", "speaker": "解说员"},
+    ]
+
+    # 1) 正常接收图片：整理请求携带拼图与 ORGANIZE_GRIDS_NOTE
+    seen_imgs, seen_users = [], []
+
+    def ok_call(self, system, user, images=None, audio=None):
+        if "术语整理" in system:
+            return {"summary": "概要", "terms": []}
+        seen_imgs.append(images)
+        seen_users.append(user)
+        return {"cues": [
+            {"src": ["c1"], "type": "dialogue", "orig": "ぴっぴ。"},
+            {"src": ["c2"], "type": "narration", "orig": "あいにくの雨。"},
+        ], "drop": []}
+
+    monkeypatch.setattr(client.LLM, "_call", ok_call)
+    cues, _ = translate.organize_api(
+        items, cfg, tmp_path / "cache1", "ja", [], video=vid, grid_dir=tmp_path / "grids1",
+    )
+    assert len(cues) == 2
+    assert len(seen_imgs) == 1 and len(seen_imgs[0]) == 1
+    assert "参考画面拼图" in seen_users[0] and "说话人：S15" in seen_users[0]
+
+    # 2) 接口不支持图片（400）：自动降级纯文本并触发 on_vision_unsupported 回调
+    unsupported = []
+    attempts = []
+
+    def no_img_call(self, system, user, images=None, audio=None):
+        if "术语整理" in system:
+            return {"summary": "概要", "terms": []}
+        attempts.append(bool(images))
+        if images:
+            err = client.FatalLLMError("400 image not supported")
+            err.status = 400
+            raise err
+        return {"cues": [
+            {"src": ["c1"], "type": "dialogue", "orig": "ぴっぴ。"},
+            {"src": ["c2"], "type": "narration", "orig": "あいにくの雨。"},
+        ], "drop": []}
+
+    monkeypatch.setattr(client.LLM, "_call", no_img_call)
+    cues2, _ = translate.organize_api(
+        items, cfg, tmp_path / "cache2", "ja", [], video=vid, grid_dir=tmp_path / "grids2",
+        on_vision_unsupported=lambda: unsupported.append(True),
+    )
+    assert len(cues2) == 2 and attempts == [True, False] and unsupported == [True]
+
+
+def _make_wav(path, seconds=12):
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\0\0" * 16000 * seconds)
+    return path
+
+
+def test_listen_annotate_includes_adjacent_narration_context_read_only(tmp_path, monkeypatch):
+    """#128：听音窗口把相邻旁白「あいにくの雨。」作为只读语境附进提示词，且不为旁白写 listen 标注。"""
+    wav = _make_wav(tmp_path / "audio.wav")
+    cfg = config.Config.model_validate({"llm": {
+        "translate": "p",
+        "providers": [{"name": "p", "base_url": "https://x/v1", "model": "m", "listen_model": "gem", "api_key": "k"}],
+    }})
+    prompts_seen = []
+
+    def fake(self, system, user, images=None, audio=None):
+        prompts_seen.append(user)
+        self.usage = {"prompt_tokens_details": {"audio_tokens": 120}}
+        return {"notes": [
+            {"id": "q126", "kind": "陈述", "tone": "随口咕哝"},
+            {"id": "q125", "kind": "陈述"},  # 即使模型误输出旁白 id，也绝不写入旁白 cue
+        ]}
+
+    monkeypatch.setattr(client.LLM, "_call", fake)
+    cues = [
+        {"id": "q125", "start": 2.0, "end": 4.5, "type": "narration", "sources": ["c1"], "orig": {"text": "あいにくの雨。"}, "tr": {}},
+        {"id": "q126", "start": 5.0, "end": 6.5, "type": "dialogue", "sources": ["c2"], "orig": {"text": "ぴっぴ。"}, "tr": {}},
+    ]
+    n = listen.annotate(cues, cfg, tmp_path / "cache", wav, tmp_path / "clips")
+    assert n == 1
+    assert "listen" in cues[1] and "listen" not in cues[0]
+    assert "相邻旁白/画面说明" in prompts_seen[0] and "あいにくの雨。" in prompts_seen[0]
+
+
+def test_relisten_one_prefers_vocals_wav_with_loudnorm(tmp_path, monkeypatch):
+    """#205 精听：存在 vocals.wav 时优先使用人声分离音轨并应用响度均衡。"""
+    audio_wav = _make_wav(tmp_path / "audio.wav")
+    vocals_wav = _make_wav(tmp_path / "vocals.wav")
+    cfg = config.Config.model_validate({"llm": {
+        "translate": "p",
+        "providers": [{"name": "p", "base_url": "https://x/v1", "model": "m", "listen_model": "gem", "api_key": "k"}],
+    }})
+    enc_calls = []
+    real_encode = asr_api._encode
+
+    def spy_encode(wav, a, b, out, fallback="flac", af=None):
+        enc_calls.append((str(wav), af))
+        return real_encode(wav, a, b, out, fallback=fallback, af=af)
+
+    monkeypatch.setattr(asr_api, "_encode", spy_encode)
+    seen_user = []
+
+    def fake_llm(self, system, user, images=None, audio=None):
+        seen_user.append(user)
+        self.usage = {"prompt_tokens_details": {"audio_tokens": 120}}
+        return {"orig": "ほら、合掌土偶さんもいただきますしてるじゃん。", "tr": "你看，合掌土偶也在说我开动了呢", "reason": "人声轨听清句尾じゃん"}
+
+    monkeypatch.setattr(client.LLM, "_call", fake_llm)
+    c = {"id": "u5", "start": 4.0, "end": 7.0, "type": "dialogue", "sources": ["a261"],
+         "orig": {"text": "ほら、合掌土偶さんもいただきますしてる。"}, "tr": {}}
+    # 即使未显式传 vocals_wav，也能自动探测同目录的 vocals.wav
+    res = listen.relisten_one(
+        c, [c], cfg, tmp_path / "cache", audio_wav, None, tmp_path / "clips",
+        lang.get("ja"), lang.get("zh-Hans"),
+    )
+    assert res["orig"].endswith("してるじゃん。")
+    assert enc_calls and enc_calls[0][0] == str(vocals_wav)
+    assert enc_calls[0][1] and "loudnorm" in enc_calls[0][1]
+    assert "人声分离音轨" in seen_user[0]

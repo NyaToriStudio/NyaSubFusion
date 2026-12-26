@@ -456,10 +456,14 @@ def recall(chunk, done, tgt_code, per_item=2, limit=15):
     return out[:limit]
 
 
-def organize_api(items, cfg, cache_dir, src_code, known_terms):
+def organize_api(items, cfg, cache_dir, src_code, known_terms, *, video=None, grid_dir=None,
+                 on_vision_unsupported=None):
     """整理（只出原文，不翻译）：术语表 / 概要 → 分段把几路来源合并成一条条字幕（多来源合并、纠正错字、分类、丢杂字）。
-    要看译文才能定的合并、分屏放在翻译那一步。返回 (cues, glossary)。"""
-    from .client import LLM
+    要看译文才能定的合并、分屏放在翻译那一步。提供 video + grid_dir 时按段附 3×3 参考画面拼图（不支持图片的接口自动降级纯文本）。
+    返回 (cues, glossary)。"""
+    from pathlib import Path
+
+    from .client import FatalLLMError, LLM
 
     llm = LLM(cfg, cache_dir=cache_dir, effort=cfg.effort("organize"), purpose="organize")
     src = lang.get(src_code)
@@ -488,16 +492,42 @@ def organize_api(items, cfg, cache_dir, src_code, known_terms):
                                      skip_sound_annotations=skip_sound, asr_only=asr_only,
                                      merge_asr_speech=merge_asr_speech, content_kind=content_kind)
     chunks = chunk_items(items, cfg.llm.chunk_seconds, cfg.llm.chunk_max_items)
+    use_grids = bool(video and grid_dir and Path(video).is_file())
+    if use_grids:
+        from ..sources import asr_visual
     all_cues = []
+
+    def _ask_chunk(user_text, chunk_grids):
+        nonlocal use_grids
+        if use_grids and chunk_grids:
+            try:
+                return llm.chat_json(system, user_text + prompts.ORGANIZE_GRIDS_NOTE, chunk_grids)
+            except FatalLLMError as e:
+                if e.status in (401, 403):
+                    raise
+                use_grids = False
+                if callable(on_vision_unsupported):
+                    on_vision_unsupported()
+                log(f"  整理接口不接受图片（{str(e)[:120]}），这一集改为不带画面拼图整理")
+        return llm.chat_json(system, user_text)
+
     for i, chunk in enumerate(chunks, 1):
         progress(i - 1, len(chunks), f"整理 {i}/{len(chunks)} 段", every=0)
         log(f"整理第 {i}/{len(chunks)} 段（{fmt_time(chunk[0]['start'])} 起，{len(chunk)} 条）")
         prompt = prompts.organize_prompt(chunk, gl_text, glossary["summary"], all_cues[-6:], asr_only=asr_only)
-        cues, missing = apply_result(chunk, llm.chat_json(system, prompt), tgt_code, src.code,
+        chunk_grids = []
+        if use_grids:
+            c_start, c_end = float(chunk[0]["start"]), float(max(x["end"] for x in chunk))
+            chunk_grids = asr_visual.extract_chunk_grids(
+                video, c_start, c_end,
+                Path(grid_dir) / f"chunk_{i:03d}_{int(c_start)}_{int(c_end)}",
+                interval=5.0, abs_time=True,
+            )
+        cues, missing = apply_result(chunk, _ask_chunk(prompt, chunk_grids), tgt_code, src.code,
                                      skip_sound_annotations=skip_sound)
         if missing:
             log(f"  模型漏了 {len(missing)} 条，补问一次")
-            retry = llm.chat_json(system, prompt + f"\n\n上次输出漏掉了这些 id：{', '.join(missing)}。请重新完整输出。")
+            retry = _ask_chunk(prompt + f"\n\n上次输出漏掉了这些 id：{', '.join(missing)}。请重新完整输出。", chunk_grids)
             cues2, missing2 = apply_result(chunk, retry, tgt_code, src.code,
                                            skip_sound_annotations=skip_sound)
             if len(missing2) < len(missing):

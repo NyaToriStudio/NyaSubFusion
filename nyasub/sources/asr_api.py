@@ -158,15 +158,20 @@ def plan_chunks(duration, quiet, chunk=None, overlap=None, search=None):
 
 
 # ---------------- 切音频 ----------------
-def _encode(wav, a, b, out, fallback="flac"):
-    """把 [a, b] 这段编码成 mp3（小）；没有 mp3 编码器时用 fallback（flac / wav）。返回 (文件, 格式)。"""
-    for f, args in (("mp3", ["-c:a", "libmp3lame", "-b:a", "64k"]), (fallback, [])):
-        path = Path(out).with_suffix("." + f)
-        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", str(wav),
-                            "-ac", "1", "-ar", "16000", *args, str(path)], capture_output=True, timeout=30)
-        if r.returncode == 0:
-            return path, f
-    raise AsrApiError(f"切音频失败：{r.stderr.decode(errors='replace')[-300:]}")
+def _encode(wav, a, b, out, fallback="flac", af=None):
+    """把 [a, b] 这段编码成 mp3（小）；没有 mp3 编码器时用 fallback（flac / wav）。
+    可选 af 指定 ffmpeg 音频滤镜（如响度均衡）；滤镜失败时自动回退无滤镜编码。返回 (文件, 格式)。"""
+    af_tries = (["-af", af], []) if af else ([],)
+    last_err = b""
+    for af_args in af_tries:
+        for f, args in (("mp3", ["-c:a", "libmp3lame", "-b:a", "64k"]), (fallback, [])):
+            path = Path(out).with_suffix("." + f)
+            r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.3f}", "-t", f"{b - a:.3f}", "-i", str(wav),
+                                *af_args, "-ac", "1", "-ar", "16000", *args, str(path)], capture_output=True, timeout=30)
+            if r.returncode == 0:
+                return path, f
+            last_err = r.stderr
+    raise AsrApiError(f"切音频失败：{last_err.decode(errors='replace')[-300:]}")
 
 
 # ---------------- 接口调用 ----------------

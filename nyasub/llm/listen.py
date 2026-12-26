@@ -54,12 +54,23 @@ def windows(cues):
     return [(max(0.0, w[0]["start"] - PAD), max(c["end"] for c in w) + PAD, w) for w in out]
 
 
-def window_prompt(a, b, cues):
+def window_prompt(a, b, cues, context_cues=()):
     rel = lambda t: fmt_time(max(0.0, t - a))
-    return (f"这段原声长 {b - a:.1f} 秒。字幕（时间相对这段原声的开头）：\n"
-            + "\n".join(f"[{c['id']}] {rel(c['start'])}-{rel(c['end'])}（{_origin(c)}）{c['orig']['text'].replace(chr(10), ' / ')}"
-                        for c in cues)
-            + "\n\n请按要求输出 JSON。")
+    parts = [
+        f"这段原声长 {b - a:.1f} 秒。字幕（时间相对这段原声的开头）：\n"
+        + "\n".join(f"[{c['id']}] {rel(c['start'])}-{rel(c['end'])}（{_origin(c)}）{c['orig']['text'].replace(chr(10), ' / ')}"
+                    for c in cues)
+    ]
+    if context_cues:
+        ctx_kind = {"narration": "旁白", "info": "画面说明", "sfx": "音效"}
+        ctx_lines = [
+            f"- {fmt_time(c['start'])}-{fmt_time(c['end'])}（{ctx_kind.get(c.get('type'), c.get('type') or '背景')}）"
+            f"{(c.get('orig') or {}).get('text', '').replace(chr(10), ' / ')}"
+            for c in context_cues
+        ]
+        parts.append("相邻旁白/画面说明（仅供理解场景与语境，不要在 notes 中输出这些内容）：\n" + "\n".join(ctx_lines))
+    parts.append("请按要求输出 JSON。")
+    return "\n\n".join(parts)
 
 
 def _received(usage, seconds):
@@ -113,6 +124,10 @@ def annotate(cues, cfg, cache_dir, wav, clip_dir):
     wins = windows(cues)
     if not wins:
         return 0
+    non_speech = sorted(
+        (c for c in cues if c.get("type") not in SPEECH and ((c.get("orig") or {}).get("text") or "").strip()),
+        key=lambda c: c["start"],
+    )
     llm = LLM(cfg, cache_dir=cache_dir, effort=cfg.effort("listen"), purpose="listen")
     clip_dir = Path(clip_dir)
     clip_dir.mkdir(parents=True, exist_ok=True)
@@ -120,9 +135,10 @@ def annotate(cues, cfg, cache_dir, wav, clip_dir):
     marked = 0
     for i, (a, b, w) in enumerate(wins):
         progress(i, len(wins), f"听原声 {i + 1}/{len(wins)} 段", every=0)
+        ctx = [c for c in non_speech if c["end"] >= a - 5.0 and c["start"] <= b + 5.0][:6]
         try:
             path, fmt = _encode(wav, a, b, clip_dir / f"{round(a * 100)}-{round(b * 100)}", fallback="wav")
-            res = llm.chat_json(SYSTEM, window_prompt(a, b, w), audio=(path, fmt))
+            res = llm.chat_json(SYSTEM, window_prompt(a, b, w, context_cues=ctx), audio=(path, fmt))
         except Cancelled:
             raise
         except FatalLLMError as e:
@@ -211,30 +227,39 @@ def _extract_frame(video, t, out_path):
 
 
 def relisten_one(cue, context_cues, cfg, cache_dir, wav, video, clip_dir, src_pack, tgt_pack,
-                 terms=(), instruction="", audio_offset=0.0):
-    """审校页单条精听：切取该句前后 ±3 秒原声 + 1 张画面帧 + 术语表发给多模态大模型，返回 {"orig", "tr", "reason"}。"""
+                 terms=(), instruction="", audio_offset=0.0, vocals_wav=None):
+    """审校页单条精听：优先使用人声分离音轨（vocals.wav）并做温和响度均衡，切取该句前后 ±3 秒 + 1 张画面帧 + 术语表发给多模态大模型，
+    返回 {"orig", "tr", "reason"}。"""
     from ..sources.asr_api import _encode
     from .client import LLM
 
     purpose, ep = _pick_audio_purpose(cfg)
     if not purpose:
         raise RuntimeError("没有配置支持听音频的模型（请在「设置」里为「听音」或「语音识别」配置 Gemini 等多模态模型）")
-    if not wav or not Path(wav).exists():
+    src_wav = Path(wav) if wav else None
+    voc_cand = Path(vocals_wav) if vocals_wav else (src_wav.with_name("vocals.wav") if src_wav else None)
+    use_vocals = bool(voc_cand and voc_cand.is_file() and voc_cand.stat().st_size > 44)
+    chosen_wav = voc_cand if use_vocals else src_wav
+    if not chosen_wav or not chosen_wav.exists():
         raise RuntimeError("找不到项目音频文件（audio.wav），无法重听")
 
-    op_stage("截取原声与画面…")
+    op_stage("截取人声与画面…" if use_vocals else "截取原声与画面…")
     a = max(0.0, float(cue["start"]) - float(audio_offset) - 3.0)
     b = max(a + 0.5, float(cue["end"]) - float(audio_offset) + 3.0)
     clip_dir = Path(clip_dir)
     clip_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"relisten_{cue['id']}_{round(a * 100)}"
-    audio_path, fmt = _encode(wav, a, b, clip_dir / tag, fallback="wav")
+    tag = f"relisten_{cue['id']}_{round(a * 100)}" + ("_voc" if use_vocals else "")
+    audio_path, fmt = _encode(
+        chosen_wav, a, b, clip_dir / tag, fallback="wav",
+        af="loudnorm=I=-16:TP=-1.5:LRA=11",
+    )
     mid = (float(cue["start"]) + float(cue["end"])) / 2.0
     frame_path = _extract_frame(video, mid, clip_dir / f"{tag}.jpg")
 
     rel = lambda t: fmt_time(max(0.0, float(t) - float(audio_offset) - a))
+    track_note = "（已采用人声分离音轨并增强响度，背景音乐已减弱）" if use_vocals else ""
     lines = [
-        f"这段原声长 {b - a:.1f} 秒；源语言：{src_pack.name}，目标语言：{tgt_pack.name}。",
+        f"这段原声长 {b - a:.1f} 秒{track_note}；源语言：{src_pack.name}，目标语言：{tgt_pack.name}。",
         f"目标句在原声中的大致时段：{rel(cue['start'])} – {rel(cue['end'])}",
         f"当前原文：{cue['orig']['text'].replace(chr(10), ' / ')}",
     ]

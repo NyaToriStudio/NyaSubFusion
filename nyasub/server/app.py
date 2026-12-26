@@ -2612,6 +2612,8 @@ def create_app(token: str | None = None) -> FastAPI:
         terms = (gl_file or tr_stage.get("glossary") or {}).get("terms", [])
         audio_rel = (run.results.get("audio") or {}).get("wav")
         wav_path = (run.proj / audio_rel) if audio_rel else (run.proj / "media" / "audio.wav")
+        vocals_cand = run.proj.media("vocals.wav")
+        vocals_wav = vocals_cand if vocals_cand.exists() else None
         audio_offset = float((run.results.get("probe") or {}).get("audio_offset") or 0.0)
         try:
             got = relisten_one(
@@ -2619,6 +2621,7 @@ def create_app(token: str | None = None) -> FastAPI:
                 wav_path, run.proj.video, run.proj / "media" / "relisten",
                 lang.get(run.src), lang.get(tgt), terms=terms,
                 instruction=body.get("instruction", ""), audio_offset=audio_offset,
+                vocals_wav=vocals_wav,
             )
         except RuntimeError as e:
             raise HTTPException(400, str(e))

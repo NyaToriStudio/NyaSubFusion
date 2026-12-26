@@ -66,11 +66,12 @@ DEFS = {
     "ocr_refine": StageDef(["ocr"], ["ocr.refine", "llm.vision_model", "llm.model"], version=5),  # v5：移动的字框里不算已经移出画面的块（框不再撑到画面边上）；模型的框扁得装不下那几个字（只框了「回せ回せ回せ」下面一条）时用本地的框；模型读出的字大半落在排除区（外扩一圈）里也排除、特写里把排除区涂黑（台标「新日本風土記 私の居場所」读偏了一点、或被截进大框的特写，混进了别的框）；v3：按整帧画面让模型自己读，再和本地对上；v4：也看本地找到位置但认不出字的地方（本地截图方式见 llm/refine_crop）
     # v2：截图里字没出全（渐入动画）时换一帧重新截图复核，不再把画面字截成半句
     "align": StageDef(["subs", "asr"], ["fusion.auto_sync"], version=3),  # v3：有逐字时间的语音段收到第一个 / 最后一个字上（段从块开头算起、拉长十几秒）；v2：语音段先修时间（asr.repair）
-    "fuse": StageDef(["align", "ocr_refine", "asr"], ["fusion"], version=7),  # v7：只有音乐记号的广播字幕（♬〜）只过滤广播字幕自身，不再屏蔽同时间段的 ASR（背景歌词或漏打对话正常放行）；v6：复核没作证 / 没复核过、本地也没把握、语音对不上的画面字不要；人名条和字幕连成一框的拆开；逐字出现的字幕前半截并进完整的那条；本地只认出乱码、模型读成旁边那条的按重复去掉；和招牌连成一框的两行字幕左对齐时，不居中的那行也救回来；底部居中的一整句采访字幕比语音短时照旧用字幕（v5 把它当成摘出的几个字丢了，换成听错的语音）；同一行字幕被识别切成前后两条的合成一条；v5：画面字只是语音里摘出的几个字（旁白“日本の伝統工芸をはじめ…”时的「伝統工芸」）时，整句语音单独成条，那几个字按重复去掉；没有广播字幕、和同时的画面字一个词都对不上的语音（标题卡下的“ぜひご覧ください”）单独成条，不再附为参考；v4：画面字只对上同时字幕的一小段（字幕“仮設。”、画面字“おれ仮設におった”）不再当重复丢掉；从背景框里救回的字幕行时间让开同一位置的另一条；v3：只有音乐记号的字幕（♬〜）不要；v2：标记“同时段字幕在说别的话”的画面字
+    "fuse": StageDef(["align", "ocr_refine", "asr"], ["fusion"], version=8),  # v8：字幕/画面字统一向 ASR 对齐说话人与语音段归属，零歧义 dup_of、词级安全吸附、真实覆盖率判定与互补语音语序参考；v7：只有音乐记号的广播字幕（♬〜）只过滤广播字幕自身，不再屏蔽同时间段的 ASR（背景歌词或漏打对话正常放行）；v6：复核没作证 / 没复核过、本地也没把握、语音对不上的画面字不要；人名条和字幕连成一框的拆开；逐字出现的字幕前半截并进完整的那条；本地只认出乱码、模型读成旁边那条的按重复去掉；和招牌连成一框的两行字幕左对齐时，不居中的那行也救回来；底部居中的一整句采访字幕比语音短时照旧用字幕（v5 把它当成摘出的几个字丢了，换成听错的语音）；同一行字幕被识别切成前后两条的合成一条；v5：画面字只是语音里摘出的几个字（旁白“日本の伝統工芸をはじめ…”时的「伝統工芸」）时，整句语音单独成条，那几个字按重复去掉；没有广播字幕、和同时的画面字一个词都对不上的语音（标题卡下的“ぜひご覧ください”）单独成条，不再附为参考；v4：画面字只对上同时字幕的一小段（字幕“仮設。”、画面字“おれ仮設におった”）不再当重复丢掉；从背景框里救回的字幕行时间让开同一位置的另一条；v3：只有音乐记号的字幕（♬〜）不要；v2：标记“同时段字幕在说别的话”的画面字
     # 整理：几路来源合并成一条条字幕（多来源合并、纠错字、分类、丢杂字），只出原文（以前是“翻译”的一部分，翻译 v5 时拆出来）
     # v2：不再顺带翻译（要看译文才能定的合并、分屏放到翻译那一步）；v3：同样的话前后说了两遍（时间错开）各成一条
     "organize": StageDef(["fuse"], ["project.targets", "project.context", "project.synopsis", "llm.model", "llm.temperature",
-                                    "llm.chunk_seconds", "llm.chunk_max_items"], version=6),
+                                    "llm.chunk_seconds", "llm.chunk_max_items"], version=7),
+    # v7：整理阶段显示多轨说话人与原声语序参考，并在启用参考画面时附 3×3 缩略画面拼图辅助判断场景与类型；
     # v6：纯语音为主（无官方自带字幕 subs）时允许整理阶段按影视字幕阅读节奏对同一人连贯碎段做保守语义合屏；
     # v5：非纯 ASR 模式下也明确允许保留有意义的独白或背景歌词（标为 song）；v4：大模型整行漏抄了的字幕补回原文（「水鳥が快適に生息できる環境が／守られていると」只抄了第一行）
     "translate": StageDef(["organize"], ["project.targets", "project.context", "project.synopsis", "llm.model", "llm.temperature",
@@ -133,6 +134,11 @@ class Run:
         self.written = []       # 本次输出的字幕：[(方案, 文件名)]
         self._video_profiles = None  # 这次输出视频指定的方案（None = 按配置）
         self.config_files = list(config_files)
+        self._no_vision_eps = set()  # 本次运行中已确认不支持图片输入的接口 (kind, base_url, model)
+
+    def _ep_key(self, purpose):
+        ep = self.cfg.endpoint(purpose)
+        return (ep.get("kind", "openai"), ep.get("base_url") or "", ep.get("model") or "")
 
     # ---------- 指纹 ----------
     def _fp_path(self, name):
@@ -314,6 +320,7 @@ class Run:
             return {"src": self.src, "mode": mode, "series": self._series_terms_digest(), "jobs": jobs,
                     "model": oep["model"] if mode == "api" else None,
                     **({"kind": okind} if okind != "openai" else {}),
+                    **({} if self._use_frames(mode) or mode != "api" else {"frames": False}),
                     **({"effort": oe} if oe else {}),
                     **({"lang_options": digest(self.cfg.render.lang_options)} if mode == "export" else {}),
                     **({"skip_sound_annotations": True} if self.cfg.subs.skip_sound_annotations else {})}
@@ -1302,7 +1309,13 @@ class Run:
         if not items:
             return {"cues": [], "glossary": {"summary": "", "terms": known, "new": 0}}
         if mode == "api":
-            cues, glossary = translate.organize_api(items, self.cfg, self.proj / "llm_cache", self.src, known)
+            use_grids = self._use_frames(mode) and self._ep_key("organize") not in self._no_vision_eps
+            cues, glossary = translate.organize_api(
+                items, self.cfg, self.proj / "llm_cache", self.src, known,
+                video=self.proj.video if use_grids else None,
+                grid_dir=self.proj.media("organize_grids") if use_grids else None,
+                on_vision_unsupported=lambda: self._no_vision_eps.add(self._ep_key("organize")),
+            )
         else:
             job_dir = self.proj / "jobs"
             cues, missing, glossary = jobs.import_jobs(job_dir, self.cfg, self.src, known)
@@ -1348,7 +1361,8 @@ class Run:
                                                vocals_wav=vocals_wav_path)
             locked_tr = {c["id"]: copy.deepcopy(c["tr"][tgt_code]) for c in cues
                          if c.get("song_locked") and tgt_code in (c.get("tr") or {})}
-            frames = self._frames(fused["items"]) if self._use_frames(mode) else None
+            use_frames = self._use_frames(mode) and self._ep_key("translate") not in self._no_vision_eps
+            frames = self._frames(fused["items"]) if use_frames else None
             if self.cfg.llm.listen_audio and not self._use_listen(mode):
                 lep = self.cfg.endpoint("listen")
                 if lep.get("kind", "openai") not in ("openai", "agy"):

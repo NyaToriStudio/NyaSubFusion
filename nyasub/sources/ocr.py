@@ -397,40 +397,41 @@ class Track:
         return math.hypot(prev_v[0], prev_v[1]) < 0.8 * ph
 
     def _watch_change(self, prev_v=(0.0, 0.0)):
-        txt = norm(self.obs[-1][0])
+        cur_raw = self.obs[-1][0]
+        txt = norm(cur_raw)
         if self.chg is None:
             if len(self.obs) >= 2:
-                prev_raw, cur_raw = self.obs[-2][0], self.obs[-1][0]
+                prev_raw = self.obs[-2][0]
                 prev = norm(prev_raw)
                 pr, cr = self.rects[-2], self.rects[-1]
                 # 前面多出了字（「寒いです」→「めちゃめちゃ寒いです」）：原来那句已经稳定显示了一阵才算换了一句，
                 # 只认了一两帧的多半是开头几个字没认出来
                 if _other_line(prev, txt) or (_grew_in_front(prev, txt) and self._held(len(self.obs) - 2) >= CHANGE_SECONDS):
                     self.chg, self.p_snap, self.p_snaps, self.chg_exact = len(self.obs) - 1, None, [], False
-                elif (prev and txt and prev != txt and prev not in txt and txt not in prev
-                      and self.obs[-1][1] >= SHORT_SCORE and self._held_exact(len(self.obs) - 2) >= CHANGE_SECONDS):
-                    # 只差 1 个字、但原字已稳定显示且新字连续高置信出现（如「7月15日」→「7月16日」、「午前」→「午後」）：也按换句观察
-                    self.chg, self.p_snap, self.p_snaps, self.chg_exact = len(self.obs) - 1, None, [], True
-                elif (prev and txt and prev != txt and self.obs[-1][1] >= SHORT_SCORE
-                      and self._held_exact(len(self.obs) - 2) >= CHANGE_SECONDS and self._is_static_step(pr, cr, prev_v)):
-                    ph = (pr[2] - pr[0]) if self.vertical else (pr[3] - pr[1])
-                    # 1) 静态居中换句扩长（「いやだ」→「いやだって？」）：起始边沿逆阅读方向明显回退，区别于左边缘锚定的逐字渐显
-                    back_shift = (cr[1] < pr[1] - 0.4 * ph) if self.vertical else (cr[0] < pr[0] - 0.4 * ph)
-                    if len(txt) > len(prev) and txt.startswith(prev) and back_shift:
-                        self.chg, self.p_snap, self.p_snaps, self.chg_exact = len(self.obs) - 1, None, [], True
-                    # 2) 静态换句变短（「それは大砲だよ」→「大砲？」）：渐显只增不减；排除单侧原地遮挡残缺
-                    elif len(prev) - len(txt) >= 2 and txt in prev:
-                        mid_sub = not prev.startswith(txt) and not prev.endswith(txt)
-                        punct_chg = _end_punct(prev_raw) != _end_punct(cur_raw)
-                        both_in = ((cr[1] > pr[1] + 0.3 * ph and cr[3] < pr[3] - 0.3 * ph) if self.vertical
-                                   else (cr[0] > pr[0] + 0.3 * ph and cr[2] < pr[2] - 0.3 * ph))
-                        if mid_sub or punct_chg or both_in:
+                else:
+                    # 静态轨道上原句已稳定显示 ≥ CHANGE_SECONDS 后出现高置信的文字或句末标点变化（如「大丈夫か？」→「大丈夫」、
+                    # 「本当？」→「本当」、「7月15日」→「7月16日」）：忠实按换句观察；仅豁免左边缘锚定的正向逐字渐显
+                    # （新句以原句为前缀变长、起始边沿未逆向回退且句末标点未变，如「追憶の」→「追憶のアジサイ」）。
+                    punct_chg = _end_punct(prev_raw) != _end_punct(cur_raw)
+                    if (prev and txt and (prev != txt or punct_chg)
+                            and self.obs[-1][1] >= SHORT_SCORE
+                            and self._held_exact(len(self.obs) - 2) >= CHANGE_SECONDS
+                            and self._is_static_step(pr, cr, prev_v)):
+                        ph = (pr[2] - pr[0]) if self.vertical else (pr[3] - pr[1])
+                        back_shift = (cr[1] < pr[1] - 0.4 * ph) if self.vertical else (cr[0] < pr[0] - 0.4 * ph)
+                        is_typewriter_growth = (
+                            len(txt) > len(prev) and txt.startswith(prev) and not back_shift and not punct_chg
+                        )
+                        if not is_typewriter_growth:
                             self.chg, self.p_snap, self.p_snaps, self.chg_exact = len(self.obs) - 1, None, [], True
             return
         if self.chg_exact:
-            if txt == norm(self.obs[self.chg][0]) and self.obs[-1][1] >= SHORT_SCORE:
+            chg_raw = self.obs[self.chg][0]
+            pre_raw = self.obs[self.chg - 1][0]
+            if (txt == norm(chg_raw) and _end_punct(cur_raw) == _end_punct(chg_raw)
+                    and self.obs[-1][1] >= SHORT_SCORE):
                 return
-            if txt == norm(self.obs[self.chg - 1][0]):
+            if txt == norm(pre_raw) and _end_punct(cur_raw) == _end_punct(pre_raw):
                 if self.p_snap and self.p_snap[1] > self.snap_len:
                     self.snapshot, self.snap_len, self.snap_rect, self.snap_t = self.p_snap
                 self.snaps.extend(self.p_snaps)
@@ -455,9 +456,9 @@ class Track:
         return self.times[i] - self.times[j]
 
     def _held_exact(self, i):
-        """第 i 次认出的那句（完全一致才算）已经连着显示了多久。"""
-        a, j = norm(self.obs[i][0]), i
-        while j > 0 and norm(self.obs[j - 1][0]) == a:
+        """第 i 次认出的那句（规范化文字与句末语气标点均一致才算）已经连着显示了多久。"""
+        a, ap, j = norm(self.obs[i][0]), _end_punct(self.obs[i][0]), i
+        while j > 0 and norm(self.obs[j - 1][0]) == a and _end_punct(self.obs[j - 1][0]) == ap:
             j -= 1
         return self.times[i] - self.times[j]
 
@@ -683,10 +684,11 @@ def _rejoin(tracks):
         p = tr.parent
         while p is not None and id(p) not in kept:  # 父轨迹自己也可能已经并进了更早的那条
             p = p.parent
-        # 拆出来以后原来那条又接着认出了原来的字（夹在中间的一段认错了）：也并回去；精确一字切换拆出来的只有文字一样或时间回退才并
+        # 拆出来以后原来那条又接着认出了原来的字（夹在中间的一段认错了）：也并回去；精确切换拆出来的只有文字与句末标点均一致或时间回退才并
         if p is not None:
-            same = (norm(p.best_text()) == norm(tr.best_text())) if tr.exact_split else (
-                not _changed(norm(p.best_text()), norm(tr.best_text())))
+            pt, ct = p.best_text(), tr.best_text()
+            same = (norm(pt) == norm(ct) and _end_punct(pt) == _end_punct(ct)) if tr.exact_split else (
+                not _changed(norm(pt), norm(ct)))
             if p.last > tr.last or same:
                 p.absorb(tr)
                 continue

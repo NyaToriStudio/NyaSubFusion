@@ -214,6 +214,24 @@ def test_sustained_single_char_replacement_splits_but_flicker_does_not():
     assert len(ocr._rejoin(active)) == 1
 
 
+def test_faithful_static_split_short_qa_and_punct_only():
+    """静态轨迹一字变短（「大丈夫か？」→「大丈夫」）或仅句末语气标点切换（「本当？」→「本当」）忠实拆分，且不误并回。"""
+    # 1) #314/#315 问句后紧接同位单字变短应答
+    qa = _lines_run(["大丈夫か？"] * 10 + ["大丈夫"] * 10, fps=10, need=5)
+    assert [t.best_text() for t in qa] == ["大丈夫か？", "大丈夫"]
+    assert round(qa[0].last, 2) == 0.9 and round(qa[1].first, 2) == 1.0
+
+    # 2) 仅句末问号/感叹号切换（「本当？」→「本当」），_rejoin 不会误并回一条
+    pq = _lines_run(["本当？"] * 10 + ["本当"] * 10, fps=10, need=5)
+    assert [t.best_text() for t in pq] == ["本当？", "本当"]
+
+    # 3) 仅闪现 1~2 帧标点抖动不拆
+    assert len(_lines_run(["本当？"] * 10 + ["本当"] * 2 + ["本当？"] * 8, fps=10, need=5)) == 1
+
+    # 4) 左边缘锚定正向逐字渐显（「大丈夫」停顿后扩成「大丈夫ですよ」）仍豁免不拆
+    assert len(_lines_run(["大丈夫"] * 10 + ["大丈夫ですよ"] * 10, fps=10, need=5)) == 1
+
+
 def test_moving_text_box_leaves_out_pieces_already_off_screen():
     """镜头扫过酒单：截图那一刻已经移出画面的块被夹在画面边上（[0, 1, 0, 1]），框不能因此撑到画面底下；字照旧留着。"""
     e = {"moving": True, "vertical": False, "text": "①七贤\n⑨神開", "rect": [0.0, 0.12, 0.98, 1.0],
