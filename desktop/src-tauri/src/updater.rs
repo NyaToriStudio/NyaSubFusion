@@ -1,8 +1,9 @@
 //! GitHub Releases 检查更新与下载校验引擎（Windows / macOS）。
 //!
 //! - 检查更新：查询 GitHub Releases（支持 stable 正式版 / beta 测试版双通道；未显式设置时，
-//!   预发布版本默认 beta 通道，正式版本默认 stable 通道）。stable 通道在 GitHub API 限流时
-//!   自动回退到 Release 页面重定向 + SHA256SUMS。
+//!   预发布版本默认 beta 通道，正式版本默认 stable 通道）。当 GitHub REST API 匿名限流
+//!   （HTTP 403）或不可达时，stable 自动回退到 Release 页面重定向，beta 自动回退到
+//!   `releases.atom` 订阅源，并结合 `SHA256SUMS` 完成下载与校验。
 //! - 下载校验：先拉取 `SHA256SUMS`，流式下载当前平台安装包并实时推送下载进度，
 //!   同时支持取消；校验文件大小与 SHA-256 一致后才允许进入安装阶段。
 //! - 自动安装：
@@ -319,7 +320,22 @@ async fn successful_get(
         }
         match req.send().await {
             Ok(resp) if resp.status().is_success() => return Ok(resp),
-            Ok(resp) => failures.push(format!("{mode}：GitHub 返回 HTTP {}", resp.status())),
+            Ok(resp) => {
+                let status = resp.status();
+                let rate_limited = github_api
+                    && (status == reqwest::StatusCode::FORBIDDEN
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+                    && resp
+                        .headers()
+                        .get("x-ratelimit-remaining")
+                        .and_then(|v| v.to_str().ok())
+                        == Some("0");
+                if rate_limited {
+                    failures.push(format!("{mode}：GitHub API 匿名限流（HTTP {status}）"));
+                } else {
+                    failures.push(format!("{mode}：GitHub 返回 HTTP {status}"));
+                }
+            }
             Err(e) => failures.push(format!("{mode}：{e}")),
         }
     }
@@ -394,7 +410,11 @@ fn select_latest_beta_release(releases: Vec<GitHubRelease>) -> Result<GitHubRele
         .ok_or_else(|| "没有找到可用的测试版或正式版发布".to_string())
 }
 
-fn release_from_web_url(repo: &str, url: &str) -> Result<GitHubRelease, String> {
+fn release_from_web_url(
+    repo: &str,
+    url: &str,
+    channel: UpdateChannel,
+) -> Result<GitHubRelease, String> {
     let parsed =
         reqwest::Url::parse(url).map_err(|e| format!("发布页跳转地址无效：{e}"))?;
     if parsed.scheme() != "https" || parsed.host_str() != Some("github.com") {
@@ -415,17 +435,139 @@ fn release_from_web_url(repo: &str, url: &str) -> Result<GitHubRelease, String> 
         return Err("发布页地址格式不符合预期".into());
     }
     let tag_name = segs[4].to_string();
+    let is_pre = tag_name
+        .trim()
+        .strip_prefix('v')
+        .and_then(|raw| Version::parse(raw).ok())
+        .map(|v| !v.pre.is_empty())
+        .unwrap_or(false);
     let rel = GitHubRelease {
         tag_name,
         body: None,
         published_at: None,
         html_url: url.to_string(),
         draft: false,
-        prerelease: false,
+        prerelease: is_pre,
         assets: Vec::new(),
     };
-    release_version(&rel, UpdateChannel::Stable)?;
+    release_version(&rel, channel)?;
     Ok(rel)
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn extract_xml_tag<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
+    let open_prefix = format!("<{tag}");
+    let start = block.find(&open_prefix)?;
+    let after_prefix = &block[start + open_prefix.len()..];
+    // 确认标签名边界（后面必须是 '>' 或空白）
+    let first = after_prefix.chars().next()?;
+    if first != '>' && !first.is_ascii_whitespace() {
+        return None;
+    }
+    let gt = after_prefix.find('>')?;
+    let body = &after_prefix[gt + 1..];
+    let close = format!("</{tag}>");
+    let end = body.find(&close)?;
+    Some(&body[..end])
+}
+
+fn extract_atom_link_href(entry: &str) -> Option<String> {
+    let mut rest = entry;
+    while let Some(pos) = rest.find("<link") {
+        let after = &rest[pos + 5..];
+        let Some(end) = after.find('>') else {
+            break;
+        };
+        let tag = &after[..end];
+        if let Some(hpos) = tag.find("href=\"") {
+            let val = &tag[hpos + 6..];
+            if let Some(qend) = val.find('"') {
+                let href = xml_unescape(&val[..qend]);
+                if href.contains("/releases/tag/") {
+                    return Some(href);
+                }
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    None
+}
+
+fn html_notes_to_text(raw_content: &str) -> String {
+    let html = xml_unescape(raw_content);
+    let mut out = String::with_capacity(html.len());
+    let mut chars = html.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<' {
+            let mut tag = String::new();
+            for tc in chars.by_ref() {
+                if tc == '>' {
+                    break;
+                }
+                tag.push(tc);
+            }
+            let lower = tag.trim().to_ascii_lowercase();
+            if lower == "li" || lower.starts_with("li ") {
+                if !out.ends_with('\n') && !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str("- ");
+            } else if lower == "br"
+                || lower.starts_with("br ")
+                || lower == "br/"
+                || lower == "/p"
+                || lower == "/li"
+                || lower == "/div"
+                || lower.starts_with("/h")
+            {
+                if !out.ends_with('\n') && !out.is_empty() {
+                    out.push('\n');
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    let decoded = xml_unescape(&out);
+    decoded
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn releases_from_atom_feed(repo: &str, xml: &str) -> Vec<GitHubRelease> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<entry>") {
+        let after = &rest[start + 7..];
+        let Some(end) = after.find("</entry>") else {
+            break;
+        };
+        let entry = &after[..end];
+        if let Some(href) = extract_atom_link_href(entry) {
+            if let Ok(mut rel) = release_from_web_url(repo, &href, UpdateChannel::Beta) {
+                rel.published_at = extract_xml_tag(entry, "updated")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                rel.body = extract_xml_tag(entry, "content")
+                    .map(html_notes_to_text)
+                    .filter(|s| !s.is_empty());
+                out.push(rel);
+            }
+        }
+        rest = &after[end + 8..];
+    }
+    out
 }
 
 async fn fetch_release_assets_from_checksums(
@@ -504,7 +646,8 @@ async fn fetch_latest_release(
                     )
                     .await
                     .map_err(|web_err| format!("{api_err}；回退发布页也失败：{web_err}"))?;
-                    let mut rel = release_from_web_url(repo, resp.url().as_str())?;
+                    let mut rel =
+                        release_from_web_url(repo, resp.url().as_str(), UpdateChannel::Stable)?;
                     if need_assets {
                         rel.assets =
                             fetch_release_assets_from_checksums(repo, &rel.tag_name).await?;
@@ -515,18 +658,45 @@ async fn fetch_latest_release(
         }
         UpdateChannel::Beta => {
             let api_url = format!("{base}/repos/{repo}/releases?per_page=30");
-            let resp = successful_get(
+            match successful_get(
                 &api_url,
                 GITHUB_API_ACCEPT,
                 "查询测试版与正式版列表",
                 true,
                 Duration::from_secs(15),
             )
-            .await?;
-            let bytes = read_limited_bytes(resp, MAX_METADATA_BYTES, "版本列表").await?;
-            let list: Vec<GitHubRelease> = serde_json::from_slice(&bytes)
-                .map_err(|e| format!("解析 GitHub 发布列表失败：{e}"))?;
-            select_latest_beta_release(list)
+            .await
+            {
+                Ok(resp) => {
+                    let bytes = read_limited_bytes(resp, MAX_METADATA_BYTES, "版本列表").await?;
+                    let list: Vec<GitHubRelease> = serde_json::from_slice(&bytes)
+                        .map_err(|e| format!("解析 GitHub 发布列表失败：{e}"))?;
+                    select_latest_beta_release(list)
+                }
+                Err(api_err) => {
+                    // GitHub REST API 匿名限流（HTTP 403）或不可达时，自动回退到免限流的 releases.atom 订阅源
+                    let atom_url = format!("https://github.com/{repo}/releases.atom");
+                    let resp = successful_get(
+                        &atom_url,
+                        "application/atom+xml, application/xml, text/xml",
+                        "访问 GitHub 发布订阅源",
+                        false,
+                        Duration::from_secs(15),
+                    )
+                    .await
+                    .map_err(|atom_err| format!("{api_err}；回退发布订阅源也失败：{atom_err}"))?;
+                    let bytes = read_limited_bytes(resp, MAX_METADATA_BYTES, "发布订阅源").await?;
+                    let xml = std::str::from_utf8(&bytes)
+                        .map_err(|_| "GitHub 发布订阅源不是有效的 UTF-8 文本")?;
+                    let list = releases_from_atom_feed(repo, xml);
+                    let mut rel = select_latest_beta_release(list)?;
+                    if need_assets {
+                        rel.assets =
+                            fetch_release_assets_from_checksums(repo, &rel.tag_name).await?;
+                    }
+                    Ok(rel)
+                }
+            }
         }
     }
 }
@@ -1095,6 +1265,37 @@ mod tests {
         ];
         let picked = select_latest_beta_release(list).unwrap();
         assert_eq!(picked.tag_name, "v0.10.1-beta.10");
+    }
+
+    #[test]
+    fn atom_feed_fallback_parses_beta_and_ignores_untrusted_or_non_semver() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <updated>2026-12-26T19:15:13Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/NyaToriStudio/NyaSubFusion/releases/tag/v0.10.1-beta.10"/>
+    <title>NyaSubFusion v0.10.1-beta.10</title>
+    <content type="html">&lt;p&gt;更新内容&lt;/p&gt;&lt;ul&gt;&lt;li&gt;修复 &amp;amp; 优化&lt;/li&gt;&lt;/ul&gt;</content>
+  </entry>
+  <entry>
+    <updated>2026-12-23T15:25:27Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/NyaToriStudio/NyaSubFusion/releases/tag/v0.10.1-beta.9"/>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://evil.example.com/NyaToriStudio/NyaSubFusion/releases/tag/v9.9.9"/>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/NyaToriStudio/NyaSubFusion/releases/tag/models-v1"/>
+  </entry>
+</feed>"#;
+        let list = releases_from_atom_feed("NyaToriStudio/NyaSubFusion", xml);
+        assert_eq!(list.len(), 2);
+        let picked = select_latest_beta_release(list).unwrap();
+        assert_eq!(picked.tag_name, "v0.10.1-beta.10");
+        assert!(picked.prerelease);
+        assert_eq!(picked.published_at.as_deref(), Some("2026-12-26T19:15:13Z"));
+        let notes = picked.body.unwrap_or_default();
+        assert!(notes.contains("更新内容") && notes.contains("- 修复 & 优化"));
     }
 
     #[test]
