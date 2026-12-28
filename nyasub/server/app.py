@@ -2220,7 +2220,7 @@ def create_app(token: str | None = None) -> FastAPI:
     def _source_for_llm(src, typ):
         """给大模型看的来源条目（带时间）。"""
         if src["src"] == "ocr":
-            return dict(src["event"], src="info" if typ in ("info", "name", "title") else "telop")
+            return dict(src["event"], src="ocr")
         return {k: src[k] for k in ("id", "src", "start", "end", "text")}
 
     def _translate_one(run, cues, cue, hint, sources, edited=False):

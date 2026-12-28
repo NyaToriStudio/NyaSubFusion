@@ -1229,7 +1229,7 @@ def _inline_color(hex_rgb):
     return f"\\c&H{h[4:6]}{h[2:4]}{h[0:2]}&".upper() if len(h) == 6 else ""
 
 
-MERGED_COLORS = {"subs": "#FFFFFF", "telop": "#C8F0FF", "info": "#FFE680", "asr": "#B4B4B4"}
+MERGED_COLORS = {"subs": "#FFFFFF", "ocr": "#C8F0FF", "telop": "#C8F0FF", "info": "#FFE680", "asr": "#B4B4B4"}
 
 
 def write_merged(path, cues, styles: dict, aspect, hardsub_boxes, fallback="main"):

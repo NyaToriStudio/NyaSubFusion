@@ -132,7 +132,7 @@ def _bar_spots(cue, items):
 def card_bars(cue, items):
     """落在同一条字幕 / 台词画面字中间的“｜”是第几个分界（从 1 起）：大模型把里面的换行也当成了分屏。
     一条字幕原来就是一屏，这种分界该合回去；语音一段可能很长，不算。"""
-    return [k for k, ((a, _), (b, _)) in _bar_spots(cue, items).items() if a is b and b["src"] in ("subs", "telop")]
+    return [k for k, ((a, _), (b, _)) in _bar_spots(cue, items).items() if a is b and b["src"] in ("subs", "ocr", "telop")]
 
 
 def voice_change(cue, items, k):

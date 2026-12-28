@@ -170,8 +170,8 @@ def test_item8_fuse_persistent_promo_is_info_and_name_card_not_duped():
     ]
     res = fuse_mod.fuse(subs, ocr, asr, cfg.fusion.model_dump(), ja, 3550)
     by_id = {it["id"]: it for it in res["items"]}
-    assert "o_name" in by_id and by_id["o_name"]["src"] == "info"
-    assert "o_promo" in by_id and by_id["o_promo"]["src"] == "info"
+    assert "o_name" in by_id and by_id["o_name"]["src"] == "ocr" and "speaker" not in by_id["o_name"]
+    assert "o_promo" in by_id and by_id["o_promo"]["src"] == "ocr" and "speaker" not in by_id["o_promo"]
     assert "a98" in by_id and "a99" in by_id  # 即使旁白念到一次节目名，整段 21s 旁白 ASR 也不会被常驻角标吞掉
 
 

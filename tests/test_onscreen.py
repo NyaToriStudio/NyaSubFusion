@@ -772,7 +772,7 @@ def test_caption_line_merged_with_scene_text_is_kept():
     out = fuse([], [box, sign], asr, FUSION, lang.get("ja"), 3600)
     items = {it["id"]: it for it in out["items"]}
     o = items["o84"]
-    assert o["src"] == "telop" and o["text"] == "この“赤がえる”撮りたいの私" and o["rect"] == [0.268, 0.9, 0.7289, 0.9833]
+    assert o["src"] == "ocr" and o["text"] == "この“赤がえる”撮りたいの私" and o["rect"] == [0.268, 0.9, 0.7289, 0.9833]
     assert 129.7 <= o["start"] <= 130.1 and o["end"] <= 132.8
     assert "a3-3" not in items and "o85" not in items and sign["dropped"] == "scene"
     assert box["caption"]["from"].startswith("岳南電車") and out["stats"]["ocr_caption"] == 1
@@ -787,9 +787,9 @@ def test_caption_line_from_scene_box_waits_for_other_caption():
     asr = [{"id": "a1", "start": 2413.3, "end": 2441.0,
             "text": "自分の性別がわからないとか、決めたくないとか、決めつけられたくないっていう人が"}]
     out = fuse([], [box, first], asr, FUSION, lang.get("ja"), 3600)
-    items = sorted(out["items"], key=lambda it: it["start"])
-    assert [it["id"] for it in items[:2]] == ["o645", "o644"]
-    assert items[1]["start"] == 2429.4 and items[1]["text"] == "決めたくないとか"
+    ocr_out = sorted([it for it in out["items"] if it["src"] == "ocr"], key=lambda it: it["start"])
+    assert [it["id"] for it in ocr_out] == ["o645", "o644"]
+    assert ocr_out[1]["start"] == 2429.4 and ocr_out[1]["text"] == "決めたくないとか"
 
 
 def test_info_translation_beside_box_when_above_and_below_blocked():

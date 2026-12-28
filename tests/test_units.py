@@ -90,7 +90,7 @@ def test_fuse_rules():
     ]
     out = fuse(subs, ocr, asr, FUSION, ja, 30)
     kinds = {it["id"]: it["src"] for it in out["items"]}
-    assert kinds == {"c1": "subs", "o2": "telop", "o3": "info", "a1": "asr"}
+    assert kinds == {"c1": "subs", "o2": "ocr", "o3": "ocr", "a1": "asr"}
     assert ocr[0]["dup_of"] == ["c1"]
     c1 = next(it for it in out["items"] if it["id"] == "c1")
     assert "全然" in c1["asr_hint"]
@@ -117,7 +117,7 @@ def test_fuse_dup_needs_most_of_the_text():
     title = _ocr("o2134", 3146.9, 3151.7, "追憶のアジサイ", rect=(0.5, 0.763, 0.891, 0.867), zone="bottom")
     out2 = fuse(sub_nar, [title], [], FUSION, ja, 3600)
     assert not title.get("dup_of")
-    assert [(it["id"], it["src"]) for it in out2["items"] if it["id"] == "o2134"] == [("o2134", "info")]
+    assert [(it["id"], it["src"]) for it in out2["items"] if it["id"] == "o2134"] == [("o2134", "ocr")]
 
     # A 说一句（底部居中画面字）后 B 紧接着复述 / 反问（广播字幕），尾韵重叠但起止错开：不硬去重，交给 organize
     subs_echo = [
@@ -200,7 +200,7 @@ def test_fuse_splits_name_super_from_caption_and_joins_typed_out_head():
     out = fuse([], [head, e, talk], [], FUSION, ja, 4000)
     kept = {it["id"]: it for it in out["items"]}
     assert kept["o1141"]["text"] == "どこでもな母ちゃんの仕事だったもんな" and kept["o1141"]["start"] == 3176.5
-    assert kept["o1141n"]["text"] == "「ふすべ漬け」づくりの名人\n吉田和子さん" and kept["o1141n"]["src"] == "info"
+    assert kept["o1141n"]["text"] == "「ふすべ漬け」づくりの名人\n吉田和子さん" and kept["o1141n"]["src"] == "ocr"
     assert "o1138" not in kept and head["dup_of"] == ["o1141"]
     assert kept["o768"]["text"] == "変わんないですね\n調子どうですか？" and "o768n" not in kept
 

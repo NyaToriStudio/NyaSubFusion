@@ -252,7 +252,7 @@ def test_real_asr_ocr(sample, api_config, fake):
     assert run(sample, "--config", api_config, "--until", "fuse") == 0
     fused = json.loads((sample.with_name("sample.nyasub") / "stages" / "fuse.json").read_text(encoding="utf-8"))
     s = fused["stats"]
-    assert s["subs"] == 4 and s["telop"] >= 2 and s["asr_uncovered"] >= 1
+    assert s["subs"] == 4 and s["ocr_kept"] >= 2 and s["asr_uncovered"] >= 1
 
 
 def test_saving_new_terms_does_not_retrigger_translation(sample, api_config, fake, isolated_home):

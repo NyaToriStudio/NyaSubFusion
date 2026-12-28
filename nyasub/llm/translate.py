@@ -14,7 +14,7 @@ from ..env import Cancelled, log, progress
 from ..textutil import covered, fmt_time, full_sim, norm, sim, ws_norm
 from . import prompts
 
-SPEECH, SCREEN = ("subs", "asr"), ("telop", "info")
+SPEECH, SCREEN = ("subs", "asr"), ("ocr", "telop", "info")
 _BRACKET_NOTE = re.compile(r"（[^（）]*）|\([^()]*\)|［[^［］]*］|\[[^\[\]]*\]|【[^【】]*】")
 
 
@@ -103,7 +103,7 @@ def make_cue(srcs, orig, tr, tgt, typ, src_lang, fallback=False):
         tr = lang.get(tgt).normalize_orthography(tr)
     cue = {"start": min(s["start"] for s in ts), "end": max(s["end"] for s in ts),
            "type": typ or "dialogue", "sources": [s["id"] for s in srcs],
-           "onscreen": any(s["src"] in ("telop", "info") for s in srcs),
+           "onscreen": any(s["src"] in SCREEN for s in srcs),
            "orig": {"lang": src_lang, "text": orig}, "tr": {tgt: {"text": tr}} if tr else {}}
     if cue["type"] in ("info", "name", "title"):
         geo = info_geometry(srcs)
@@ -114,7 +114,7 @@ def make_cue(srcs, orig, tr, tgt, typ, src_lang, fallback=False):
     flags = []
     if all(s["src"] == "asr" for s in srcs):
         flags.append("asr_only")
-    if any(s.get("ocr_score", 1) < 0.85 for s in srcs if s["src"] in ("telop", "info")):
+    if any(s.get("ocr_score", 1) < 0.85 for s in srcs if s["src"] in SCREEN):
         flags.append("ocr_low_conf")
     if any(s.get("asr_hint") for s in srcs):
         flags.append("conflict")
@@ -163,7 +163,7 @@ def info_geometry(srcs):
         rest = [s for s in rest if s not in add]
     return {"rect": [min(s["rect"][0] for s in group), min(s["rect"][1] for s in group),
                      max(s["rect"][2] for s in group), max(s["rect"][3] for s in group)],
-            "start": min(s["start"] for s in group), "end": max(s["end"] for s in group)}
+            "start": min(s.get("visual_start", s["start"]) for s in group), "end": max(s["end"] for s in group)}
 
 
 def shown(cues):
@@ -361,9 +361,12 @@ def split_labels(srcs, kind):
 
 
 def fallback(chunk, missing, tgt, src_lang):
-    """模型漏掉的条目：字幕和画面台词保留原文（不译），其余丢弃。"""
+    """模型漏掉的条目：字幕和底部台词画面字保留原文（不译），其余丢弃。"""
+    from ..fusion.fuse import _bottom_center
+
     return [make_cue([it], it["text"], "", tgt, "dialogue", src_lang, fallback=True)
-            for it in chunk if it["id"] in missing and it["src"] in ("subs", "telop")]
+            for it in chunk if it["id"] in missing
+            and (it["src"] in ("subs", "telop") or (it["src"] == "ocr" and it.get("rect") and _bottom_center(it)))]
 
 
 def merge_dup_info(cues, keep=()):

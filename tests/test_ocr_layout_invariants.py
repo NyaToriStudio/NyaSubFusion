@@ -278,9 +278,9 @@ def test_large_unspoken_display_title_vs_bloated_single_line_dialogue():
              "rect": [0.1578, 0.8389, 0.8453, 0.9986], "vertical": False, "lines": 1, "zone": "bottom", "score": 0.991}
     fused = fuse(subs, [dict(o342), dict(o1260)], asr, fcfg, ja, duration=3600.0)
     by_id = {it["id"]: it for it in fused["items"]}
-    assert by_id["o342"]["src"] == "info"
-    assert "大字" in prompts.item_line(by_id["o342"])
-    assert by_id["o1260"]["src"] == "telop"
+    assert by_id["o342"]["src"] == "ocr"
+    assert "大字" in prompts.item_line(by_id["o342"]) and "像台词" not in prompts.item_line(by_id["o342"])
+    assert by_id["o1260"]["src"] == "ocr"
     assert "大字" not in prompts.item_line(by_id["o1260"])
 
 

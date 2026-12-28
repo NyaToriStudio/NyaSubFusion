@@ -1,11 +1,11 @@
 """三路融合（规则版，不需要大模型）。
 
 - 字幕 subs：文字最可信。
-- 画面字 telop / info：和字幕重复的去掉；能和语音对上的算台词（telop），否则算说明文字（info）。
-  字幕和画面字同时存在时两者都保留——这正是“半句字幕、半句画面字”的情况。
-- 语音 asr：能被字幕 / 画面字解释的丢掉（只用来校准时间）；没有任何字幕覆盖的单独成条；
-  时间重叠但文字对不上的（多半是听错了），作为“语音参考”附到那条上；画面字只是从这句话里摘的几个字、
-  或者只有画面字而且一个词都对不上的（标题卡下面的另一句话），语音单独成条。
+- 画面字 ocr：和字幕整句重复的去掉；其余统一作为客观画面字保留（不再在规则层硬猜 telop / info，
+  也不再拿画面字的时间占框去屏蔽语音），交由 organize 大模型结合语义、坐标与画面统一判定台词还是说明。
+  字幕和画面字同时存在时两者都保留——这正是“半句字幕、半句画面字”以及“旁白与画面说明牌共存”的情况。
+- 语音 asr：能被字幕解释、或整句字面已被同期画面字完整说出的零歧义重复丢掉（附为参考或校准时间）；
+  其余语音一律放行交给 organize 裁决。
 产出的 items 交给大模型做最终的合并 / 纠错 / 翻译；cues 是不经过大模型的原文合并字幕。
 """
 import re
@@ -684,114 +684,163 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         talk = [c for c in hit if len(spoken(c["text"])) >= 2]
         sub_cov = _coverage([(c["start"], c["end"]) for c in talk], e["start"], e["end"]) if talk else 0.0
         other_talk = sub_cov >= 0.6 and s < asr_th
-        long_line = len(e["text"].replace("\n", "")) >= 6
-        cx = (e["rect"][0] + e["rect"][2]) / 2
-        n_lines = max(1, e.get("lines") or 1)
-        max_chars = max((len(norm(ln)) for ln in (e["text"] or "").split("\n")), default=0) or 1
-        line_h = (e["rect"][3] - e["rect"][1]) / n_lines
-        char_w = (e["rect"][2] - e["rect"][0]) / max_chars
-        # 字高与单字宽同时很大的无人念大字（如章节标题「おいしい城下」y=78%..100%）：是过场/章节说明，不是采访台词
-        large_display = not e.get("vertical") and line_h >= 0.16 and char_w >= 0.062 and s < asr_th
-        # 人名条：语言包的人名条格式，或靠左下的单行
-        name_super = bool(pack.name_super and pack.name_super.search(e["text"])) or (e["lines"] == 1 and cx < 0.35)
+        is_name_card = bool(pack.name_super and pack.name_super.search(e["text"]))
         dur_e = e["end"] - e["start"]
         # 常驻 >= 15s 且字数远少于时长或同期语音量的角标/下期预告牌（如片尾 58s 左下角「世界ふれあい 街歩き」）：
-        # 即便旁白在其中某两秒提到了该节目名（局部 sim >= asr_th），它也是常驻说明牌而非台词硬字幕，绝不能当成 telop 吞掉整段旁白语音
+        # 即便旁白在其中某两秒提到了该节目名，它也是常驻说明牌，不向该句旁白绑定说话人，也不拿来吞掉旁白语音
         persistent_card = (
             not e.get("moving")
             and dur_e >= 15.0
             and (s < asr_th or len(norm(e["text"])) / dur_e < 1.2 or len(norm(a_text)) > 2 * max(1, len(norm(e["text"]))))
         )
-        # 底部居中的基本都是台词（语音识别常漏掉方言，不能只靠它判断）
-        if not persistent_card and (s >= asr_th or (not large_display and (
-                (_bottom_center(e) and not name_super and len(e["text"]) >= 3)
-                or (e["zone"] == "bottom" and long_line and speech_ratio >= 0.3
-                    and e["lines"] <= 3 and not name_super)))):
-            kind = "telop"
-        else:
-            kind = "info"
-        # 有证据才用：复核时两次读法对不上、本地也没把握的（unverified），或者从没复核过、本地也没把握的台词，
+        # 有证据才用：复核时两次读法对不上、本地也没把握的（unverified），或者从没复核过、本地也没把握的画面字，
         # 语音又对不上：没有任何一方作证，多半是背景上的字读成了乱码（海报小字「加熱用のわに」读成「加他用のbに」），不要
-        if s < asr_th and (e.get("unverified") or (kind == "telop" and reviewed and "text_local" not in e
-                                                   and e.get("score", 1.0) < 0.8)):
+        if s < asr_th and (e.get("unverified") or (reviewed and "text_local" not in e and e.get("score", 1.0) < 0.8)):
             e["dropped"] = "unverified"
             continue
-        item = {"id": e["id"], "src": kind, "start": e["start"], "end": e["end"], "text": e["text"],
+        item = {"id": e["id"], "src": "ocr", "start": e["start"], "end": e["end"], "text": e["text"],
                 "zone": e["zone"], "rect": e["rect"], "ocr_score": e["score"]}
         if e.get("crop"):
             item["crop"] = e["crop"]
-        if e_spk and kind == "telop":
+        if persistent_card:
+            item["persistent"] = True
+        best_a_txt = m_asr[0]["text"] if m_asr else ""
+        # 仅当画面字本身是与语音对齐的说话内容（排除常驻角标、人名条、以及非底部居中且未能整句匹配该段语音的词卡）时，
+        # 才继承声纹说话人并做词级起点吸附；同时保留 visual_start 供 organize 判为 info 时还原纯视觉起止时间
+        is_spoken_align = (
+            bool(m_asr) and not persistent_card and not is_name_card
+            and (bc or _share(_content(best_a_txt), [e["text"]]) >= 0.70)
+        )
+        if e_spk and is_spoken_align:
             item["speaker"] = e_spk
         if other_talk:
             item["over_speech"] = True
-        if kind == "telop" and w_start is not None and abs(w_start - e["start"]) <= m["snap_seconds"]:
-            # 词级安全吸附：仅吸附到画面字自身文字在语音里的起点，不把后半句画面字倒挂拉到前半句字幕之前
-            item["start"] = round(min(item["start"], w_start), 3)
+        if is_spoken_align and w_start is not None and abs(w_start - e["start"]) <= m["snap_seconds"]:
+            snapped = round(min(item["start"], w_start), 3)
+            if snapped < item["start"]:
+                item["visual_start"] = item["start"]
+                item["start"] = snapped
         ocr_items.append(item)
 
-    # 2. 语音：按真实内容覆盖率决定保留/丢弃/附参考；互补拼齐的两半附完整语音作语序参考
-    text_items = sub_items + [o for o in ocr_items if o["src"] == "telop"]
+    # 2. 语音：画面字不再按时间占框拦截语音（仅对字面确实说同一句话的采访硬字幕做零歧义去重）；
+    #    广播字幕 subs 保持现有覆盖逻辑，互补拼齐的两半附完整语音作语序参考
     asr_items, n_hint = [], 0
     for a in asr:
-        hit, txt = _concat(text_items, a["start"], a["end"], slack=0.5)
-        # 画面上只是从这句话里摘出来的几个字（旁白“日本の伝統工芸をはじめ、各地の食文化、建築まで”时的「伝統工芸」「建築」），
-        # 同时的画面字合起来也没说到这句话的一半：不算“画面字已经有了”，放行这段语音一起进 organize，否则整句被丢掉 / 附到那两个字上，
-        # 翻译出来只剩“传统工艺”。这里不再在规则层硬删画面字（避免短硬字幕被语音踢掉后、语音又在 organize 里被下一屏硬字幕踢掉而两头落空），
-        # 画面字与语音统一交给 organize 大模型结合上下文决定去留或合并。
-        sentence = lambda x: _bottom_center(x) and len(norm(x["text"])) >= 6
-        quotes = [x for x in hit if x["src"] == "telop" and not sentence(x) and _quoted(x["text"], a["text"])]
-        if quotes and not any(x["src"] == "subs" for x in hit) and _share(_content(a["text"]), [x["text"] for x in hit]) < 0.5:
-            asr_items.append({"id": a["id"], "src": "asr", "start": a["start"], "end": a["end"], "text": a["text"],
-                              "uncovered": True, **({"second_pass": True} if a.get("second_pass") else {}),
-                              **({"speaker": a["speaker"]} if a.get("speaker") else {})})
-            continue
-        hit_texts = [spoken(x["text"]) if x["src"] == "subs" else x["text"] for x in hit]
+        hit_subs, txt_subs = _concat(sub_items, a["start"], a["end"], slack=0.5)
+        hit_ocr, _ = _concat(ocr_items, a["start"], a["end"], slack=0.5)
         a_content = _content(a["text"])
         a_norm = norm(a_content)
-        if len(a_norm) >= 3:
-            share_all = _share(a_content, hit_texts)
-            is_covered = share_all >= 0.55
+        # 仅自身内容确实在这句语音里被说出（排除常驻牌、人名条、未念到的出处/日期牌、以及从长旁白里摘两三个字的花字）
+        # 的画面字，才有资格参与语音字面去重
+        spoken_ocr = [
+            o for o in hit_ocr
+            if not o.get("persistent")
+            and not (pack.name_super and pack.name_super.search(o["text"]))
+            and (covered(o["text"], a["text"]) >= 0.55 or full_sim(o["text"], a["text"]) >= asr_th)
+            and not (not (_bottom_center(o) and len(norm(o["text"])) >= 6) and _quoted(o["text"], a["text"]))
+        ]
+        sub_texts = [spoken(c["text"]) for c in hit_subs]
+        ocr_texts = [o["text"] for o in spoken_ocr]
+        cand_items = hit_subs + spoken_ocr
+        cand_texts = sub_texts + ocr_texts
+
+        if hit_subs:
+            if len(a_norm) >= 3:
+                share_all = _share(a_content, cand_texts)
+                is_covered = share_all >= 0.55
+            else:
+                share_all = 0.0
+                is_covered = bool(txt_subs and sim(a["text"], txt_subs) >= asr_th)
         else:
-            share_all = 0.0
-            is_covered = bool(txt and sim(a["text"], txt) >= asr_th)
+            share_all = _share(a_content, ocr_texts) if (len(a_norm) >= 3 and ocr_texts) else 0.0
+            # 无广播字幕时，画面字必须整句高度覆盖语音内容（>=0.65），或是底部居中 >=14 字的浓缩采访长句硬字幕（原声显著更长），
+            # 绝不因角落人名/地名/节目预告牌局部撞词就把旁白或台词吞掉
+            condensed_bc = any(
+                _bottom_center(o) and len(norm(o["text"])) >= 14
+                and len(a_norm) >= len(norm(o["text"])) + 10
+                and covered(o["text"], a["text"]) >= 0.75
+                for o in spoken_ocr
+            )
+            if len(a_norm) >= 3:
+                is_covered = share_all >= 0.65 or condensed_bc
+            elif len(a_norm) >= 1:
+                is_covered = any(full_sim(a_content, t) >= asr_th for t in ocr_texts)
+            else:
+                is_covered = False
+
         if is_covered:
-            # 若该段语音需 2+ 条互补条目共同覆盖（如半句字幕 + 半句画面字），附完整原声作语序参考
-            if len(a_norm) >= 3 and len(hit) >= 2:
-                best_single = max((_share(a_content, [t]) for t in hit_texts), default=0.0)
-                if best_single < 0.70:
-                    target = max(hit, key=lambda x: overlap(x["start"], x["end"], a["start"], a["end"]))
-                    hint = target.get("asr_hint", "")
-                    if a["text"] not in hint:
-                        target["asr_hint"] = (hint + " " + a["text"]).strip()
-                        n_hint += 1
+            # 若该段语音需 2+ 条互补条目共同覆盖（如半句字幕 + 半句画面字），或采访硬字幕对长原声做了浓缩，附完整原声作参考
+            attach_ref = False
+            if len(a_norm) >= 3 and len(cand_items) >= 2:
+                best_single = max((_share(a_content, [t]) for t in cand_texts), default=0.0)
+                attach_ref = best_single < 0.70
+            elif not hit_subs and share_all < 0.65 and spoken_ocr:
+                attach_ref = True
+            if attach_ref and cand_items:
+                target = max(cand_items, key=lambda x: overlap(x["start"], x["end"], a["start"], a["end"]))
+                hint = target.get("asr_hint", "")
+                if a["text"] not in hint:
+                    target["asr_hint"] = (hint + " " + a["text"]).strip()
+                    n_hint += 1
             continue
-        cov = _coverage([(x["start"], x["end"]) for x in hit], a["start"], a["end"])
-        diff_speaker_longer = (
-            bool(a.get("speaker")) and bool(hit)
-            and all(x.get("speaker") and x["speaker"] != a["speaker"] for x in hit)
-            and len(a_norm) >= 6 and share_all < 0.45
-        )
-        if cov < m["asr_uncovered_ratio"] or _unrelated(a["text"], hit) or diff_speaker_longer:
-            asr_items.append({"id": a["id"], "src": "asr", "start": a["start"], "end": a["end"], "text": a["text"],
-                              "uncovered": True, **({"second_pass": True} if a.get("second_pass") else {}),
-                              **({"speaker": a["speaker"]} if a.get("speaker") else {})})
-            continue
-        target = max(hit, key=lambda x: overlap(x["start"], x["end"], a["start"], a["end"]))
-        target["asr_hint"] = (target.get("asr_hint", "") + " " + a["text"]).strip()
-        n_hint += 1
+
+        if hit_subs:
+            cov = _coverage([(c["start"], c["end"]) for c in hit_subs], a["start"], a["end"])
+            share_subs = _share(a_content, sub_texts) if len(a_norm) >= 3 else 0.0
+            diff_speaker_longer = (
+                bool(a.get("speaker"))
+                and all(c.get("speaker") and c["speaker"] != a["speaker"] for c in hit_subs)
+                and len(a_norm) >= 6 and share_subs < 0.45
+            )
+            if cov >= m["asr_uncovered_ratio"] and not diff_speaker_longer:
+                target = max(hit_subs, key=lambda c: overlap(c["start"], c["end"], a["start"], a["end"]))
+                target["asr_hint"] = (target.get("asr_hint", "") + " " + a["text"]).strip()
+                n_hint += 1
+                continue
+        else:
+            # 无广播字幕覆盖时，画面字绝不按时间占框吞掉正常语音；
+            # 仅底部居中日文台词硬字幕期间的纯语气应答（「うん。」）或外语受访原声（配同期日文译文字幕）附为参考
+            bc_caps = [
+                o for o in hit_ocr
+                if _bottom_center(o) and not o.get("persistent")
+                and not (pack.name_super and pack.name_super.search(o["text"]))
+                and len(norm(o["text"])) >= 6 and not _latin(o["text"])
+            ]
+            bc_cov = _coverage([(o["start"], o["end"]) for o in bc_caps], a["start"], a["end"]) if bc_caps else 0.0
+            if bc_caps and bc_cov >= m["asr_uncovered_ratio"] and (
+                len(a_norm) == 0 or (_latin(a["text"]) and pack.code not in ("en",))
+            ):
+                target = max(bc_caps, key=lambda o: overlap(o["start"], o["end"], a["start"], a["end"]))
+                target["asr_hint"] = (target.get("asr_hint", "") + " " + a["text"]).strip()
+                n_hint += 1
+                continue
+
+        asr_items.append({"id": a["id"], "src": "asr", "start": a["start"], "end": a["end"], "text": a["text"],
+                          "uncovered": True, **({"second_pass": True} if a.get("second_pass") else {}),
+                          **({"speaker": a["speaker"]} if a.get("speaker") else {})})
 
     for c in sub_items:
         c.pop("_asr_ids", None)
+    for o in ocr_items:
+        o.pop("persistent", None)
 
     items = sub_items + ocr_items + asr_items
     items.sort(key=lambda x: (x["start"], x["end"]))
 
-    # 不经过大模型的原文合并字幕
+    # 不经过大模型的原文合并字幕（--no-llm 预览用）
     cues = []
     for it in items:
-        cue = {"id": "m" + it["id"], "start": it["start"], "end": it["end"], "kind": it["src"],
-               "type": "info" if it["src"] == "info" else "dialogue", "sources": [it["id"]],
-               "onscreen": it["src"] in ("telop", "info"), "orig": {"lang": pack.code, "text": it["text"]}}
+        is_ocr = it["src"] in ("ocr", "telop", "info")
+        no_llm_info = (it["src"] == "info") or (
+            it["src"] == "ocr"
+            and not (_bottom_center(it) and not (pack.name_super and pack.name_super.search(it["text"])))
+        )
+        cue = {"id": "m" + it["id"],
+               "start": it.get("visual_start", it["start"]) if no_llm_info else it["start"],
+               "end": it["end"],
+               "kind": "info" if no_llm_info else ("telop" if is_ocr else it["src"]),
+               "type": "info" if no_llm_info else "dialogue", "sources": [it["id"]],
+               "onscreen": is_ocr, "orig": {"lang": pack.code, "text": it["text"]}}
         if it.get("rect"):
             cue["rect"] = it["rect"]
         cues.append(cue)
@@ -804,8 +853,7 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         "ocr_ruby": sum(1 for e in ocr_all if e.get("dropped") == "ruby"),
         "ocr_dup": sum(1 for e in ocr_events if e.get("dup_of")),
         "ocr_caption": n_caption,
-        "telop": sum(1 for o in ocr_items if o["src"] == "telop"),
-        "info": sum(1 for o in ocr_items if o["src"] == "info"),
+        "ocr_kept": len(ocr_items),
         "asr_total": len(asr),
         "asr_uncovered": len(asr_items),
         "asr_hint": n_hint,

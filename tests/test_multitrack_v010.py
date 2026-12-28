@@ -95,20 +95,53 @@ def test_fuse_keeps_centered_name_age_card_over_narration():
     out = fuse(subs, ocr, [], FUSION, ja, 1200.0)
     by_id = {it["id"]: it for it in out["items"]}
     assert "o621" in by_id and not ocr[0].get("dup_of")
-    assert by_id["o621"]["src"] == "info"
+    assert by_id["o621"]["src"] == "ocr"
 
 
-def test_item_line_prints_speaker_for_subs_and_telop_and_preserves_plain_format():
+def test_item_line_prints_speaker_for_subs_and_ocr_without_role_guess():
     sub_plain = {"id": "c1", "src": "subs", "start": 10.0, "end": 12.0, "text": "ぴっぴ。"}
     sub_spk = {**sub_plain, "speaker": "S15"}
-    telop_spk = {
-        "id": "o1", "src": "telop", "start": 12.0, "end": 14.0, "text": "個人です",
+    ocr_spk = {
+        "id": "o1", "src": "ocr", "start": 12.0, "end": 14.0, "text": "個人です",
         "zone": "bottom", "rect": [0.4, 0.88, 0.6, 0.96], "speaker": "S11",
     }
     assert prompts.item_line(sub_plain) == "[c1] 00:10.00-00:12.00 字幕：ぴっぴ。"
     assert prompts.item_line(sub_spk) == "[c1] 00:10.00-00:12.00 字幕（说话人：S15）：ぴっぴ。"
-    line_t = prompts.item_line(telop_spk)
-    assert "说话人：S11" in line_t and "像台词" in line_t
+    line_t = prompts.item_line(ocr_spk)
+    assert "说话人：S11" in line_t and "像台词" not in line_t and "像说明" not in line_t
+
+
+def test_fuse_2a_unified_ocr_never_time_swallows_narration_or_dialogue():
+    """仙台集 2A 回归：画面字统一为 src=ocr，人名条/地名牌/生卒年出处/报刊日期/预告节目卡/英文版权绝不吞噬旁白与台词。"""
+    ja = lang.get("ja")
+    ocr = [
+        _ocr("o35", 66.25, 70.75, "伊達政宗", rect=(0.6937, 0.8375, 0.9586, 0.9625)),
+        _ocr("o112", 273.25, 278.95, "伊達政宗\n(1567≈1636)", rect=(0.7293, 0.7917, 0.957, 0.9486), lines=2),
+        _ocr("o271", 757.35, 762.75, "相原啓作さん", rect=(0.3992, 0.8778, 0.6008, 0.9569)),
+        _ocr("o621", 1852.10, 1859.65, "河北新報(昭和3年7月31日)", rect=(0.6555, 0.8944, 0.9531, 0.9528)),
+        _ocr("o2492", 3581.60, 3586.55, "夜9:00 刑事コロンボ", rect=(0.3110, 0.7960, 0.7710, 0.9500)),
+        _ocr("o2496", 3586.25, 3588.05, "© 1973 Universal City Studios LLLP. All Rights Reserved.",
+             rect=(0.6945, 0.9319, 0.9508, 0.9542)),
+    ]
+    asr = [
+        {"id": "a15", "start": 65.92, "end": 67.92, "text": "独眼竜伊達政宗。", "speaker": "解说员"},
+        {"id": "a57", "start": 272.27, "end": 274.33, "text": "関ヶ原の合戦の翌年、", "speaker": "解说员"},
+        {"id": "a162", "start": 758.58, "end": 761.77, "text": "400年続く農家の相原啓作さんです。", "speaker": "解说员"},
+        {"id": "a432", "start": 1851.63, "end": 1852.65, "text": "昭和3年、", "speaker": "解说员"},
+        {"id": "a874", "start": 3581.55, "end": 3584.19, "text": "続く夜9時からは「刑事コロンボ」。", "speaker": "解说员"},
+        {"id": "a875", "start": 3586.30, "end": 3587.80, "text": "いや、ちょっと待ってください。"},
+    ]
+    out = fuse([], ocr, asr, FUSION, ja, 3614.0)
+    by_id = {it["id"]: it for it in out["items"]}
+    assert {"a15", "a57", "a162", "a432", "a874", "a875"} <= set(by_id)
+    assert all(by_id[oid]["src"] == "ocr" for oid in ("o35", "o112", "o271", "o621", "o2492", "o2496"))
+    assert "speaker" not in by_id["o271"] and "speaker" not in by_id["o35"]
+
+    # 若某条被词级吸附过的画面字在 organize 中被判为 info，make_cue 须还原其纯视觉在屏起点 visual_start
+    snapped_item = {"id": "o99", "src": "ocr", "start": 10.1, "visual_start": 10.6, "end": 14.0,
+                    "text": "仙台城跡", "rect": [0.4, 0.85, 0.6, 0.94]}
+    info_cue = translate.make_cue([snapped_item], "仙台城跡", "仙台城遗址", "zh-Hans", "info", "ja")
+    assert info_cue["start"] == 10.6 and info_cue["end"] == 14.0
 
 
 def test_organize_api_sends_visual_grids_and_falls_back_on_400(tmp_path, monkeypatch):

@@ -1,7 +1,7 @@
 """提示词：按“源语言 → 目标语言”生成，语言相关的要求来自语言包。"""
 from ..textutil import fmt_time
 
-SRC_LABEL = {"subs": "字幕", "telop": "画面字", "info": "画面字", "asr": "语音识别"}
+SRC_LABEL = {"subs": "字幕", "ocr": "画面字", "telop": "画面字", "info": "画面字", "asr": "语音识别"}
 
 
 def _background(context: str = "", synopsis: str = "") -> str:
@@ -131,7 +131,7 @@ def chunk_system(src, tgt, context: str, tgt_opts: dict, synopsis: str = "",
 {_background(context, synopsis)}
 你会收到一段时间窗口内的全部“候选字幕条目”，来自三个来源：
 - 字幕（subs）：视频自带的字幕，文字最可信。注意官方字幕常会省略画面上已经有字的台词。
-- 画面字：从画面 OCR 识别的硬字幕，可能有错字、漏字。后面标了位置和“像台词 / 像说明”，那只是粗略猜测，以内容为准：
+- 画面字：从画面 OCR 识别的硬字幕，可能有错字、漏字。后面标了在画面中的坐标位置与是否大字，请按语义和版面判断类型：
   说话内容（口语、带语气、是某人说的话）就是台词 dialogue，哪怕它在画面偏左偏右；地名、人名、说明、标题、资料来源才是 info。
 {asr_desc}{_kind_hint(content_kind)}
 {notes}
@@ -204,10 +204,9 @@ def lines_text(it) -> str:
 def item_line(it, asr_only: bool = False) -> str:
     label = SRC_LABEL[it["src"]]
     extra = []
-    if it["src"] in ("telop", "info"):
-        # 不替模型下结论：只给位置和倾向，台词还是说明由它按内容判断
+    if it["src"] in ("ocr", "telop", "info"):
+        # 不替模型预猜台词或说明：只给客观几何位置与字号尺度，类型由大模型结合语义与画面判断
         extra.append(_position(it))
-        extra.append("像台词" if it["src"] == "telop" else "像说明")
         if it.get("over_speech"):
             extra.append("同一时间字幕在说别的话")
         if it.get("ocr_score", 1) < 0.85:
@@ -329,7 +328,7 @@ def organize_system(src, context: str, synopsis: str = "",
 {_background(context, synopsis)}
 你会收到一段时间窗口内的全部“候选字幕条目”，来自三个来源：
 - 字幕（subs）：视频自带的字幕，文字最可信。注意官方字幕常会省略画面上已经有字的台词。
-- 画面字：从画面 OCR 识别的硬字幕，可能有错字、漏字。后面标了位置和“像台词 / 像说明”，那只是粗略猜测，以内容为准：
+- 画面字：从画面 OCR 识别的硬字幕，可能有错字、漏字。后面标了在画面中的坐标位置与是否大字，请按语义和版面判断类型：
   说话内容（口语、带语气、是某人说的话）就是台词 dialogue，哪怕它在画面偏左偏右；地名、人名、说明、标题、资料来源才是 info。
 {asr_desc}{_kind_hint(content_kind)}
 {notes}

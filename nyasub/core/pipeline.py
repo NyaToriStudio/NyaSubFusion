@@ -66,11 +66,12 @@ DEFS = {
     "ocr_refine": StageDef(["ocr"], ["ocr.refine", "llm.vision_model", "llm.model"], version=5),  # v5：移动的字框里不算已经移出画面的块（框不再撑到画面边上）；模型的框扁得装不下那几个字（只框了「回せ回せ回せ」下面一条）时用本地的框；模型读出的字大半落在排除区（外扩一圈）里也排除、特写里把排除区涂黑（台标「新日本風土記 私の居場所」读偏了一点、或被截进大框的特写，混进了别的框）；v3：按整帧画面让模型自己读，再和本地对上；v4：也看本地找到位置但认不出字的地方（本地截图方式见 llm/refine_crop）
     # v2：截图里字没出全（渐入动画）时换一帧重新截图复核，不再把画面字截成半句
     "align": StageDef(["subs", "asr"], ["fusion.auto_sync"], version=3),  # v3：有逐字时间的语音段收到第一个 / 最后一个字上（段从块开头算起、拉长十几秒）；v2：语音段先修时间（asr.repair）
-    "fuse": StageDef(["align", "ocr_refine", "asr"], ["fusion"], version=8),  # v8：字幕/画面字统一向 ASR 对齐说话人与语音段归属，零歧义 dup_of、词级安全吸附、真实覆盖率判定与互补语音语序参考；v7：只有音乐记号的广播字幕（♬〜）只过滤广播字幕自身，不再屏蔽同时间段的 ASR（背景歌词或漏打对话正常放行）；v6：复核没作证 / 没复核过、本地也没把握、语音对不上的画面字不要；人名条和字幕连成一框的拆开；逐字出现的字幕前半截并进完整的那条；本地只认出乱码、模型读成旁边那条的按重复去掉；和招牌连成一框的两行字幕左对齐时，不居中的那行也救回来；底部居中的一整句采访字幕比语音短时照旧用字幕（v5 把它当成摘出的几个字丢了，换成听错的语音）；同一行字幕被识别切成前后两条的合成一条；v5：画面字只是语音里摘出的几个字（旁白“日本の伝統工芸をはじめ…”时的「伝統工芸」）时，整句语音单独成条，那几个字按重复去掉；没有广播字幕、和同时的画面字一个词都对不上的语音（标题卡下的“ぜひご覧ください”）单独成条，不再附为参考；v4：画面字只对上同时字幕的一小段（字幕“仮設。”、画面字“おれ仮設におった”）不再当重复丢掉；从背景框里救回的字幕行时间让开同一位置的另一条；v3：只有音乐记号的字幕（♬〜）不要；v2：标记“同时段字幕在说别的话”的画面字
+    "fuse": StageDef(["align", "ocr_refine", "asr"], ["fusion"], version=9),  # v9：废除规则层 telop/info 预分类及画面字按时间占框吞语音，画面字统一为 src=ocr，仅对字面整句覆盖的采访硬字幕做零歧义语音去重；v8：字幕/画面字统一向 ASR 对齐说话人与语音段归属，零歧义 dup_of、词级安全吸附、真实覆盖率判定与互补语音语序参考；v7：只有音乐记号的广播字幕（♬〜）只过滤广播字幕自身，不再屏蔽同时间段的 ASR（背景歌词或漏打对话正常放行）；v6：复核没作证 / 没复核过、本地也没把握、语音对不上的画面字不要；人名条和字幕连成一框的拆开；逐字出现的字幕前半截并进完整的那条；本地只认出乱码、模型读成旁边那条的按重复去掉；和招牌连成一框的两行字幕左对齐时，不居中的那行也救回来；底部居中的一整句采访字幕比语音短时照旧用字幕（v5 把它当成摘出的几个字丢了，换成听错的语音）；同一行字幕被识别切成前后两条的合成一条；v5：画面字只是语音里摘出的几个字（旁白“日本の伝統工芸をはじめ…”时的「伝統工芸」）时，整句语音单独成条，那几个字按重复去掉；没有广播字幕、和同时的画面字一个词都对不上的语音（标题卡下的“ぜひご覧ください”）单独成条，不再附为参考；v4：画面字只对上同时字幕的一小段（字幕“仮設。”、画面字“おれ仮設におった”）不再当重复丢掉；从背景框里救回的字幕行时间让开同一位置的另一条；v3：只有音乐记号的字幕（♬〜）不要；v2：标记“同时段字幕在说别的话”的画面字
     # 整理：几路来源合并成一条条字幕（多来源合并、纠错字、分类、丢杂字），只出原文（以前是“翻译”的一部分，翻译 v5 时拆出来）
     # v2：不再顺带翻译（要看译文才能定的合并、分屏放到翻译那一步）；v3：同样的话前后说了两遍（时间错开）各成一条
     "organize": StageDef(["fuse"], ["project.targets", "project.context", "project.synopsis", "llm.model", "llm.temperature",
-                                    "llm.chunk_seconds", "llm.chunk_max_items"], version=7),
+                                    "llm.chunk_seconds", "llm.chunk_max_items"], version=8),
+    # v8：画面字去除易误导的「像台词 / 像说明」规则猜测标签，仅提供客观几何位置与字号尺度；
     # v7：整理阶段显示多轨说话人与原声语序参考，并在启用参考画面时附 3×3 缩略画面拼图辅助判断场景与类型；
     # v6：纯语音为主（无官方自带字幕 subs）时允许整理阶段按影视字幕阅读节奏对同一人连贯碎段做保守语义合屏；
     # v5：非纯 ASR 模式下也明确允许保留有意义的独白或背景歌词（标为 song）；v4：大模型整行漏抄了的字幕补回原文（「水鳥が快適に生息できる環境が／守られていると」只抄了第一行）
@@ -1174,8 +1175,10 @@ class Run:
 
     def _log_fuse(self, fused):
         s = fused["stats"]
+        kept_ocr = (f"保留 {s['ocr_kept']}" if "ocr_kept" in s
+                    else f"台词 {s.get('telop', 0)}，说明 {s.get('info', 0)}")
         log(f"融合：字幕 {s['subs']} 条" + (f"（只有音乐记号的 {s['subs_music']} 条不要）" if s.get("subs_music") else "") + f"；画面字 {s['ocr_total']} 条（台标 {s['ocr_logo']}，杂讯 {s['ocr_junk']}，"
-            f"实物上的字 {s['ocr_scene']}" + (f"，和实物上的字连成一框的硬字幕 {s['ocr_caption']}（只留硬字幕那几行）" if s.get("ocr_caption") else "") + (f"，没有来源作证的 {s['ocr_unverified']}" if s.get("ocr_unverified") else "") + f"，振假名 {s.get('ocr_ruby', 0)}，与字幕重复 {s['ocr_dup']}，台词 {s['telop']}，说明 {s['info']}）；"
+            f"实物上的字 {s['ocr_scene']}" + (f"，和实物上的字连成一框的硬字幕 {s['ocr_caption']}（只留硬字幕那几行）" if s.get("ocr_caption") else "") + (f"，没有来源作证的 {s['ocr_unverified']}" if s.get("ocr_unverified") else "") + f"，振假名 {s.get('ocr_ruby', 0)}，与字幕重复 {s['ocr_dup']}，{kept_ocr}）；"
             f"语音 {s['asr_total']} 段（无字幕覆盖 {s['asr_uncovered']}，作为参考附到字幕上 {s['asr_hint']}）")
 
     def _hardsub_boxes(self, ocr_events, fused, rects=None, cues=None, avoid_overrides=None):
@@ -1185,7 +1188,7 @@ class Run:
         avoid_overrides：{oid: True/False}，用户手动标记的强制避让 / 强制不避让。"""
         fused = fused or {}
         if cues is None:
-            keep = {it["id"] for it in fused.get("items") or [] if it["src"] in ("telop", "info")}
+            keep = {it["id"] for it in fused.get("items") or [] if it["src"] in ("ocr", "telop", "info")}
         else:
             keep = {s for c in cues for s in c.get("sources", [])}
         edits = normalize_edits(load_json(self.proj / "edits.json", {}))
@@ -1614,7 +1617,7 @@ class Run:
             for s in c.get("sources", []):
                 if s not in items and s in events:
                     e = events[s]
-                    items[s] = {"id": s, "src": "info" if c.get("type") in ("info", "name", "title") else "telop",
+                    items[s] = {"id": s, "src": "ocr",
                                 "start": e["start"], "end": e["end"], "text": e["text"], "zone": e.get("zone"),
                                 "rect": e["rect"], "ocr_score": e.get("score", 1.0),
                                 **({"crop": e["crop"]} if e.get("crop") else {})}
@@ -1634,7 +1637,7 @@ class Run:
         from ..llm.translate import covered
 
         events = {e["id"]: e for e in self.results.get("ocr_refine") or []}
-        kinds = {k for k, i in self._items(cues).items() if i["src"] in ("telop", "info")}
+        kinds = {k for k, i in self._items(cues).items() if i["src"] in ("ocr", "telop", "info")}
         final = {}
         for c in cues:
             for s in c.get("sources", []):
@@ -1712,7 +1715,7 @@ class Run:
                 geo = info_geometry(srcs)
                 if geo:
                     c["rect"] = geo["rect"]
-                    if srcs and all(s["src"] in ("telop", "info") for s in srcs) and "start" not in mine and "end" not in mine:
+                    if srcs and all(s["src"] in ("ocr", "telop", "info") for s in srcs) and "start" not in mine and "end" not in mine:
                         c["start"], c["end"] = geo["start"], geo["end"]
             touched = "orig" in edits.get(c["id"], {}) or "tr" in edits.get(c["id"], {})
             # 一屏放不下的长句（两行装不下）：大模型分好的段要保留，每段单独一屏、各有时间（见 llm/translate.split_long）
@@ -1771,7 +1774,7 @@ class Run:
                               or segments.part_times(c, items) or segments.proportional(c))
             # 画面上已经有原文的（硬字幕）：按段判断，只有那一段的字确实是画面字才不再显示原文；
             # 半句画面字、半句字幕的，字幕那部分的原文照常显示
-            screen = [items[s]["text"] for s in c.get("sources", []) if s in items and items[s]["src"] in ("telop", "info")]
+            screen = [items[s]["text"] for s in c.get("sources", []) if s in items and items[s]["src"] in ("ocr", "telop", "info")]
             if screen:
                 ps = segments.pieces(c["orig"]["text"]) if c.get("parts") else [c["orig"]["text"]]
                 shown = [covered(p, "\n".join(screen)) >= 0.8 for p in ps]
