@@ -57,7 +57,7 @@ class StageDef:
 DEFS = {
     "probe": StageDef([], [], version=4),  # v4：自动识别片头无 PMT、延迟出现的 ARIB 字幕流；v3：记录字幕流的真实 stream index，识别 ARIB-TTML subtitle 流
     "audio": StageDef(["probe"], []),
-    "subs": StageDef(["probe"], ["subs.enabled", "subs.ruby_size_ratio", "subs.track"]),
+    "subs": StageDef(["probe"], ["subs.enabled", "subs.ruby_size_ratio", "subs.track"], version=2),  # v2：按 ARIB STD-B62 12 字节 MFU 头重组 MMTP 分片（0x40/0x80/0xC0），修复 .ts 封装下超 1402B 双行/注音广播字幕解析丢失
     "asr": StageDef(["audio"], ["asr.enabled", "asr.model", "asr.beam_size", "asr.vad", "asr.vad_threshold",
                                 "project.source"]),
     "ocr": StageDef(["probe"], ["ocr.enabled", "ocr.fps", "ocr.height", "ocr.det_model", "ocr.rec_model",

@@ -255,3 +255,99 @@ def test_summary_checks_broadcast_in_background(sample, monkeypatch):
                 break
             time.sleep(0.1)
         assert s["broadcast_check"] == "done" and s["broadcast"] == {"source": "ttml", "file": None}
+
+
+def _pack_arib_mfu(ttml_bytes: bytes, svg_list: list[bytes] = (), fragment_mtu: int | None = 1414) -> bytes:
+    """按 ARIB STD-B62 Table 7-2 构造带 12B MFU 头的二进制块，并可选按指定 MMTP MTU 分片（0x40 + 0x80* + 0xC0）。"""
+    dsize = len(ttml_bytes)
+    has_sub = bool(svg_list)
+    flags = 0x04 if has_sub else 0x00
+    w36 = ((dsize & 0xFFFFFFFF) << 4) | flags
+    b7 = (0x0 << 4) | ((w36 >> 32) & 0x0F)
+    b8_11 = (w36 & 0xFFFFFFFF).to_bytes(4, "big")
+    mfu_hdr = b"\x01\x00\x32\x81\x53\x80" + bytes([b7]) + b8_11
+    if has_sub:
+        ext = bytearray([len(svg_list)])
+        for sv in svg_list:
+            ext.append(0x20)  # data_type=2 (SVG)
+            ext.extend(len(sv).to_bytes(4, "big"))
+        mfu_hdr += bytes(ext)
+    mfu_body = mfu_hdr + ttml_bytes + b"".join(svg_list)
+    if not fragment_mtu or 1 + len(mfu_body) <= fragment_mtu:
+        return b"\x00" + mfu_body
+    cap = fragment_mtu - 1
+    parts = [mfu_body[i:i + cap] for i in range(0, len(mfu_body), cap)]
+    out = bytearray()
+    for idx, ch in enumerate(parts):
+        fb = 0x40 if idx == 0 else (0xC0 if idx == len(parts) - 1 else 0x80)
+        out.append(fb)
+        out.extend(ch)
+    return bytes(out)
+
+
+def test_arib_ttml_mmtp_fragmented_stream_and_closing_tag_split(tmp_path):
+    """回归议题 1：.ts 中超 1402B 的 ARIB-TTML 带 MMTP 分片头（0x40/0x80/0xC0），含 0xC0 恰好劈在 </tt> 标签内的极端边界。"""
+    regions = {"r1": (872, 1556, 2200, 240), "r2": (872, 1796, 2200, 240)}
+    # 1) 构造一条恰好让第 1402 字节落在末尾 `</tt>` 内部（如 `</\xc0tt>`）的双行字幕
+    base_d1 = doc("00:01:05.000", "00:01:08.000",
+                  '<p region="r1"><span style="normal yellow back">お手本にしているのは　ご存じ</span></p>'
+                  '<p region="r2"><span style="normal yellow back">独眼竜・伊達政宗。</span></p>', regions)
+    pad_needed = 1405 - len(base_d1)
+    assert pad_needed > 0
+    d1 = base_d1.replace(b"</head>", (b"<!--" + b"x" * (pad_needed - 7) + b"-->") + b"</head>")
+    assert len(d1) == 1405  # 首片取前 1402B，0xC0 恰好插在最后 3 字节 `tt>` 前，形成 `</\xc0tt>`
+
+    # 2) 紧跟一条短单行未分片字幕（0x00）：旧正则曾因前一条 `</\xc0tt>` 闭合失败而连坐吞掉这一条
+    d2 = doc("00:01:09.000", "00:01:12.000",
+             '<p region="r2"><span style="normal">４００年の物語です。</span></p>', regions)
+
+    # 3) 超过 2815B 的 3 分片字幕（0x40 + 0x80 + 0xC0）且附带内嵌 SVG 外字子样本
+    known_d = "M100,100 L900,100 L500,900 z"
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg"><defs><font>'
+           f'<font-face units-per-em="1024" ascent="920" descent="104" />'
+           f'<glyph unicode="&#xe02d;" horiz-adv-x="1024" d="{known_d}" />'
+           f'</font></defs></svg>').encode("utf-8")
+    long_body = (
+        '<p region="r1"><span style="small">かな</span></p>' * 40
+        + '<p region="r2"><span style="normal">&#xe02d;こだわって作ってきたんだなっていうふうに。</span></p>'
+    )
+    d3 = doc("00:33:57.000", "00:34:06.000", long_body, regions)
+    assert len(d3) + len(svg) > 2900
+
+    stream = _pack_arib_mfu(d1, fragment_mtu=1414) + _pack_arib_mfu(d2, fragment_mtu=1414) + _pack_arib_mfu(d3, [svg], fragment_mtu=1414)
+    assert b"</\xc0tt>" in stream  # 确认构造出了劈裂 </tt> 的真实恶例
+
+    bin_path = tmp_path / "arib_ttml_frag.bin"
+    bin_path.write_bytes(stream)
+
+    glyphs = subtitle.extract_arib_ttml_glyphs(bin_path)
+    assert 0xE02D in glyphs
+
+    h_known = glyphs[0xE02D]["hash"]
+    subtitle._ARIB_SVG_UNICODE[h_known] = "〽"
+    try:
+        cues = subtitle.load_arib_ttml(str(bin_path))
+        assert len(cues) == 3
+        assert cues[0]["text"] == "お手本にしているのは\u3000ご存じ\n独眼竜・伊達政宗。"
+        assert cues[1]["text"] == "４００年の物語です。"
+        assert cues[2]["text"] == "〽こだわって作ってきたんだなっていうふうに。"
+
+        docs, _ = broadcast.parse_ttml(str(bin_path))
+        assert len(docs) == 3
+    finally:
+        subtitle._ARIB_SVG_UNICODE.pop(h_known, None)
+
+
+def test_arib_ttml_nonstandard_mtu_fragmentation(tmp_path):
+    """即使录制工具使用了非 1414B 的自定义 MMTP 分片包长（如 900B，含 0x80 + 0xC0），也能通过 MFU 长度与 0xC0 锚点精确重组。"""
+    regions = {"r1": (872, 1556, 2200, 240), "r2": (872, 1796, 2200, 240)}
+    d = doc("00:57:15.000", "00:57:19.033",
+            '<p region="r1"><span style="normal">痛い。</span></p>'
+            + '<p region="r2"><span style="normal">痛くねえよ　ちゃんと持たねえと。</span></p>' * 15, regions)
+    assert len(d) > 1900  # 900B MTU 下会被切成 3 片（0x40 + 0x80 + 0xC0）
+    bin_path = tmp_path / "arib_ttml_mtu900.bin"
+    bin_path.write_bytes(_pack_arib_mfu(d, fragment_mtu=900))
+
+    cues = subtitle.load_arib_ttml(str(bin_path))
+    assert len(cues) == 1
+    assert "痛い。" in cues[0]["text"] and "痛くねえよ\u3000ちゃんと持たねえと。" in cues[0]["text"]

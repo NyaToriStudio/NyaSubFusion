@@ -152,11 +152,160 @@ def _svg_path_hash(d):
     return hashlib.sha1(re.sub(r"\s+", " ", (d or "").strip()).encode("utf-8")).hexdigest()[:12]
 
 
+_XML_DECL_RE = re.compile(rb"<\?xml[\s?]")
+_MMTP_CHUNK_CAP = 1413  # 标准 ISDB-S3 MMTP 净荷 1414B = 1B 分片标志 + 1413B MFU 数据
+
+
+def _parse_arib_mfu_header(raw: bytes, xs: int):
+    """检查 xs（`<?xml` 起点）前方是否紧邻合法的 ARIB STD-B62 Timed Text MFU 包头。
+    返回 (hdr_pos, frag_byte, mfu_hdr_len, total_payload_len)；无 MFU 包头（裸 TTML）返回 None。"""
+    n_raw = len(raw)
+    if xs >= 12:
+        hdr = raw[xs - 12:xs]
+        if hdr[0] in (0x00, 0x40) and (hdr[7] >> 4) == 0 and (hdr[11] & 0x07) == 0:
+            dsize = ((hdr[7] & 0x0F) << 28) | (int.from_bytes(hdr[8:12], "big") >> 4)
+            if 0 < dsize <= n_raw - xs:
+                return xs - 12, hdr[0], 11, dsize
+    # 含内嵌外字子样本表（subsample_info_list_flag == 1）：12B 基础头 + 1B 子样本数 N + N×5B 描述项
+    for sub_n in range(1, 17):
+        ext_len = 1 + 5 * sub_n
+        hpos = xs - 12 - ext_len
+        if hpos < 0:
+            break
+        hdr = raw[hpos:hpos + 12]
+        if (hdr[0] in (0x00, 0x40) and (hdr[7] >> 4) == 0
+                and (hdr[11] & 0x04) != 0 and (hdr[11] & 0x03) == 0 and raw[hpos + 12] == sub_n):
+            dsize = ((hdr[7] & 0x0F) << 28) | (int.from_bytes(hdr[8:12], "big") >> 4)
+            sub_sum = sum(
+                int.from_bytes(raw[hpos + 13 + 5 * k + 1:hpos + 13 + 5 * k + 5], "big")
+                for k in range(sub_n)
+            )
+            tot = dsize + sub_sum
+            if dsize > 0 and 0 < tot <= n_raw - xs:
+                return hpos, hdr[0], 11 + ext_len, tot
+    return None
+
+
+def _extract_fragmented_mfu(raw: bytes, xs: int, mfu_hdr_len: int, payload_len: int, limit_end: int) -> bytes | None:
+    """从首分片（0x40）的 `<?xml` 起点 xs 按 MMTP 续片头（0x80 中间片 / 0xC0 末片）无损拼回完整载荷。"""
+    cap = _MMTP_CHUNK_CAP
+    first_cap = cap - mfu_hdr_len
+    if payload_len <= first_cap:
+        return raw[xs:xs + payload_len] if xs + payload_len <= limit_end else None
+
+    # 1) 标准 1414B MMTP 包边界（1B 分片头 + 1413B MFU 切片）：
+    # 中间片标志必为 0x80，末片标志必为 0xC0（0xC0 在 UTF-8 中永不合法，彻底杜绝与 UTF-8 续字节 0x80 误撞）
+    rem0 = payload_len - first_cap
+    exp0 = 0xC0 if rem0 <= cap else 0x80
+    if first_cap > 0 and xs + first_cap < limit_end and raw[xs + first_cap] == exp0:
+        chunks = [raw[xs:xs + first_cap]]
+        p = xs + first_cap
+        rem = rem0
+        ok_std = True
+        while rem > 0:
+            exp_fb = 0xC0 if rem <= cap else 0x80
+            if p >= limit_end or raw[p] != exp_fb:
+                ok_std = False
+                break
+            p += 1
+            take = min(cap, rem)
+            if p + take > limit_end:
+                ok_std = False
+                break
+            chunks.append(raw[p:p + take])
+            p += take
+            rem -= take
+        if ok_std and rem == 0:
+            return b"".join(chunks)
+
+    # 2) 非标准 MTU 兜底：UTF-8 中 0xC0 永不合法，可由末分片 0xC0 位置反推精确分片步长
+    extra = limit_end - xs - payload_len
+    scan_end = min(limit_end, xs + payload_len + max(16, extra + 4))
+    window = raw[xs:scan_end]
+    c0_pos = [i for i, b in enumerate(window) if b == 0xC0]
+    for d in c0_pos:
+        # 优先匹配高分片数（同时命中全部 0x80 中间片与 0xC0 末片），且重组后须通过 UTF-8 合法性校验
+        for k_frag in range(8, 0, -1):
+            if xs + payload_len + k_frag > limit_end:
+                continue
+            numer = d - (k_frag - 1) + mfu_hdr_len
+            if numer <= 0 or numer % k_frag != 0:
+                continue
+            step = numer // k_frag
+            if step <= mfu_hdr_len:
+                continue
+            cuts = [m * step - mfu_hdr_len + (m - 1) for m in range(1, k_frag + 1)]
+            if cuts[-1] != d:
+                continue
+            if all(0 < c_idx < len(window) and window[c_idx] == (0xC0 if idx_m == k_frag else 0x80)
+                   for idx_m, c_idx in enumerate(cuts, 1)):
+                chunks = []
+                prev = 0
+                for c_idx in cuts:
+                    chunks.append(window[prev:c_idx])
+                    prev = c_idx + 1
+                tail_need = payload_len - sum(len(ch) for ch in chunks)
+                if 0 < tail_need <= step and prev + tail_need <= len(window):
+                    chunks.append(window[prev:prev + tail_need])
+                    cand = b"".join(chunks)
+                    try:
+                        cand.decode("utf-8")
+                        return cand
+                    except UnicodeDecodeError:
+                        continue
+    return None
+
+
+def defrag_arib_ttml(raw: bytes | bytearray) -> bytes:
+    """将从 TS/M2TS 导出的原始 ARIB-TTML 二进制流重组为连续无分片头的纯净 XML/SVG 字节流。
+    同时兼容：1) `.m2ts` 未分片 MFU 流（0x00）；2) `.ts` 含 MMTP 续片头（0x40 + 0x80/0xC0）的分片流；
+    3) 裸 `.ttml` 文本或测试合成文件（无 12 字节 MFU 包头时原样透传）。"""
+    data = bytes(raw)
+    if not data:
+        return b""
+    xml_positions = [m.start() for m in _XML_DECL_RE.finditer(data)]
+    if not xml_positions:
+        return data
+    parsed_headers = [_parse_arib_mfu_header(data, xs) for xs in xml_positions]
+    if not any(h is not None and h[1] == 0x40 for h in parsed_headers):
+        return data  # 无任何 MMTP 分片包：直接零拷贝返回原字节流
+
+    out: list[bytes] = []
+    n_docs = len(xml_positions)
+    first_h = parsed_headers[0]
+    lead_end = first_h[0] if first_h is not None else xml_positions[0]
+    if lead_end > 0:
+        out.append(data[:lead_end])
+
+    for i, xs in enumerate(xml_positions):
+        next_h = parsed_headers[i + 1] if i + 1 < n_docs else None
+        limit_end = next_h[0] if next_h is not None else (xml_positions[i + 1] if i + 1 < n_docs else len(data))
+        h = parsed_headers[i]
+        if h is None:
+            out.append(data[xs:limit_end])
+            continue
+        _, b0, mfu_hdr_len, payload_len = h
+        if b0 == 0x00:
+            end_p = min(limit_end, xs + payload_len)
+            out.append(data[xs:end_p])
+            if end_p < limit_end:
+                out.append(data[end_p:limit_end])
+        else:
+            rebuilt = _extract_fragmented_mfu(data, xs, mfu_hdr_len, payload_len, limit_end)
+            if rebuilt is not None:
+                out.append(rebuilt)
+            else:
+                # 中途掉包残损兜底：剔除 UTF-8 非法字节 0xC0 保留尽可能多的可读片段供日志报错定位
+                out.append(data[xs:limit_end].replace(b"\xc0", b""))
+    return b"".join(out)
+
+
 def extract_arib_ttml_glyphs(raw_or_path):
     """从 ARIB-TTML 数据流中提取内嵌的 SVG 外字定义：{codepoint: {d, upm, ascent, descent, adv, hash}}。"""
     import xml.etree.ElementTree as ET
 
     raw = raw_or_path if isinstance(raw_or_path, (bytes, bytearray)) else open(raw_or_path, "rb").read()
+    raw = defrag_arib_ttml(raw)
     glyphs = {}
     ns_svg = f"{{{_NS['svg']}}}"
     for m in _SVG_DOC.finditer(raw):
@@ -385,16 +534,21 @@ def load_arib_ttml(path, ruby_ratio=0.7):
     """解析 4K/8K 广播（ARIB-TTML）的字幕数据流：一条字幕 = 一个 TTML 文档。
 
     时间是相对节目起点的，和视频时间轴之间通常差 1 秒左右，后面融合时会和语音自动对时。"""
+    from pathlib import Path
     import xml.etree.ElementTree as ET
 
-    raw = open(path, "rb").read()
+    from ..env import log
+
+    raw = defrag_arib_ttml(Path(path).read_bytes())
     glyphs = extract_arib_ttml_glyphs(raw)
     svg_map = resolve_arib_svg_map(glyphs)
     cues = []
+    bad_xml = 0
     for m in _TTML_DOC.finditer(raw):
         try:
             root = ET.fromstring(m.group(1))
         except ET.ParseError:
+            bad_xml += 1
             continue
         sizes = {}
         for st in root.iter(f"{{{_NS['tt']}}}style"):
@@ -475,6 +629,8 @@ def load_arib_ttml(path, ruby_ratio=0.7):
         out.append(c)
     for i, c in enumerate(out):
         c["id"] = f"c{i + 1}"
+    if bad_xml:
+        log(f"  警告：ARIB-TTML 数据流中有 {bad_xml} 条字幕因封包残损未能解析")
     return out
 
 

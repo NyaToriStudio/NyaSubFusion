@@ -11,7 +11,16 @@
 import re
 import xml.etree.ElementTree as ET
 
-from ..sources.subtitle import OWN_MARK, _NS, _TTML_DOC, _ttml_time, extract_arib_ttml_glyphs, resolve_arib_svg_map
+from ..env import log
+from ..sources.subtitle import (
+    _NS,
+    _TTML_DOC,
+    OWN_MARK,
+    _ttml_time,
+    defrag_arib_ttml,
+    extract_arib_ttml_glyphs,
+    resolve_arib_svg_map,
+)
 from . import fonts
 from .ass import esc as ass_esc, ts
 
@@ -50,13 +59,16 @@ def _rgba(v):
 def parse_ttml(path):
     """读出每条字幕在画面上的样子：[{"start", "end", "boxes": [{"x", "y", "w", "h", "bg", "spans": [...]}]}]，
     span：{"text", "fw", "fh", "sp", "color"}（字宽、字高、字间距、文字颜色）。另外返回画布大小 (宽, 高)。"""
-    raw = open(path, "rb").read()
+    from pathlib import Path
+
+    raw = defrag_arib_ttml(Path(path).read_bytes())
     svg_map = resolve_arib_svg_map(extract_arib_ttml_glyphs(raw))
-    docs, far = [], 0.0
+    docs, far, bad_xml = [], 0.0, 0
     for m in _TTML_DOC.finditer(raw):
         try:
             root = ET.fromstring(m.group(1))
         except ET.ParseError:
+            bad_xml += 1
             continue
         styles = {}
         for st in root.iter(f"{{{_NS['tt']}}}style"):
@@ -104,6 +116,8 @@ def parse_ttml(path):
             out[-1]["end"] = max(out[-1]["end"], d["end"])
             continue
         out.append(d)
+    if bad_xml:
+        log(f"  警告：ARIB-TTML 原样字幕导出时有 {bad_xml} 条因数据流残损跳过")
     canvas = (3840, 2160) if far > 1920 else (1920, 1080)
     return out, canvas
 
