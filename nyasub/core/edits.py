@@ -185,15 +185,27 @@ def _split(cues, op):
     return out
 
 
+def _merge_sort_key(c, order_map):
+    """多条合并时的排序：先按出现时间，同一时刻出现的画面字按从上到下（同行容差内按从左到右）版面阅读顺序排。"""
+    r = c.get("rect")
+    has_r = isinstance(r, (list, tuple)) and len(r) == 4
+    y_bucket = round(float(r[1]), 1) if has_r else 9.9
+    x0 = float(r[0]) if has_r else 9.9
+    return (round(float(c["start"]), 2), y_bucket, x0, order_map.get(c["id"], 0))
+
+
 def _merge(cues, op):
-    ids = op["ids"]
-    group = [c for c in cues if c["id"] in ids]
+    id_set = set(op["ids"])
+    order_map = {c["id"]: idx for idx, c in enumerate(cues)}
+    group = [c for c in cues if c["id"] in id_set]
     if len(group) < 2:
         return cues
-    group.sort(key=lambda c: c["start"])
+    group.sort(key=lambda c: _merge_sort_key(c, order_map))
     first_c = min(group, key=lambda c: c["start"])
     last_c = max(group, key=lambda c: c["end"])
     head = copy.deepcopy(group[0])
+    for k in ("parts", "parts_onscreen", "auto_edits", *SEG_KEYS):
+        head.pop(k, None)
     head["start"] = first_c["start"]
     head["end"] = last_c["end"]
     ms = bool(first_c.get("manual_start", first_c.get("manual_time", False)))
@@ -203,7 +215,7 @@ def _merge(cues, op):
     codes = {k for c in group for k in c.get("tr", {})}
     head["tr"] = {k: {"text": "\n".join(c["tr"][k]["text"] for c in group if c.get("tr", {}).get(k, {}).get("text"))}
                   for k in codes}
-    head["sources"] = [s for c in group for s in c.get("sources", [])]
+    head["sources"] = list(dict.fromkeys(s for c in group for s in c.get("sources", [])))
     head["flags"] = sorted({f for c in group for f in c.get("flags", [])})
     head["onscreen"] = any(c.get("onscreen") for c in group)
     if not (head.get("speaker") or "").strip():
@@ -215,9 +227,13 @@ def _merge(cues, op):
     if len(rects) >= 2:
         head["rect"] = [round(min(r[0] for r in rects), 4), round(min(r[1] for r in rects), 4),
                         round(max(r[2] for r in rects), 4), round(max(r[3] for r in rects), 4)]
+        head.pop("pos", None)
+        head.pop("near", None)
+    elif len(rects) == 1 and "rect" not in head:
+        head["rect"] = list(rects[0])
     head["review"] = "todo"
     rest = {c["id"] for c in group[1:]}
-    return [head if c["id"] == group[0]["id"] else c for c in cues if c["id"] not in rest]
+    return [head if c["id"] == head["id"] and c["id"] == group[0]["id"] else c for c in cues if c["id"] not in rest]
 
 
 def _effective_sources(cue, fields):
@@ -694,6 +710,45 @@ class Store:
             e = self.load()
             e["ops"].append(op)
             return self.save(e)
+
+    def add_merge_op(self, cues, ids):
+        """将任意 2 条及以上字幕合并为一条整块（支持跨行多选）：
+        同步更新首条已有字段覆写与外接并集框 rect，避免合并前对首条做过的单条修改在二次 _fields 时反盖合并结果，
+        且确保重注音 info_geometry 完整保留用户手工合并的跨区域并集框。返回合并后的目标 cue id。"""
+        id_set = {str(x) for x in (ids or []) if x}
+        order_map = {c["id"]: idx for idx, c in enumerate(cues)}
+        group = [c for c in cues if c["id"] in id_set]
+        if len(group) < 2:
+            raise ValueError("至少需要选择 2 条字幕才能合并")
+        group.sort(key=lambda c: _merge_sort_key(c, order_map))
+        sorted_ids = [c["id"] for c in group]
+        merged_list = _merge(cues, {"ids": sorted_ids})
+        head = next(c for c in merged_list if c["id"] == sorted_ids[0])
+        rects = [c["rect"] for c in group if isinstance(c.get("rect"), (list, tuple)) and len(c["rect"]) == 4]
+        with self._lock:
+            e = self.load()
+            e["ops"].append({"op": "merge", "ids": sorted_ids})
+            cur = dict(e["cues"].get(head["id"]) or {})
+            for k in ("parts", "pos", "near", *SEG_KEYS):
+                cur.pop(k, None)
+            if "orig" in cur:
+                cur["orig"] = head["orig"]["text"]
+            if "tr" in cur:
+                cur["tr"] = {k: v["text"] for k, v in (head.get("tr") or {}).items()}
+            if "start" in cur:
+                cur["start"] = head["start"]
+            if "end" in cur:
+                cur["end"] = head["end"]
+            if "sources" in cur:
+                cur["sources"] = head["sources"]
+            if len(rects) >= 2:
+                cur["rect"] = head["rect"]
+            if cur:
+                e["cues"][head["id"]] = cur
+            else:
+                e["cues"].pop(head["id"], None)
+            self.save(e)
+            return head["id"]
 
     def add_insert_op(self, op):
         """在锁内分配唯一 insert id 并原子写入，避免并发新建（如等待大模型翻译期间连续点击）撞号或覆盖。"""

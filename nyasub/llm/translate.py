@@ -188,8 +188,9 @@ def shown(cues):
     return [c for c in cues if c.get("type") != "drop"]
 
 
-def apply_result(chunk, result, tgt, src_lang, *, skip_sound_annotations=False):
-    """校验大模型结果，返回 (cues, 漏掉的 id)。时间由 src 计算。"""
+def apply_result(chunk, result, tgt, src_lang, *, skip_sound_annotations=False, has_visual=False):
+    """校验大模型结果，返回 (cues, 漏掉的 id)。时间由 src 计算。
+    has_visual=True 表示本段整理已附带真实参考画面（模型直接看图+坐标判断同卡合并与独立对象分拆），不再用盲几何规则 split_labels 事后强拆。"""
     by_id = {it["id"]: it for it in chunk}
     seen, cues = set(), []
     for c in result.get("cues", []) or []:
@@ -213,7 +214,7 @@ def apply_result(chunk, result, tgt, src_lang, *, skip_sound_annotations=False):
         tr = (c.get("tr") or c.get("zh") or "").strip()
         srcs, orig, tr, split = split_unspoken(srcs, orig, tr)
         srcs, loose = split_orphans(srcs, orig)
-        labels = split_labels(srcs, c.get("type"))
+        labels = None if has_visual else split_labels(srcs, c.get("type"))
         if labels:
             cues += [make_cue([it], it["text"], "", tgt, c.get("type"), src_lang) for it in labels]
             continue
@@ -521,7 +522,7 @@ def organize_api(items, cfg, cache_dir, src_code, known_terms, *, video=None, gr
         nonlocal use_grids
         if use_grids and chunk_grids:
             try:
-                return llm.chat_json(system, user_text + prompts.ORGANIZE_GRIDS_NOTE, chunk_grids)
+                return llm.chat_json(system, user_text + prompts.ORGANIZE_GRIDS_NOTE, chunk_grids), True
             except FatalLLMError as e:
                 if e.status in (401, 403):
                     raise
@@ -529,7 +530,7 @@ def organize_api(items, cfg, cache_dir, src_code, known_terms, *, video=None, gr
                 if callable(on_vision_unsupported):
                     on_vision_unsupported()
                 log(f"  整理接口不接受图片（{str(e)[:120]}），这一集改为不带画面拼图整理")
-        return llm.chat_json(system, user_text)
+        return llm.chat_json(system, user_text), False
 
     for i, chunk in enumerate(chunks, 1):
         progress(i - 1, len(chunks), f"整理 {i}/{len(chunks)} 段", every=0)
@@ -543,13 +544,14 @@ def organize_api(items, cfg, cache_dir, src_code, known_terms, *, video=None, gr
                 Path(grid_dir) / f"chunk_{i:03d}_{int(c_start)}_{int(c_end)}",
                 interval=5.0, abs_time=True,
             )
-        cues, missing = apply_result(chunk, _ask_chunk(prompt, chunk_grids), tgt_code, src.code,
-                                     skip_sound_annotations=skip_sound)
+        raw_res, used_visual = _ask_chunk(prompt, chunk_grids)
+        cues, missing = apply_result(chunk, raw_res, tgt_code, src.code,
+                                     skip_sound_annotations=skip_sound, has_visual=used_visual)
         if missing:
             log(f"  模型漏了 {len(missing)} 条，补问一次")
-            retry = _ask_chunk(prompt + f"\n\n上次输出漏掉了这些 id：{', '.join(missing)}。请重新完整输出。", chunk_grids)
+            retry, retry_visual = _ask_chunk(prompt + f"\n\n上次输出漏掉了这些 id：{', '.join(missing)}。请重新完整输出。", chunk_grids)
             cues2, missing2 = apply_result(chunk, retry, tgt_code, src.code,
-                                           skip_sound_annotations=skip_sound)
+                                           skip_sound_annotations=skip_sound, has_visual=retry_visual)
             if len(missing2) < len(missing):
                 cues, missing = cues2, missing2
             cues += fallback(chunk, missing, tgt_code, src.code)

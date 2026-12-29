@@ -70,7 +70,8 @@ DEFS = {
     # 整理：几路来源合并成一条条字幕（多来源合并、纠错字、分类、丢杂字），只出原文（以前是“翻译”的一部分，翻译 v5 时拆出来）
     # v2：不再顺带翻译（要看译文才能定的合并、分屏放到翻译那一步）；v3：同样的话前后说了两遍（时间错开）各成一条
     "organize": StageDef(["fuse"], ["project.targets", "project.context", "project.synopsis", "llm.model", "llm.temperature",
-                                    "llm.chunk_seconds", "llm.chunk_max_items"], version=8),
+                                    "llm.chunk_seconds", "llm.chunk_max_items"], version=9),
+    # v9：附带参考画面拼图时信任模型对同一视觉信息单元与独立对象标签的合并/分拆裁决，不再用盲几何规则 split_labels 事后强拆（无画面时保留兜底）；
     # v8：画面字去除易误导的「像台词 / 像说明」规则猜测标签，仅提供客观几何位置与字号尺度；
     # v7：整理阶段显示多轨说话人与原声语序参考，并在启用参考画面时附 3×3 缩略画面拼图辅助判断场景与类型；
     # v6：纯语音为主（无官方自带字幕 subs）时允许整理阶段按影视字幕阅读节奏对同一人连贯碎段做保守语义合屏；

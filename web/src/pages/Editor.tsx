@@ -199,7 +199,6 @@ export function EditorPage() {
   const [speakerTarget, setSpeakerTarget] = useState<Cue | null>(null);
   const [songSheetCue, setSongSheetCue] = useState<Cue | null>(null);
   const [addingCount, setAddingCount] = useState(0);        // 正在通过时间轴新建/翻译中的条数（展示加载提示）
-  const [hint, setHint] = useState<string | null>(null);   // 鼠标停在合并按钮上时，高亮将被合并进来的那一条
   const [filter, setFilter] = useState<Filter>("all");
   const [showBoxes, setShowBoxes] = useState(false);
   const [drawZone, setDrawZone] = useState(false);
@@ -792,7 +791,7 @@ export function EditorPage() {
         </div>
       </div>
       <Timeline refLanes={layout.ref} onToggleRef={() => setLayout((l) => ({ ...l, ref: !l.ref }))} duration={duration} time={time} pps={pps} subs={d.subs} ocr={d.ocr} asr={d.asr} fused={d.fused.items} cues={cues}
-                target={target} peaks={peaks} selected={sel} hint={hint} onSeek={(t) => player.current?.seek(t)} onSelect={(id, at) => { if (at === undefined) select(id); else { select(id, false); player.current?.seek(at); } }}
+                target={target} peaks={peaks} selected={sel} onSeek={(t) => player.current?.seek(t)} onSelect={(id, at) => { if (at === undefined) select(id); else { select(id, false); player.current?.seek(at); } }}
                 onSegSwap={(id, a, b) => edit(() => api.cuePieces(s.pid!, id, { action: "swap", seg: a, with: b }), "已交换两段的顺序")}
                 onSegSplit={(id, k) => edit(() => api.cuePieces(s.pid!, id, { action: "split", at: k }), "已拆成两条字幕")}
                 onCueTime={async (id, t) => { await edit(() => api.editCue(s.pid!, id, t), "时间已保存"); }}
@@ -929,7 +928,7 @@ export function EditorPage() {
                 <div className="hk-row"><span>快退 / 快进 2s (Shift 10s)</span><code>← →</code></div>
                 <div className="hk-row"><span>倍速慢一档 / 快一档</span><code>[  ]</code></div>
                 <div className="hk-row"><span>标记 / 取消标记待查</span><code>M</code></div>
-                <div className="hk-row"><span>区间多选 / 逐条多选</span><code>Shift / Ctrl + 点击</code></div>
+                <div className="hk-row"><span>区间多选 / 逐条多选（可一键合并整块）</span><code>Shift / Ctrl + 点击</code></div>
                 <div className="hk-row"><span>删除选中字幕（支持多选）</span><code>Delete / Ctrl+Backspace</code></div>
                 <div className="hk-row"><span>退出打字框焦点</span><code>Esc / 点画面或时间轴</code></div>
               </div>
@@ -940,6 +939,16 @@ export function EditorPage() {
           <>
             <div className="batchbar">
               <b>已选 {multiSel.length} 条</b>
+              <button type="button" className="btn sm" disabled={batchBusy || deleting}
+                      title={`把选中的 ${multiSel.length} 条字幕合并成一条整块（无需相邻；画面字自动合并外框，Ctrl+Z 可撤销）`}
+                      onClick={async (e) => {
+                        e.currentTarget.blur();
+                        const n = multiSel.length;
+                        const ok = await edit(() => api.mergeCues(s.pid!, multiSel), `已将 ${n} 条字幕合并成一条（Ctrl+Z 可撤销）`);
+                        if (ok) { setMultiSel([]); setBatchNoteOpen(false); }
+                      }}>
+                合并成一条
+              </button>
               <select className="inp" style={{ width: "auto", padding: "2px 6px", fontSize: 12 }} value="" disabled={batchBusy}
                       title="把选中的所有字幕一键改成同一类型（如歌曲 / 旁白 / 台词）"
                       onChange={(e) => {
@@ -1039,7 +1048,7 @@ export function EditorPage() {
               {visible.map((c) => (
                 <CueRow key={c.id} cue={c} num={indexMap.get(c.id) ?? 0} target={target}
                         isSel={c.id === sel} isMulti={multiSet.has(c.id)} isCur={current.has(c.id)}
-                        isHint={c.id === hint} isFlash={c.id === flash}
+                        isFlash={c.id === flash}
                         onClick={onRowClick} onEditSpeaker={setSpeakerTarget} />
               ))}
             </tbody></table>
@@ -1159,7 +1168,7 @@ export function EditorPage() {
         />
       )}
       {selected ? <Inspector key={selected.id + JSON.stringify([selected.tr, selected.orig.text, selected.start, selected.end, selected.parts, selected.parts_type, selected.parts_show, selected.parts_layout, selected.speaker ?? ""])} cue={selected} index={selectedIdx} onStep={step}
-                               time={time} prev={cues[selectedIdx - 1]} next={cues[selectedIdx + 1]} target={target} onHint={setHint} onJump={setSel} indexMap={indexMap}
+                               time={time} onJump={setSel} indexMap={indexMap}
                                panels={panels} onTogglePanel={togglePanel}
                                onEditSpeaker={() => setSpeakerTarget(selected)}
                                onOpenSongSheet={() => setSongSheetCue(selected)}
@@ -1177,8 +1186,6 @@ export function EditorPage() {
                                    : body.action === "layout" ? "已更改这一段的版式"
                                    : body.action === "type" ? (["info", "name", "title"].includes(body.type ?? "") ? "这一段已拆成单独的说明" : "已更改这一段的类型")
                                    : body.at === "all" ? "已全部拆成单独的字幕" : "已拆成两条字幕")}
-                               onMergeUp={() => { const p = cues[selectedIdx - 1]; setHint(null); edit(() => api.mergeNext(s.pid!, p.id), `已和上面的 #${selectedIdx} 合并`); }}
-                               onMergeDown={() => { setHint(null); edit(() => api.mergeNext(s.pid!, selected.id), `已和下面的 #${selectedIdx + 2} 合并`); }}
                                onDelete={() => void deleteIds([selected.id])} deleting={deleting} />
           : <div className="isec dim">点时间轴或列表里的一条字幕，在这里对照来源、修改原文 / 译文 / 读音。</div>}
       </aside>
@@ -1186,9 +1193,9 @@ export function EditorPage() {
   );
 }
 
-const CueRow = memo(function CueRow({ cue: c, num, target, isSel, isMulti, isCur, isHint, isFlash, onClick, onEditSpeaker }: {
+const CueRow = memo(function CueRow({ cue: c, num, target, isSel, isMulti, isCur, isFlash, onClick, onEditSpeaker }: {
   cue: Cue; num: number; target: string;
-  isSel: boolean; isMulti: boolean; isCur: boolean; isHint: boolean; isFlash: boolean;
+  isSel: boolean; isMulti: boolean; isCur: boolean; isFlash: boolean;
   onClick: (id: string, e: React.MouseEvent) => void;
   onEditSpeaker: (c: Cue) => void;
 }) {
@@ -1196,7 +1203,7 @@ const CueRow = memo(function CueRow({ cue: c, num, target, isSel, isMulti, isCur
   const flags = shownFlags(c, edits);
   const hasSongDiff = edits.some((e) => e.kind === "song");
   return (
-    <tr data-id={c.id} className={`${isSel ? "sel" : ""} ${isMulti ? "multi" : ""} ${isCur ? "cur" : ""} ${isHint ? "hint" : ""} ${isFlash ? "flash" : ""} ${edits.length ? "song-diff" : ""}`} onClick={(e) => onClick(c.id, e)}>
+    <tr data-id={c.id} className={`${isSel ? "sel" : ""} ${isMulti ? "multi" : ""} ${isCur ? "cur" : ""} ${isFlash ? "flash" : ""} ${edits.length ? "song-diff" : ""}`} onClick={(e) => onClick(c.id, e)}>
       <td><span className={`dot ${c.review}`} /></td><td className="dim">{num}</td>
       <td className="t">{fmt(c.start)} → {fmt(c.end)}</td><td className="typ">{TYPE_LBL[c.type] ?? c.type}</td>
       <td>
@@ -1234,9 +1241,9 @@ type PieceAction = { action: "split" | "join"; at: number | "all" } | { action: 
 
 const splitBars = (text: string) => text.split("｜").filter((p) => p.trim());
 
-function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJump, indexMap, panels, onTogglePanel, onEditSpeaker, onOpenSongSheet, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onMergeUp, onMergeDown, onDelete, deleting }: {
-  cue: Cue; index: number; onStep: (d: number) => void; time: number; prev?: Cue; next?: Cue; target: string;
-  onHint: (id: string | null) => void; onJump: (id: string) => void; indexMap: Map<string, number>;
+function Inspector({ cue, index, onStep, time, onJump, indexMap, panels, onTogglePanel, onEditSpeaker, onOpenSongSheet, alts, heard, onClearAlts, onClearHeard, onRetranslate, onRelisten, onSplit, onPieces, onDelete, deleting }: {
+  cue: Cue; index: number; onStep: (d: number) => void; time: number;
+  onJump: (id: string) => void; indexMap: Map<string, number>;
   panels: InspectorPanels; onTogglePanel: (k: keyof InspectorPanels) => void;
   onEditSpeaker: () => void; onOpenSongSheet: () => void;
   alts: { orig: string; tr: string }[] | "loading" | null;
@@ -1244,14 +1251,8 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJum
   onClearAlts: () => void; onClearHeard: () => void;
   onRetranslate: (instruction: string) => void; onRelisten: (instruction: string) => void;
   onSplit: () => void; onPieces: (body: PieceAction) => void;
-  onMergeUp: () => void; onMergeDown: () => void;
   onDelete: () => void; deleting: boolean;
 }) {
-  // 合并按钮的提示：和哪一条合并、合并后的时间和文字
-  const mergeTip = (a: Cue, b: Cue) =>
-    `合并成一条：${fmt(a.start)} → ${fmt(b.end)}
-原文：${a.orig.text} ／ ${b.orig.text}
-译文：${a.tr[target]?.text ?? ""} ／ ${b.tr[target]?.text ?? ""}`;
   const canSplit = time > cue.start + 0.2 && time < cue.end - 0.2;
   const s = useStore();
   const d = s.data!;
@@ -1980,16 +1981,10 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJum
         </div>
       </div>
 
-      {/* 固定底栏：拆分、上下合并、删除 */}
+      {/* 固定底栏：拆分、删除（合并请用列表 Shift / Ctrl 多选） */}
       <div className="insp-foot">
         <button type="button" className="btn sm" disabled={busy || !canSplit} title={canSplit ? `在 ${fmt(time)} 处拆成两条字幕` : "把播放头移到这条字幕中间"}
                 onClick={(e) => { e.currentTarget.blur(); onSplit(); }}>✂ 拆成两条</button>
-        <button type="button" className="btn sm" disabled={busy || !prev} title={prev ? mergeTip(prev, cue) : "上面没有字幕"}
-                onClick={(e) => { e.currentTarget.blur(); onMergeUp(); }}
-                onMouseEnter={() => prev && onHint(prev.id)} onMouseLeave={() => onHint(null)}>↑ 合并 #{index}</button>
-        <button type="button" className="btn sm" disabled={busy || !next} title={next ? mergeTip(cue, next) : "下面没有字幕"}
-                onClick={(e) => { e.currentTarget.blur(); onMergeDown(); }}
-                onMouseEnter={() => next && onHint(next.id)} onMouseLeave={() => onHint(null)}>↓ 合并 #{index + 2}</button>
         <span className="sp" />
         <button type="button" className="btn sm ghost dim-danger" disabled={busy || deleting}
                 title="删掉这一条（快捷键 Delete 或 Cmd/Ctrl+Backspace，Cmd/Ctrl+Z 可撤销）"

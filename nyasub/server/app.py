@@ -2165,15 +2165,30 @@ def create_app(token: str | None = None) -> FastAPI:
         store.save(e)  # 几步拆分算一次修改，撤销一次就回来
         return _edit_result(pid, first)
 
+    @app.post("/api/projects/{pid}/cues/merge")
+    def merge_cues_batch(pid: str, body: dict = Body(...)):
+        """把多选的 2 条及以上字幕（不必相邻）合并成一条整块。"""
+        ids = body.get("ids") if isinstance(body, dict) else None
+        if not isinstance(ids, list) or len(ids) < 2:
+            raise HTTPException(400, "至少需要选择 2 条字幕才能合并")
+        with _edit_lock(pid):
+            run, cues = _current_cues(pid)
+            try:
+                head_id = EditStore(run.proj).add_merge_op(cues, ids)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
+            return _edit_result(pid, head_id)
+
     @app.post("/api/projects/{pid}/cues/{cid}/merge")
     def merge_cue(pid: str, cid: str):
         """和下一条合并。"""
-        run, cues = _current_cues(pid)
-        i = next((k for k, c in enumerate(cues) if c["id"] == cid), None)
-        if i is None or i + 1 >= len(cues):
-            raise HTTPException(400, "后面没有字幕可以合并")
-        EditStore(run.proj).add_op({"op": "merge", "ids": [cid, cues[i + 1]["id"]]})
-        return _edit_result(pid, cid)
+        with _edit_lock(pid):
+            run, cues = _current_cues(pid)
+            i = next((k for k, c in enumerate(cues) if c["id"] == cid), None)
+            if i is None or i + 1 >= len(cues):
+                raise HTTPException(400, "后面没有字幕可以合并")
+            head_id = EditStore(run.proj).add_merge_op(cues, [cid, cues[i + 1]["id"]])
+            return _edit_result(pid, head_id)
 
     @app.post("/api/projects/{pid}/cues")
     def insert_cue(pid: str, body: dict = Body(...)):

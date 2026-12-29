@@ -1971,4 +1971,53 @@ def test_stage_b_layout_cards_dup_guard_and_reading_order():
     assert _fix_info_line_order("新潟県\n新潟港", srcs) == "新潟港\n新潟県"
 
 
+def test_organize_visual_skips_split_labels_and_multiselect_merge_block(tmp_path):
+    """议题 7：
+    1) organize 带真实参考画面（has_visual=True）时信任模型看图合好的分栏卡片，不再被盲几何 split_labels 劈碎；无画面（has_visual=False）时照旧兜底拆分；
+    2) Store.add_merge_op 支持跨行多选（中间夹了旁白）合并整块：同时刻画面字按从上到下、从左到右排好，保留合并前单条编辑，生成并集外框 rect，且一步 Ctrl+Z 完整撤销。"""
+    from nyasub.core import edits as edits_mod
+    from nyasub.llm.translate import apply_result
+
+    chunk = [
+        {"id": "o2504", "src": "ocr", "start": 3597.85, "end": 3605.95, "text": "火", "rect": [0.5148, 0.1556, 0.5758, 0.2639]},
+        {"id": "o2507", "src": "ocr", "start": 3597.85, "end": 3605.95, "text": "夜11:15\nウルトラQ\n4Kリマスター版",
+         "rect": [0.6281, 0.1639, 0.8211, 0.5069]},
+    ]
+    llm_res = {"cues": [{"src": ["o2504", "o2507"], "type": "info", "orig": "火 夜11:15\nウルトラQ\n4Kリマスター版"}], "drop": []}
+
+    cues_vis, miss_vis = apply_result(chunk, llm_res, "zh-Hans", "ja", has_visual=True)
+    assert miss_vis == [] and len(cues_vis) == 1
+    assert cues_vis[0]["sources"] == ["o2504", "o2507"]
+
+    cues_blind, _ = apply_result(chunk, llm_res, "zh-Hans", "ja", has_visual=False)
+    assert len(cues_blind) == 2
+
+    # 编辑器多选整块合并（含非相邻跨旁白 + 合并前改过单条译文 + 一步撤销）
+    base_cues = [
+        {"id": "q1", "start": 3597.85, "end": 3605.95, "type": "info", "sources": ["o2507"], "onscreen": True,
+         "rect": [0.6281, 0.1639, 0.8211, 0.5069], "orig": {"lang": "ja", "text": "夜11:15\nウルトラQ"},
+         "tr": {"zh-Hans": {"text": "晚11:15\n《奥特Q》"}}, "flags": [], "review": "todo"},
+        {"id": "q2", "start": 3598.52, "end": 3601.54, "type": "narration", "sources": ["a881"], "onscreen": False,
+         "orig": {"lang": "ja", "text": "最新のアニメから"}, "tr": {"zh-Hans": {"text": "从最新动画"}}, "flags": [], "review": "todo"},
+        {"id": "q3", "start": 3597.85, "end": 3605.95, "type": "info", "sources": ["o2504"], "onscreen": True,
+         "rect": [0.5148, 0.1556, 0.5758, 0.2639], "orig": {"lang": "ja", "text": "火"},
+         "tr": {"zh-Hans": {"text": "火曜"}}, "flags": [], "review": "todo"},
+    ]
+    store = edits_mod.Store(tmp_path)
+    store.set_fields("q3", {"tr": {"zh-Hans": "周二"}})
+    cur = edits_mod.apply(base_cues, store.load(), "ja")
+    head_id = store.add_merge_op(cur, ["q1", "q3"])
+    assert head_id == "q3"  # 同一时刻 x 更靠左的『火』(0.5148) 排在『夜11:15』(0.6281) 前面
+    merged = edits_mod.apply(base_cues, store.load(), "ja")
+    assert [c["id"] for c in merged] == ["q3", "q2"]
+    assert merged[0]["tr"]["zh-Hans"]["text"] == "周二\n晚11:15\n《奥特Q》"
+    assert merged[0]["rect"] == [0.5148, 0.1556, 0.8211, 0.5069]
+
+    # 一步 Ctrl+Z 撤销后完整还原合并前的 3 条与 q3 的单条编辑
+    store.undo()
+    undone = edits_mod.apply(base_cues, store.load(), "ja")
+    assert len(undone) == 3
+    assert next(c for c in undone if c["id"] == "q3")["tr"]["zh-Hans"]["text"] == "周二"
+
+
 
