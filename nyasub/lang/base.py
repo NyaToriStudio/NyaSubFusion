@@ -53,6 +53,36 @@ class LanguagePack:
             return text
         return orthography.normalize_alphabetic(text) if self.word_based else orthography.normalize_universal(text)
 
+    def phonetic_tokens(self, text: str) -> list[tuple[int, int, str, str, str]]:
+        """把原文切为带字符区间与归一化读音键的词素序列：[(begin, end, surface, phonetic_key, pos)]。
+        默认实现：ASCII 字母数字连续成词（不从英文单词中间劈开），其余单字成词，标点空白 phonetic_key 为空串。"""
+        from ..textutil import norm
+
+        if not text:
+            return []
+        out: list[tuple[int, int, str, str, str]] = []
+        i, n = 0, len(text)
+        while i < n:
+            ch = text[i]
+            if ch.isascii() and ch.isalnum():
+                j = i + 1
+                while j < n and text[j].isascii() and text[j].isalnum():
+                    j += 1
+                surf = text[i:j]
+                out.append((i, j, surf, norm(surf), "word"))
+                i = j
+            else:
+                nk = norm(ch)
+                out.append((i, i + 1, ch, nk, "char" if nk else "punct"))
+                i += 1
+        return out
+
+    def phonetic_norm(self, text: str) -> str:
+        """整句归一化读音键（日语把汉字与假名统一转平假名读音，消除「ご機嫌様 ↔ ごきげんさま」「七夕祭り ↔ 七夕まつり」表记差异）。"""
+        from ..textutil import norm
+
+        return "".join(p for _, _, _, p, _ in self.phonetic_tokens(text)) or norm(text)
+
     # ---------- 给大模型的说明 ----------
     def prompt_source_notes(self, with_tr=True) -> str:
         """作为源语言时，给大模型的额外说明（字幕习惯、方言等）。"""

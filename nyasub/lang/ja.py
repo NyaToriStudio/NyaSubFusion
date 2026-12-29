@@ -81,6 +81,35 @@ def _phrases(text):
         return None
 
 
+@lru_cache(maxsize=8192)
+def _ja_phonetic_tokens(text: str):
+    """Sudachi 整句分词提取平假名读音序列：tuple[(begin, end, surface, reading_norm, pos0)]。"""
+    from ..textutil import norm
+
+    if not text:
+        return ()
+    try:
+        from sudachipy import SplitMode
+
+        toks = _tok().tokenize(text, SplitMode.C)
+    except Exception:
+        return None
+    skip = {"補助記号", "記号", "空白"}
+    out = []
+    for m in toks:
+        pos0 = m.part_of_speech()[0]
+        surf = m.surface()
+        if pos0 in skip:
+            p = ""
+        elif surf.isascii():
+            p = norm(surf)
+        else:
+            r = ruby.to_hira(m.reading_form() or "")
+            p = norm(r) if r and r != "*" else norm(surf)
+        out.append((m.begin(), m.end(), surf, p, pos0))
+    return tuple(out)
+
+
 # 粘着前面那个词的：它们前面不断（一行不以助词、助动词、接尾辞开头）
 _ATTACHED = {"助詞", "助動詞", "接尾辞", "補助記号"}
 
@@ -102,6 +131,12 @@ class Japanese(LanguagePack):
 
     def normalize_orthography(self, text: str) -> str:
         return orthography.normalize_ja(text)
+
+    def phonetic_tokens(self, text: str) -> list[tuple[int, int, str, str, str]]:
+        res = _ja_phonetic_tokens(text or "")
+        if res is None:
+            return super().phonetic_tokens(text)
+        return list(res)
 
     def leftover(self, text: str, orig: str = "") -> bool:
         if super().leftover(text, orig):
