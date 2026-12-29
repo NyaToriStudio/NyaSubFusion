@@ -489,3 +489,42 @@ def test_config_and_pipeline_stage2_fingerprints(sample, tmp_path, monkeypatch):
     })[0]
     fp_moss = pipeline.Run(sample, cfg_moss, pipeline.Options())._extra("asr")["api"]
     assert fp_moss["kind"] == "moss" and fp_moss["model"] == "moss-transcribe-diarize" and fp_moss["moss_align_long"] is False
+
+
+def test_leading_close_punct_on_itn_numbers_reattached_to_prev_word():
+    """MAI-Transcribe-2.5 ITN 将顿号/句号粘在数字词首（'、400'、'。8'）时：
+    剥离闭合标点归还到前词末尾，断句后绝不出现句首悬空顿号/句号，同时保留合法句首省略号（'…そう'）与小数点（'.5'）。"""
+    resp = {
+        "language": "ja",
+        "segments": [{
+            "id": 1, "start": 1.92, "end": 7.0,
+            "text": "水を待ちわびていた、400年続く農家の相原啓作さんです。",
+            "speaker": 1,
+        }],
+        "words": [
+            *_char_words("水を待ちわびていた", 1.92, step=0.15, speaker="1"),
+            {"word": "、400", "start": 3.84, "end": 4.28, "speaker": 1},
+            *_char_words("年続く農家の相原啓作さんです。", 4.28, step=0.14, speaker="1"),
+            {"word": "。8", "start": 9.10, "end": 9.50, "speaker": 1},
+            *_char_words("月4日です。", 9.50, step=0.14, speaker="1"),
+        ],
+    }
+    for w in resp["words"]:
+        if "w" in w and "word" not in w:
+            w["word"], w["start"], w["end"] = w.pop("w"), w.pop("s"), w.pop("e")
+    segs = asr_api._from_verbose(resp, 754.775, onset_shift=-0.04)
+    reseg = segment.resegment_segments(segs, language="ja", mode="rules", max_chars=22)
+    texts = [s["text"] for s in reseg]
+    assert texts[0] == "水を待ちわびていた、"
+    assert texts[1].startswith("400年続く農家の")
+    assert texts[-2].endswith("です。。") or texts[-2].endswith("です。")
+    assert texts[-1] == "8月4日です。"
+    assert not any(t.startswith(("、", "。", "，", ",")) for t in texts)
+
+    # 合法句首省略号、左引号与英文小数点完全保留
+    keep_ws = [
+        {"w": "…そう", "s": 0.0, "e": 0.4},
+        {"w": "「400」", "s": 0.5, "e": 0.9},
+        {"w": ".5", "s": 1.0, "e": 1.3},
+    ]
+    assert [w["w"] for w in segment.normalize_word_punct(keep_ws)] == ["…そう", "「400」", ".5"]

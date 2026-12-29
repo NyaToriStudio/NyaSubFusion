@@ -22,7 +22,7 @@ import numpy as np
 from .. import lang as lang_mod
 from ..env import log
 
-SEGMENT_V = 2
+SEGMENT_V = 3
 
 SBD_REPO = "strangelab/sat-3l-sm-onnx-int4-embeddings"
 SBD_MODEL_FILE = "model_optimized.onnx"
@@ -36,6 +36,38 @@ STRIDE_TOKENS = 240
 _SENT_END = frozenset("。！？!?…")
 _CLAUSE_PUNCT = frozenset("、，,;:")
 _COMMA_PUNCT = frozenset("、，,")
+_LEAD_CLOSE_PUNCT = re.compile(r"^(\s*)([、。，,;!！？?；：」』）\]\}】》〉]+)(.*)$", re.S)
+
+
+def normalize_word_punct(words: list[dict]) -> list[dict]:
+    """将误粘在词首的闭合标点（如 MAI-Transcribe ITN 产出的 '、400'、'。8'、'、3000'）剥离并归还到前一词末尾，
+    既恢复前词的句末/分句标点特征（sent_end / clause_p），又彻底杜绝断句切分后顿号或句号悬在下一句句首。"""
+    if not words:
+        return []
+    out: list[dict] = []
+    for w in words:
+        raw = str(w.get("w") or "")
+        if not raw.strip():
+            continue
+        m = _LEAD_CLOSE_PUNCT.match(raw)
+        if not m:
+            out.append(dict(w))
+            continue
+        ws, punct, rest = m.groups()
+        if rest.strip():
+            if out and not str(out[-1]["w"]).endswith(punct):
+                out[-1]["w"] = str(out[-1]["w"]) + punct
+            out.append(dict(w, w=ws + rest.lstrip()))
+        elif out:
+            gap = float(w.get("s", 0.0)) - float(out[-1].get("e", 0.0))
+            p_spk = (out[-1].get("speaker") or "").strip()
+            c_spk = (w.get("speaker") or "").strip()
+            if (p_spk and c_spk and p_spk != c_spk) or gap >= 0.5:
+                if not str(out[-1]["w"]).endswith(punct):
+                    out[-1]["w"] = str(out[-1]["w"]) + punct
+            else:
+                out.append(dict(w))
+    return out
 _CJK_LANGS = frozenset({"ja", "zh", "yue", "ko"})
 _CJK_CHAR_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
 _LATIN_ALNUM_START = re.compile(r"^[A-Za-z0-9]")
@@ -465,7 +497,7 @@ def segment_word_stream(
     hard_pause: float = 1.2,
 ) -> list[dict]:
     """对连续逐词流按说话人硬边界 + 长停顿硬边界 + ONNX SBD + 文节 DP 切分为字幕段列表。"""
-    clean_words = [w for w in words if str(w.get("w") or "").strip()]
+    clean_words = normalize_word_punct(words)
     if not clean_words:
         return []
 

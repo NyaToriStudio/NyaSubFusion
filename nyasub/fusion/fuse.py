@@ -954,8 +954,23 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         if tgt:
             e["merged_into"] = tgt
 
-    asr = [a for a in asr if not any(h in a["text"] for h in pack.hallucinations)
-           and not (a.get("no_speech", 0) > 0.6 and a.get("logprob", 0) < -1.0)]
+    from ..sources.segment import _LEAD_CLOSE_PUNCT
+
+    cleaned_asr = []
+    for a in asr:
+        if any(h in a["text"] for h in pack.hallucinations) or (a.get("no_speech", 0) > 0.6 and a.get("logprob", 0) < -1.0):
+            continue
+        m_lead = _LEAD_CLOSE_PUNCT.match(a.get("text") or "")
+        if m_lead and m_lead.group(3).strip():
+            a = dict(a, text=m_lead.group(3).lstrip())
+            if a.get("words"):
+                ws = [dict(w) for w in a["words"]]
+                mw = _LEAD_CLOSE_PUNCT.match(str(ws[0].get("w") or ""))
+                if mw and mw.group(3).strip():
+                    ws[0]["w"] = mw.group(1) + mw.group(3).lstrip()
+                a["words"] = ws
+        cleaned_asr.append(a)
+    asr = cleaned_asr
 
     # 0. 广播字幕先过滤纯音乐记号并向 ASR 对齐（继承真实说话人与语音段归属，供后续零歧义去重和 organize 使用）
     sub_items = [dict(c, src="subs") for c in subs if not music_only(c["text"])]

@@ -649,7 +649,10 @@ def _from_verbose(resp, t0, onset_shift: float = 0.0):
     if onset_shift and words:
         _apply_onset_shift(words, onset_shift, t0)
     if words:
+        from . import segment
+
         _repair_collapsed_words_local(words)
+        words = segment.normalize_word_punct(words)
     if not segs and words:  # 只有逐词时间：在说话人切换、停顿或句末标点处断句
         groups = [[words[0]]]
         for prev, w in zip(words, words[1:]):
@@ -672,7 +675,7 @@ def _from_verbose(resp, t0, onset_shift: float = 0.0):
         m = (w["s"] + w["e"]) / 2
         best = min(segs, key=lambda s: 0 if s["start"] <= m <= s["end"] else min(abs(m - s["start"]), abs(m - s["end"])))
         best["words"].append(w)
-    for s in segs:
+    for si, s in enumerate(segs):
         if s["words"]:
             s["timing"] = "word"
             if not s.get("speaker"):
@@ -682,6 +685,14 @@ def _from_verbose(resp, t0, onset_shift: float = 0.0):
             s["words"] = [{"w": w["w"], "s": w["s"], "e": w["e"]} for w in s["words"]]
             if not s["text"]:
                 s["text"] = _join([w["w"] for w in s["words"]])
+        if s.get("text"):
+            from . import segment
+
+            m_lead = segment._LEAD_CLOSE_PUNCT.match(s["text"])
+            if m_lead and m_lead.group(3).strip():
+                if si > 0 and segs[si - 1].get("text") and segs[si - 1]["text"][-1:] not in "、。，,;!！？?；：":
+                    segs[si - 1]["text"] += m_lead.group(2)
+                s["text"] = m_lead.group(3).lstrip()
     return segs
 
 
