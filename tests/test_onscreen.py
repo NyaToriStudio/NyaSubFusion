@@ -438,8 +438,9 @@ def test_refine_rechecks_when_confident_local_reading_differs(tmp_path, monkeypa
 
 
 def test_refine_keeps_confident_local_text_when_model_calls_it_scene(tmp_path, monkeypatch):
-    """模型把两行字幕的大块判成背景字（scene），两次都只读出「「失敗したかな」とか」，漏了本地读清楚的「言う時ある」：
-    本地有把握的照留，模型补的那行（特写里也有）加上。"""
+    """默认不锁本地（refine_lock_local=False）时，整帧与特写一致确认的文字直接采用模型结果；
+    开启锁本地（refine_lock_local=True）时，本地有把握的行照留，模型补出的整行（特写里也有）加上。"""
+    import copy
     import cv2
     import numpy as np
 
@@ -467,9 +468,14 @@ def test_refine_keeps_confident_local_text_when_model_calls_it_scene(tmp_path, m
 
     import nyasub.llm.client as client
     monkeypatch.setattr(client, "LLM", lambda *a, **k: Fake())
-    out = refine.refine_ocr(events, Config(), str(tmp_path), None, video=str(video), size=(3840, 2160))
-    e = next(e for e in out if e["id"] == "o1215")
-    assert e["text"] == "部長とか課長とかになったり\n「失敗したかな」とか言う時ある"
+
+    out_default = refine.refine_ocr(copy.deepcopy(events), Config(), str(tmp_path), None, video=str(video), size=(3840, 2160))
+    assert next(e for e in out_default if e["id"] == "o1215")["text"] == two
+
+    cfg_locked = Config()
+    cfg_locked.ocr.refine_lock_local = True
+    out_locked = refine.refine_ocr(copy.deepcopy(events), cfg_locked, str(tmp_path), None, video=str(video), size=(3840, 2160))
+    assert next(e for e in out_locked if e["id"] == "o1215")["text"] == "部長とか課長とかになったり\n「失敗したかな」とか言う時ある"
 
 
 def test_refine_rechecks_small_changes_to_confident_caption_and_caps_retime(tmp_path, monkeypatch):
@@ -1364,40 +1370,70 @@ def test_terms_and_translations_with_kana_are_fixed_into_chinese():
 
 
 def test_settle_keeps_confident_local_text():
-    """有证据才用：本地有把握的字幕，本地读出的字照留（同一个模型整帧、特写两次都读错，「冬を食べる」里的真实例子）；
-    模型只能补本地没读到的整行、行头行尾，或改本地常认混的形近字，而且特写里也得有。
-    本地没把握（乱码）时，两次读法整句很像就用模型的；都对不上标为没证据。"""
+    """_settle 双模式校验：
+    1) 默认 lock_local=False（配合 1920p 整帧 + 4K 特写 + 逐字禁脑补提示词）：直接采用特写确认的结果（含补回双列艺术字漏字、纠正本地高分错字）；
+       特写为空（未读出）时保留高置信本地文字；三方全对不上标为没证据。
+    2) lock_local=True（弱视觉模型保守模式）：本地有把握（>=0.9）时只允许模型补行首行尾或改形近字（_keep_local）。"""
+    import numpy as np
+    from nyasub.llm import refine
     from nyasub.llm.refine import _settle
 
-    # 模型两次都改了本地读清楚的字：用本地的
-    assert _settle("鮭とは", "鮭とは", "鮭とば", 0.987) == ("鮭とば", True)
-    assert _settle("蓬間 正樹さん", "蓬間 正樹さん", "差間正樹さん", 0.998) == ("差間正樹さん", True)
+    # 1) 默认 lock_local=False：直接采用整帧+特写确认结果（含仙台/飞驒 #38「日本人の記憶」、「千年の美」及本地高分错字修正）
+    assert _settle("日本人の\n記憶", "日本人の\n記憶", "日本記憶", 0.976) == ("日本人の\n記憶", True)
+    assert _settle("日本の記憶", "日本人の記憶", "日本記憶", 0.976) == ("日本人の記憶", True)
+    assert _settle("日本記憶", "日本人の記憶", "日本記憶", 0.976) == ("日本人の記憶", True)
+    assert _settle("千年の美", "千年の美", "千年美", 0.986) == ("千年の美", True)
+    assert _settle("古川町観光協会", "古川町観光協会", "古川町视光協会", 0.945) == ("古川町観光協会", True)
+    # 特写为空（未读出）时不盲信整帧单次幻觉；滚动字幕与低分三方冲突照旧保护
+    assert _settle("これ以上のことはないべ", "", "これ以上のことはない", 0.992) == ("これ以上のことはない", True)
+    assert _settle("NHKニュース 九州で", "", "ER", 0.959) == ("ER", True)
+    assert _settle("三が日用の分に", "加熱用のわに", "加他用のbに", 0.709) == ("加熱用のわに", False)
+
+    # 特写规划：取 VLM 框与本地框并集，并将同一时刻落在该框内的已识别子框（如 o70「日本人」）一并作为候选透传
+    o70 = {"id": "o70", "start": 208.05, "end": 210.65, "text": "日本人", "text_local": "日本人",
+           "rect": [0.5273, 0.0979, 0.6508, 0.5958], "vertical": True, "lines": 1, "score": 0.966}
+    o71 = {"id": "o71", "start": 209.35, "end": 210.95, "text": "日本記憶",
+           "rect": [0.3844, 0.0222, 0.7145, 0.9986], "vertical": True, "lines": 1, "score": 0.976}
+    dummy_frame = object.__new__(refine._Frame)
+    dummy_frame.img = np.zeros((100, 100, 3), dtype=np.uint8)
+    captured = []
+    dummy_frame.crop = lambda r, name: (captured.append(r) or "dummy.jpg")
+    recheck_jobs = []
+    visible = [(o70, o70["rect"]), (o71, o71["rect"])]
+    boxes = {"o70": o70["rect"], "o71": o71["rect"]}
+    n_stat = {"matched": 0, "merged": 0, "unseen": 0}
+    refine._plan_frame_groups(
+        dummy_frame, "k", [([o71], [{"text": "日本の記憶", "kind": "caption", "box": [0.475, 0.153, 0.617, 0.889]}])],
+        set(), 16 / 9, n_stat, recheck_jobs, 0, visible=visible, boxes=boxes,
+    )
+    assert len(recheck_jobs) == 1
+    assert captured[0] == [0.3844, 0.0222, 0.7145, 0.9986]  # 并集框不裁掉 o71 边缘
+    assert recheck_jobs[0][2] == ["日本の記憶", "日本記憶", "日本人"]  # 同框可见子框 o70 一并列为候选
+
+    # 2) lock_local=True（弱模型保守锁本地模式）：原有 _keep_local 保护完全保留
+    assert _settle("鮭とは", "鮭とは", "鮭とば", 0.987, lock_local=True) == ("鮭とば", True)
+    assert _settle("蓬間 正樹さん", "蓬間 正樹さん", "差間正樹さん", 0.998, lock_local=True) == ("差間正樹さん", True)
     two = "中嶋さんは凍みこんにゃくを作り続ける\n数少ない農家"
-    assert _settle(two, two, "中嶋さんは凍みこんにゃく作りを守る\n数少ない農家", 0.997) == \
+    assert _settle(two, two, "中嶋さんは凍みこんにゃく作りを守る\n数少ない農家", 0.997, lock_local=True) == \
         ("中嶋さんは凍みこんにゃく作りを守る\n数少ない農家", True)
     assert _settle("よう泳いできてくれたと思いました", "よう泳いできてくれたと思いました",
-                   "よう泳いできてくれた思いました", 0.999) == ("よう泳いできてくれた思いました", True)
-    assert _settle("ひとり", "ひとり", "ひとり独身", 0.998) == ("ひとり独身", True)
-    assert _settle("ナマコ作り", "クチコの作り", "クチコ作り", 0.985) == ("クチコ作り", True)
-    # 模型补本地没读到的整行、行尾：特写里也有才补；本地那行照留
+                   "よう泳いできてくれた思いました", 0.999, lock_local=True) == ("よう泳いできてくれた思いました", True)
+    assert _settle("ひとり", "ひとり", "ひとり独身", 0.998, lock_local=True) == ("ひとり独身", True)
+    assert _settle("ナマコ作り", "クチコの作り", "クチコ作り", 0.985, lock_local=True) == ("クチコ作り", True)
     m = "こんなんありますよ\n世の中に知らせたい"
-    assert _settle(m, m, "世の中に知らしめたい", 1.0) == ("こんなんありますよ\n世の中に知らしめたい", True)
-    assert _settle(m, "世の中に知らせたい", "世の中に知らしめたい", 1.0) == ("世の中に知らしめたい", True)  # 特写里没有那行
+    assert _settle(m, m, "世の中に知らしめたい", 1.0, lock_local=True) == ("こんなんありますよ\n世の中に知らしめたい", True)
+    assert _settle(m, "世の中に知らせたい", "世の中に知らしめたい", 1.0, lock_local=True) == ("世の中に知らしめたい", True)
     m = "部長とか課長とかになったり\n「失敗したかな」とか"
-    assert _settle(m, m, "「失敗したかな」とか言う時ある", 0.999) == ("部長とか課長とかになったり\n「失敗したかな」とか言う時ある", True)
-    assert _settle("これ以上のことはないべ", "これ以上のことはないべ", "これ以上のことはない", 0.992) == ("これ以上のことはないべ", True)
-    assert _settle("これ以上のことはないべ", "", "これ以上のことはない", 0.992) == ("これ以上のことはない", True)
-    # 形近字：本地认混的用模型的
-    assert _settle("カーブを曲がった", "カーブを曲がった", "カ一ブを曲がった", 0.984) == ("カーブを曲がった", True)
-    assert _settle("2019年 アイヌ施策推進法", "2019年 アイヌ施策推進法", "2019年アイ又施策推進法", 0.966) == ("2019年 アイヌ施策推進法", True)
-    assert _settle("NHKニュース 九州で", "", "ER", 0.959) == ("ER", True)
-    # 滚动的片尾字幕：本地是各帧拼的，两次读法一致就用模型的
+    assert _settle(m, m, "「失敗したかな」とか言う時ある", 0.999, lock_local=True) == ("部長とか課長とかになったり\n「失敗したかな」とか言う時ある", True)
+    assert _settle("これ以上のことはないべ", "これ以上のことはないべ", "これ以上のことはない", 0.992, lock_local=True) == ("これ以上のことはないべ", True)
+    assert _settle("これ以上のことはないべ", "", "これ以上のことはない", 0.992, lock_local=True) == ("これ以上のことはない", True)
+    assert _settle("カーブを曲がった", "カーブを曲がった", "カ一ブを曲がった", 0.984, lock_local=True) == ("カーブを曲がった", True)
+    assert _settle("2019年 アイヌ施策推進法", "2019年 アイヌ施策推進法", "2019年アイ又施策推進法", 0.966, lock_local=True) == ("2019年 アイヌ施策推進法", True)
+    assert _settle("NHKニュース 九州で", "", "ER", 0.959, lock_local=True) == ("ER", True)
     m = "映像技術　西田 彩華\n音響効果　河原 久美子"
     assert _settle(m, m, "西田彩華映像技術\n音響効果　河原 久美子", 0.997, moving=True) == (m, True)
     assert _settle(m, "映像技術", "西田彩華映像技術", 0.997, moving=True) == ("西田彩華映像技術", True)
-    # 本地没把握
     assert _settle("サヨナラまでの日々", "サヨナラまでの日々", "サヨナラ", 0.7) == ("サヨナラまでの日々", True)
-    assert _settle("三が日用の分に", "加熱用のわに", "加他用のbに", 0.709) == ("加熱用のわに", False)
 
 
 def test_organize_restores_subtitle_lines_the_model_left_out():

@@ -63,7 +63,7 @@ DEFS = {
     "ocr": StageDef(["probe"], ["ocr.enabled", "ocr.fps", "ocr.height", "ocr.det_model", "ocr.rec_model",
                                 "ocr.min_score", "ocr.min_duration", "ocr.max_gap", "ocr.persistent_seconds",
                                 "ocr.regions", "ocr.skip_static"]),
-    "ocr_refine": StageDef(["ocr"], ["ocr.refine", "llm.vision_model", "llm.model"], version=5),  # v5：移动的字框里不算已经移出画面的块（框不再撑到画面边上）；模型的框扁得装不下那几个字（只框了「回せ回せ回せ」下面一条）时用本地的框；模型读出的字大半落在排除区（外扩一圈）里也排除、特写里把排除区涂黑（台标「新日本風土記 私の居場所」读偏了一点、或被截进大框的特写，混进了别的框）；v3：按整帧画面让模型自己读，再和本地对上；v4：也看本地找到位置但认不出字的地方（本地截图方式见 llm/refine_crop）
+    "ocr_refine": StageDef(["ocr"], ["ocr.refine", "llm.vision_model", "llm.model"], version=6),  # v6：整帧复核默认宽度升至 1920（不超原片分辨率），默认采用整帧+4K特写确认的模型结果（可选 refine_lock_local 开关退回锁本地），特写取并集框并附同框全部可见子框候选，提示词规范同屏独立分块、块内自然读序及逐字忠实印字防脑补；v5：移动的字框里不算已经移出画面的块（框不再撑到画面边上）；模型的框扁得装不下那几个字（只框了「回せ回せ回せ」下面一条）时用本地的框；模型读出的字大半落在排除区（外扩一圈）里也排除、特写里把排除区涂黑（台标「新日本風土記 私の居場所」读偏了一点、或被截进大框的特写，混进了别的框）；v3：按整帧画面让模型自己读，再和本地对上；v4：也看本地找到位置但认不出字的地方（本地截图方式见 llm/refine_crop）
     # v2：截图里字没出全（渐入动画）时换一帧重新截图复核，不再把画面字截成半句
     "align": StageDef(["subs", "asr"], ["fusion.auto_sync"], version=3),  # v3：有逐字时间的语音段收到第一个 / 最后一个字上（段从块开头算起、拉长十几秒）；v2：语音段先修时间（asr.repair）
     "fuse": StageDef(["align", "ocr_refine", "asr"], ["fusion"], version=10),  # v10：在 ASR 读音词素时间轴上对广播字幕与说话画面字做一对一单调额度核销（杜绝 1 条字幕抵消两句复述问候、已核销字幕不再吞相邻短句、半截覆盖自动按词素切出未覆盖半句）；v9：废除规则层 telop/info 预分类及画面字按时间占框吞语音，画面字统一为 src=ocr；v8：字幕/画面字统一向 ASR 对齐说话人与语音段归属，零歧义 dup_of、词级安全吸附、真实覆盖率判定与互补语音语序参考；v7：只有音乐记号的广播字幕（♬〜）只过滤广播字幕自身，不再屏蔽同时间段的 ASR（背景歌词或漏打对话正常放行）；v6：复核没作证 / 没复核过、本地也没把握、语音对不上的画面字不要；人名条和字幕连成一框的拆开；逐字出现的字幕前半截并进完整的那条；本地只认出乱码、模型读成旁边那条的按重复去掉；和招牌连成一框的两行字幕左对齐时，不居中的那行也救回来；底部居中的一整句采访字幕比语音短时照旧用字幕（v5 把它当成摘出的几个字丢了，换成听错的语音）；同一行字幕被识别切成前后两条的合成一条；v5：画面字只是语音里摘出的几个字（旁白“日本の伝統工芸をはじめ…”时的「伝統工芸」）时，整句语音单独成条，那几个字按重复去掉；没有广播字幕、和同时的画面字一个词都对不上的语音（标题卡下的“ぜひご覧ください”）单独成条，不再附为参考；v4：画面字只对上同时字幕的一小段（字幕“仮設。”、画面字“おれ仮設におった”）不再当重复丢掉；从背景框里救回的字幕行时间让开同一位置的另一条；v3：只有音乐记号的字幕（♬〜）不要；v2：标记“同时段字幕在说别的话”的画面字
@@ -293,7 +293,8 @@ class Run:
                     **({"effort": veffort} if veffort else {}),
                     **({"unread": digest(unread)} if unread and self._refine_on() else {}),
                     **({"frame_width": o.refine_frame_width}
-                       if self._refine_on() and o.refine_frame_width != 1280 else {})}
+                       if self._refine_on() and o.refine_frame_width != 1920 else {}),
+                    **({"lock_local": True} if self._refine_on() and o.refine_lock_local else {})}
         if name in ("organize", "translate"):
             mode = self._llm_mode()
             c = self.cfg.llm

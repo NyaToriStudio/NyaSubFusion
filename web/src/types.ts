@@ -56,7 +56,7 @@ export interface Candidate {
   speaker?: string;         // 说话人编号或推断出的角色名
 }
 
-export interface FusedItem extends Candidate { src: "subs" | "telop" | "info" | "asr"; asr_hint?: string; ocr_score?: number }
+export interface FusedItem extends Candidate { src: "subs" | "ocr" | "telop" | "info" | "asr"; asr_hint?: string; ocr_score?: number }
 
 export interface StyleOverride {
   size_scale?: number | null;  // 字号缩放倍率（0.5 ~ 2.0）

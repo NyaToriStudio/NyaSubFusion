@@ -21,6 +21,7 @@ const LBL: Record<string, string> = {
   "asr.diarize": "语音识别 › 离线声纹说话人分离", "asr.speaker_names": "语音识别 › 说话人角色名推断",
   "ocr.enabled": "画面字识别 › 开关", "ocr.fps": "画面字识别 › 每秒看几帧", "ocr.regions": "画面字识别 › 识别区域",
   "ocr.refine": "画面字复核 › 开关", "ocr.refine_mode": "画面字复核 › 复核方式", "ocr.refine_frame_width": "画面字复核 › 整帧画面宽度",
+  "ocr.refine_lock_local": "画面字复核 › 锁定高分本地识别",
   "ocr.refine_boxed": "画面字复核 › 框出要转写的字", "ocr.refine_batch": "画面字复核 › 每批几处",
   "ocr.refine_concurrency": "画面字复核 › 并发数", "ocr.refine_skip_small_scene": "画面字复核 › 跳过小字实物特写",
   "ocr.refine_context": "画面字复核 › 附整帧画面", "ocr.refine_context_width": "画面字复核 › 附的整帧画面宽度",

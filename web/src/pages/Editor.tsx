@@ -1743,7 +1743,7 @@ function Inspector({ cue, index, onStep, time, prev, next, target, onHint, onJum
               })()}
 
               {!isInfo ? (() => {
-                const srcs = cue.sources.map((id) => items[id]).filter((it) => it?.rect && (it.src === "telop" || it.src === "info"));
+                const srcs = cue.sources.map((id) => items[id]).filter((it) => it?.rect && (it.src === "ocr" || it.src === "telop" || it.src === "info"));
                 if (!srcs.length && !cue.near) return <div className="dim" style={{ fontSize: 11.5 }}>可在视频画面上直接拖动微调位置</div>;
                 const same = (a?: number[] | string | null, b?: number[]) => Array.isArray(a) && JSON.stringify(a) === JSON.stringify(b);
                 const value = cue.near === "bottom" ? "bottom"

@@ -88,21 +88,26 @@ _KINDS = """   - "caption"：节目后期叠加在画面上的字，比如采访
    - "scene"：拍摄到的实物上本来就有的字，比如招牌、海报、地图、古文书、日历、商品包装和瓶子上的标签、手写的纸、车身文字和车牌、书脊。
      特征：印在、写在、挂在画面里的物体上，跟随物体有透视或弯曲，受光照、景深、反光影响，字体五花八门。"""
 
-READ_SYSTEM = f"""你是影视节目的画面文字校对员。给你视频里的一帧画面，找出画面上所有能读出来的文字，每一块一条：
-一行或上下连在一起的几行字幕、一列或几列竖排字、一个标题、招牌 / 包装上的一组字。
+READ_SYSTEM = f"""你是影视节目的画面文字校对员。给你视频里的一帧画面，找出画面上所有能读出来的文字，每一块一条。
+分块边界（重要）：
+- 画面不同位置各自独立的文字（例如两个人分处不同位置的对话台词、上方/旁边的人名条与下方的说话字幕、画面多处不同的说明标签或招牌）必须各自单独输出一条 item，绝不能合并成一条；
+- 只有确实属于同一个标题、同一句字幕或同一组排版块内部的多行/多列文字，才合在一条 item 里。
 对每一块：
-1. text：准确、完整地转写，每一行、每一个字都要转写，不能漏字、漏掉行尾。
-   同一块里的几行用 " / " 分隔；竖排按从右到左的列顺序，每列用 " / " 分隔。读不出来的块不要输出。
-   汉字上方（竖排是右边）标读音的小字（振假名）不要转写，也不单独算一块。
+1. text：严格逐字忠实转写画面实际印出的每一个字（这是逐字 OCR，绝非语句润色）：
+   - 方言、口语省略助词（如省略了「と」「は」「を」等）、特殊词尾、异体字、浊点/半浊点甚至原画面错别字，都必须按画面真实笔画一字不差原样照抄，严禁按标准语语法习惯自行补字或改字；
+   - 同一块内的多行或多列文字（含上下、左右错位排版的艺术字标题）：按该语言与当前版面自然的阅读顺序，先把当前行/当前列从头到尾完整读完，再接下一行/下一列，行/列之间用 " / " 分隔；不要因相邻行/列位置错开就中途跨列跳读，也不要漏掉行尾/列尾或夹在两列之间的连接小字；
+   - 读不出来的块不要输出；汉字旁标读音的小字（振假名）不要转写，也不单独算一块。
 2. kind：这块字是哪一类——
 {_KINDS}
 3. bbox：这块字在画面上的范围 [x0, y0, x1, y1]，按画面宽高归一到 0~1000（左上角是 0,0，右下角是 1000,1000），把每个字的笔画完整包进去。
 输出 JSON：{{"items": [{{"text": "原文", "kind": "caption", "bbox": [x0, y0, x1, y1]}}, ...]}}；画面上没有字就输出 {{"items": []}}。"""
 
 RECHECK_SYSTEM = f"""你是影视节目的画面文字校对员。给你视频画面里一处文字的高清特写（四周多截了一圈背景）。
-1. text：准确、完整地转写特写中间那一块文字（一行或几行字幕、一列竖排字、一个标题、招牌上的一组字），每一个字都要转写；
-   边上露出来的别处的字不要写。几行用 " / " 分隔；竖排按从右到左的列顺序，每列用 " / " 分隔；振假名（标读音的小字）不要转写。
-   看不清就输出空字符串。附带的候选是别的程序读出来的，可能都不对，一切以图为准。
+1. text：严格逐字忠实转写特写中间那一块文字（一行或几行字幕、一列或几列竖排字、一个标题、招牌上的一组字），每一个字都要照画面真实笔画转写；边上露出来的别处无关文字不要写。
+   - 逐字忠实印字（严禁语法脑补）：方言、口语省略助词（如不带「と」「は」「を」）、特殊词尾、异体字、浊点都必须 100% 照图上真实笔画原样转写，严禁按标准语语法自行补字或改写成常见词；
+   - 若附有多个候选（本地识别与整帧识别结果，或同框子块结果），请专门放大核对各候选有出入的位置在图中是否真有独立清晰的文字笔画或浊点，一切以图像真实笔画为准；
+   - 同一块内的多行或多列文字（含错位排版）：按该语言与该版面自然的阅读顺序，先把当前行/列完整读完再接下一行/列，用 " / " 分隔，不要中途跨列跳读或漏掉列尾及两列间的连接小字；
+   - 振假名（标读音的小字）不要转写；看不清就输出空字符串。
 2. kind：这块字是哪一类——
 {_KINDS}
 输出 JSON：{{"text": "原文", "kind": "caption"}}"""
@@ -111,9 +116,9 @@ RECHECK_SYSTEM = f"""你是影视节目的画面文字校对员。给你视频�
 VLM_SYSTEM = """你是影视节目的画面文字校对员。会给你若干张截图，每张前面标着「第 n 张」，每张是画面上一处文字及其周围一小圈背景。
 各张图互不相关：每张只转写这一张图里的字，不要把别的图上的字写进来。
 对每张图做两件事：
-1. text：准确、完整地转写图中的原文，每一行、每一个字都要转写，不能漏行、漏掉行尾。
-   横排多行用 " / " 分隔；竖排按从右到左的列顺序，每列用 " / " 分隔。看不清就输出空字符串。
-   附带的“本地 OCR 参考”可能有错字、多出噪点字符，也可能少字；一切以图片为准。
+1. text：严格按图上真实笔画逐字忠实转写原文（方言、口语省略助词、异体字、浊点一律原样照抄，严禁按标准语语法自行补字或改字）。
+   同一块内的多行或多列按该语言与版面自然的阅读顺序先把当前行/列完整读完再接下一行/列，用 " / " 分隔，不要跳读或漏掉列尾字。看不清就输出空字符串。
+   附带的“本地 OCR 参考”可能有错字、多出噪点字符，也可能少字；请核对图像真实笔画决定。
    汉字上方（竖排是右边）标读音的小字（振假名）不是单独的一行，不要转写。
 2. kind：判断这处文字是哪一类——
    - "caption"：节目后期叠加在画面上的字幕，比如采访台词字幕、人名条、地名、说明文字、标题、资料来源、片尾字幕。
@@ -611,20 +616,29 @@ def _keep_local(first, close, local):
     return "\n".join(t for _, t in sorted(out, key=lambda x: x[0]))
 
 
-def _settle(first, close, local, score, moving=False):
+def _is_subseq(sub: str, full: str) -> bool:
+    """sub 的全部字符是否按原顺序完整出现在 full 中。"""
+    if not sub:
+        return False
+    it = iter(full)
+    return all(ch in it for ch in sub)
+
+
+def _settle(first, close, local, score, moving=False, lock_local=False):
     """字幕上模型整帧读的（first）和本地读的（local）不一样时，按特写再读的（close）定用哪个。返回 (字, 有没有证据)。
-    - 本地有把握：本地读出的字照留，模型只能补本地没读到的（_keep_local）。
-    - 滚动的字（片尾字幕）：本地读的是跟着字走、各帧拼出来的，置信度高也常常词序乱、混进背景上的字
-      （「西田彩華映像技術」、纸箱上的「自然の雪室で育った…」）：特写和整帧逐字一样用模型的，否则用本地的。
-    - 本地没把握（乱码）：特写和整帧读得很像，或者特写和本地读得一样，用特写读的；都对不上（或者特写没读出来），
-      没有任何一方作证，用模型读的，标上 unverified（融合时没有语音、字幕对得上的就不当台词）。"""
+    - 滚动的字（片尾字幕）：本地读的是跟着字走、各帧拼出来的，特写和整帧逐字一样用模型的，否则用本地的。
+    - lock_local=True（弱视觉模型保守模式）且本地有把握（>=0.9）：本地读出的字照留，模型只能补行首行尾或改形近字（_keep_local）。
+    - lock_local=False（默认，配合 1920p 整帧 + 4K 特写 + 逐字禁脑补提示词）：直接采用模型特写确认的结果；
+      若特写为空（未读出）且本地高置信，则回退保留本地文字；三方完全对不上时标为 unverified。"""
     if score >= TRUST_LOCAL and moving:
         if close and (_fold(close) == _fold(first) or _same(close, local, 100)):
             return close, True
         return local, True
-    if score >= TRUST_LOCAL:
+    if lock_local and score >= TRUST_LOCAL:
         return _keep_local(first, close, local), True
-    if close and (_same(close, first) or _same(close, local)):
+    if not close and score >= TRUST_LOCAL:
+        return local, True
+    if close and (_same(close, first) or _same(close, local) or (score >= TRUST_LOCAL and _is_subseq(_fold(local), _fold(close)))):
         return close, True
     return (close or first), False
 
@@ -921,14 +935,16 @@ def _refine_frames(llm, events, todo, cfg, workdir, video, size, unread=(), work
         id_set = {e["id"] for e in events}
         todo = [e for e in todo if e["id"] in id_set]
         log(f"  重组被横切的双列竖排碎片：{n_2col} 块")
-    width = cfg.ocr.refine_frame_width if cfg.ocr.refine_frame_width >= 1024 else 1280
+    width = cfg.ocr.refine_frame_width if cfg.ocr.refine_frame_width >= 1024 else 1920
+    lock_local = bool(getattr(cfg.ocr, "refine_lock_local", False))
     skip_small_scene = bool(getattr(cfg.ocr, "refine_skip_small_scene", False))
     regions = [g.model_dump() for g in cfg.ocr.regions]
     moments = plan_moments(todo)
     hints = plan_unread(moments, unread)
     times = sorted(moments)
     log(f"  按画面复核：{len(times)} 个画面时刻" + (f"（其中 {len(hints)} 个是专门看本地认不出字的地方）" if hints else "")
-        + f"，整帧画面 {width} 宽，特写按原视频 {W}x{H} 截"
+        + f"，整帧画面 {min(W, width)} 宽，特写按原视频 {W}x{H} 截"
+        + ("，锁定高分本地识别" if lock_local else "")
         + ("，跳过小字实物特写" if skip_small_scene else "")
         + (f"，并发 {workers}" if workers > 1 else ""))
     frame_dir = os.path.join(workdir, "crops", "frames")
@@ -941,7 +957,7 @@ def _refine_frames(llm, events, todo, cfg, workdir, video, size, unread=(), work
     try:
         _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width, regions, frame_dir, read_dir,
                      gone, added, short, n, workdir, hints, workers=workers, skip_small_scene=skip_small_scene,
-                     unread=unread)
+                     unread=unread, lock_local=lock_local)
     except FatalLLMError as ex:  # 鉴权 / 余额 / 模型不存在（含中途 402 欠费）直接中断，已成功帧在 llm_cache 里可秒续；仅不支持图片等温和跳过
         if getattr(ex, "status", None) in (401, 402, 403, 404):
             raise
@@ -974,7 +990,7 @@ def _needs_small_recheck(box, text, vertical, kind, aspect, skip_small_scene):
 
 
 def _plan_frame_groups(frame, key, groups, gone, aspect, n, recheck_jobs, frame_tag, skip_small_scene=False,
-                       frame_ok=True):
+                       frame_ok=True, visible=(), boxes=None):
     """规划一帧内所有组：就地完成合并与计数字段，将需要截特写再问的条目加入本批共享的 recheck_jobs。"""
     from ..sources.ocr import compose_text
 
@@ -1013,9 +1029,16 @@ def _plan_frame_groups(frame, key, groups, gone, aspect, n, recheck_jobs, frame_
         mode = "settle" if need_settle else ("recheck" if need_check else "none")
         entries.append((ei, mode, evs, keep, local, text, kind, box, score))
         if need_check and frame.img is not None:
-            p = frame.crop(box, f"{key}_{keep['id']}")
+            ev_boxes = [boxes[e["id"]] for e in evs if boxes and e["id"] in boxes]
+            crop_box = _union([box, *ev_boxes]) if ev_boxes else box
+            ev_ids = {e["id"] for e in evs}
+            extra_cands = [
+                ve.get("text_local", ve["text"]) for ve, vb in (visible or ())
+                if ve["id"] not in ev_ids and not ve.get("prefiltered") and _covered(crop_box, vb) >= 0.75
+            ]
+            p = frame.crop(crop_box, f"{key}_{keep['id']}")
             if p:
-                recheck_jobs.append(((frame_tag, "g", ei), p, [text, local]))
+                recheck_jobs.append(((frame_tag, "g", ei), p, [text, local, *extra_cands]))
     return entries
 
 
@@ -1062,7 +1085,8 @@ def _dbnet_span_anchor(box, t, events, gone, unread):
     return round(s0, 3), round(e0, 3)
 
 
-def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, frame_tag, events=(), gone=(), unread=()):
+def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, frame_tag, events=(), gone=(), unread=(),
+                        lock_local=False):
     """按原顺序把并发特写复核结果写回各组，并做超框补找时间。"""
     from ..sources.ocr import _zone, tight_rect, track_region
 
@@ -1075,18 +1099,15 @@ def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, fr
             if truncated(g.get("text") or "", local):
                 short.append(keep)
                 g = {"kind": g["kind"]} if g.get("kind") else {}
-            if g.get("text") and max(e.get("score", 0) for e in evs) >= TRUST_LOCAL:
-                g["text"] = _keep_local(g["text"], "", local)  # 只有特写一次读法，本地有把握的字照留
+            if lock_local and g.get("text") and max(e.get("score", 0) for e in evs) >= TRUST_LOCAL:
+                g["text"] = _keep_local(g["text"], "", local)  # 锁本地模式下：只有特写一次读法，本地有把握的字照留
             _apply(keep, g)
             keep["lines"] = len([ln for ln in keep["text"].split("\n") if ln.strip()]) or 1
             continue
         if mode == "settle":
-            # 有证据才用：模型整帧读的和本地读的不一样，截特写再读一遍，对着两次读法定（_settle）。
-            # 本地有把握的不管模型说是字幕还是背景字都这样定：模型把两行字幕的大块判成背景字时，
-            # 走下面那条路会照用特写读的，丢了本地读清楚的「言う時ある」
             close = g.get("text") or ""
             kind = g.get("kind", kind)
-            text, sure = _settle(text, close, local, score, keep.get("moving"))
+            text, sure = _settle(text, close, local, score, keep.get("moving"), lock_local=lock_local)
             if not sure:
                 keep["unverified"] = True
             elif text == local and _fold(local) != _fold(close):
@@ -1216,7 +1237,8 @@ def _apply_frame_misses(frame, key, cands, events, gone, added, aspect, video, w
 
 
 def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width, regions, frame_dir, read_dir,
-                 gone, added, short, n, workdir, hints=None, workers=1, skip_small_scene=False, unread=()):
+                 gone, added, short, n, workdir, hints=None, workers=1, skip_small_scene=False, unread=(),
+                 lock_local=False):
     from ..sources import media
     from .client import FatalLLMError
 
@@ -1297,7 +1319,8 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
                 groups, misses = match_moment(items, visible, mine)
             boxes = dict((e["id"], b) for e, b in visible)
             g_entries = _plan_frame_groups(frame, key, groups, gone, aspect, n, recheck_jobs, ti,
-                                           skip_small_scene=skip_small_scene, frame_ok=frame_ok)
+                                           skip_small_scene=skip_small_scene, frame_ok=frame_ok,
+                                           visible=visible, boxes=boxes)
             if not batch_all_api_err:
                 _plan_unseen_crops(g_entries, frame, key, boxes, recheck_jobs, ti)
             m_cands = _plan_frame_misses(frame, key, misses, (hints or {}).get(t), events, gone, added, W, H, aspect, t,
@@ -1330,7 +1353,7 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
         for ti, t, frame, key, boxes, g_entries, m_cands in plans:
             check_cancel()
             _apply_frame_groups(g_entries, boxes, short, aspect, video, t, n, rechecks, ti,
-                                events=events, gone=gone, unread=unread)
+                                events=events, gone=gone, unread=unread, lock_local=lock_local)
             _apply_frame_misses(frame, key, m_cands, events, gone, added, aspect, video, workdir, t, n, rechecks, ti,
                                 skip_small_scene=skip_small_scene, unread=unread)
         progress(ci + len(part), len(times), "复核")

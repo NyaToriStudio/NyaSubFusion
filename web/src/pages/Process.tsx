@@ -1044,10 +1044,14 @@ function RefineStep({ ctx }: { ctx: StepCtx }) {
             <Tip text="每处字附上它所在时刻的整帧画面，大模型能看到字是印在东西上，还是叠加在画面上的字幕。每张的输入用量：640 约 300 token，1024 约 700，1280 约 1300。" /></div>
         </> : <>
           <Lbl ctx={ctx} k="ocr.refine_frame_width">整帧画面</Lbl>
-          <div className="row"><select className="inp" value={Number(val("ocr.refine_frame_width") ?? 1280) >= 1024 ? Number(val("ocr.refine_frame_width") ?? 1280) : 1280}
+          <div className="row"><select className="inp" value={Number(val("ocr.refine_frame_width") ?? 1920) >= 1024 ? Number(val("ocr.refine_frame_width") ?? 1920) : 1920}
             onChange={(e) => set("ocr.refine_frame_width", Number(e.target.value))}>
-            <option value={1024}>1024 宽（省）</option><option value={1280}>1280 宽（默认）</option></select>
-            <Tip text="给模型读的整帧画面缩到多宽。每张的输入用量：1024 约 700 token，1280 约 1300。1024 时细字体、小字容易读错；再宽也不会更准（手写字反而乱读）。" /></div>
+            <option value={1024}>1024 宽（省）</option><option value={1280}>1280 宽</option><option value={1920}>1920 宽（默认，1080p/4K 更清晰）</option></select>
+            <Tip text="给模型读的整帧画面缩到多宽（不超过原视频自身分辨率）。1920 对 1080p/4K 片源的浅色背景细字、艺术字识别最准；1280 约 1300 token；1024 约 700 token（小字易漏读）。" /></div>
+          <Lbl ctx={ctx} k="ocr.refine_lock_local">本地锁定</Lbl>
+          <label className="row"><input type="checkbox" checked={!!val("ocr.refine_lock_local")}
+            onChange={(e) => set("ocr.refine_lock_local", e.target.checked)} />锁定高分本地识别（仅弱视觉模型建议开启）
+            <Tip text="默认关闭：直接采用视觉模型经整帧+高清特写确认的文字（能完整识别多列艺术字并修正本地高分错字）。若使用能力较弱的小视觉模型、担心模型不听指令乱改台词，开启后对本地置信度 ≥0.9 的框禁止模型改字或句中补字。" /></label>
           <Lbl ctx={ctx} k="ocr.refine_skip_small_scene">小字实物</Lbl>
           <label className="row"><input type="checkbox" checked={!!val("ocr.refine_skip_small_scene")}
             onChange={(e) => set("ocr.refine_skip_small_scene", e.target.checked)} />跳过小字实物（scene）的特写复核
@@ -1252,7 +1256,7 @@ function FuseStats() {
       <div className="stats">
         <div className="stat"><div className="n" style={{ color: "var(--c-sub)" }}>{st.subs}</div><div className="d">字幕条目</div></div>
         <div className="stat"><div className="n" style={{ color: "var(--c-ocr)" }}>{st.ocr_total}</div>
-          <div className="d">画面字：台词 {st.telop} · 说明 {st.info} · 重复 {st.ocr_dup} · 丢弃 {st.ocr_logo + st.ocr_junk + st.ocr_scene}</div></div>
+          <div className="d">画面字：{st.ocr_kept != null ? <>保留 {st.ocr_kept}</> : <>台词 {st.telop ?? 0} · 说明 {st.info ?? 0}</>} · 重复 {st.ocr_dup} · 丢弃 {st.ocr_logo + st.ocr_junk + st.ocr_scene}</div></div>
         <div className="stat"><div className="n" style={{ color: "var(--c-asr)" }}>{st.asr_total}</div><div className="d">语音：无覆盖 {st.asr_uncovered} · 作为参考 {st.asr_hint}</div></div>
         <div className="stat"><div className="n" style={{ color: "var(--acc)" }}>{cues.length}</div><div className="d">最终字幕 · 待审校 {cues.filter((c) => c.review === "todo").length}</div></div>
       </div>
