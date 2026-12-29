@@ -792,11 +792,35 @@ def _same_multiline_block(big, small):
     return min_h > 0 and ov_y >= 0.5 * min_h and hgap <= 0.5 * line_w
 
 
+def _trim_cross_card_dup(big, small):
+    """small 只是 big 的局部真子串（如同行公共角标 'BS4K' vs '日 BS4K'、'水' vs '水 BS4K 夜8:00'），
+    且 small 比 big 早出现或晚消失 >= 1.0s（即前后两张卡片 abcdefg 与 hijkefg 共享了公共部分 efg）：
+    严禁把 small 的跨段时间并进 big 拉偏 big 起止时间；将 small 裁剪到与 big 不重叠的时段保留给相邻卡片。"""
+    if (norm(small.get("text") or "") == norm(big.get("text") or "")
+            or big.get("kind") == "scene" or small.get("kind") == "scene"
+            or small.get("dropped")):
+        return False
+    big_start = big.get("start_local", big["start"])
+    big_end = big["end"]
+    early = big_start - small["start"]
+    late = small["end"] - big_end
+    if early < 1.0 and late < 1.0:
+        return False
+    if big_start > big["start"]:
+        big["start"] = round(big_start, 3)
+    if early >= 1.0 and late < 1.0:
+        small["end"] = round(big_start, 3)
+    elif late >= 1.0 and early < 1.0:
+        small["start"] = round(big_end, 3)
+    return True
+
+
 def fold_dups(events):
     """复核完同一块字还剩几条的，并成一条：本地切出的一小块在另一个画面时刻单独复核，模型读出整块、按整块重新找了时间，
     就和本地认全的那条重复了；或者模型那一刻只读出标题的一个字。条件：框大半落在另一条里（或精确命中多行字幕的某一整行且紧邻对齐）、
     时间大半重叠、字是它的一部分。
-    若 small 比 big 早出现 >= 0.4s 且恰好是 big 多行字幕里的整行（逐行渐显），则从 big 剥离该行而非吞并。
+    若 small 比 big 早出现 >= 0.4s 且恰好是 big 多行字幕里的整行（逐行渐显），则从 big 剥离该行而非吞并；
+    若 small 是同行局部公共词且早出现/晚消失 >= 1.0s（跨卡片共享角标），则保持 big 时间并将 small 裁回非重叠段。
     返回被并掉的条数。"""
     keep, gone = sorted(events, key=lambda e: -_area(e["rect"])), set()
     for i, big in enumerate(keep):
@@ -814,6 +838,9 @@ def fold_dups(events):
                 continue
             if _strip_earlier_lines(big, small):
                 log(f"  {big['id']}：与早出现的 {small['id']}（{small['text'].replace(chr(10), ' / ')}）为逐行渐显，保留各自出现时间")
+                continue
+            if _trim_cross_card_dup(big, small):
+                log(f"  {big['id']}：与跨时段公共块 {small['id']}（{small['text'].replace(chr(10), ' / ')}）不合并时间，各自保留在屏时段")
                 continue
             _merge_into(big, [small])
             gone.add(small["id"])

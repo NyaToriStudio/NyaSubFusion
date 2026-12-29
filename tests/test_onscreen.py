@@ -157,6 +157,15 @@ def test_info_position_ignores_far_stray_source():
     assert info_geometry(logo)["rect"] == [0.0516, 0.5375, 0.2359, 0.9819]
     credit = [{"id": "a", "start": 0, "end": 5, "rect": [0.07, 0.83, 0.3, 0.9]}, {"id": "b", "start": 0, "end": 5, "rect": [0.78, 0.83, 0.98, 0.9]}]
     assert info_geometry(credit)["rect"] == [0.07, 0.83, 0.98, 0.9]
+    # 跨两张预告卡常驻的小角标（#751『水』持续 14.8s，主体『大草原の小さな家』仅前 7.7s）：框并入角标，但结束时间锚定主体不被拉长 +7.1s
+    promo_badge = {"id": "o2483", "src": "ocr", "start": 3573.248, "end": 3588.048, "text": "水",
+                   "rect": [0.0461, 0.8319, 0.1156, 0.9556], "ocr_score": 0.99}
+    promo_time = {"id": "o2482", "src": "ocr", "start": 3573.248, "end": 3580.748, "text": "BS4K 夜8:00",
+                  "rect": [0.1219, 0.8306, 0.4062, 0.9514], "ocr_score": 0.98}
+    promo_title = {"id": "o2481", "src": "ocr", "start": 3573.248, "end": 3580.948, "text": "大草原の\n小さな家",
+                   "rect": [0.412, 0.752, 0.682, 0.9472], "ocr_score": 0.98}
+    g = info_geometry([promo_time, promo_title, promo_badge])
+    assert g["rect"][0] == 0.0461 and (g["start"], g["end"]) == (3573.248, 3580.948)
 
 
 def test_refine_rejects_reading_copied_from_another_image():
@@ -1141,6 +1150,17 @@ def test_refine_folds_duplicate_pieces_of_same_text():
     assert both_lines["start"] == 100.246 and both_lines["text"] == "そうでしたか"
     assert "start_local" not in both_lines
     assert both_lines["rect"] == [0.4082, 0.8187, 0.598, 0.9056]
+
+    # 同行跨卡片公共角标（#757：前一段为『水 BS4K』，o2489『BS4K』3581.448..3597.348，后一段 o2500 读为『日 BS4K』3588.748..3597.348）：
+    # o2500 起点不能被拉早 7.3s，且 o2489 被裁回前一段 3581.448..3588.748 留给上一张卡
+    shared_bs4k = {"id": "o2489", "start": 3581.448, "end": 3597.348, "text": "BS4K", "kind": "caption",
+                   "rect": [0.125, 0.8792, 0.2219, 0.9431]}
+    sun_bs4k = {"id": "o2500", "start": 3588.748, "start_local": 3588.748, "end": 3597.348, "text": "日 BS4K",
+                "kind": "caption", "rect": [0.047, 0.832, 0.223, 0.956]}
+    ev4 = [shared_bs4k, sun_bs4k]
+    assert fold_dups(ev4) == 0
+    assert sun_bs4k["start"] == 3588.748 and sun_bs4k["end"] == 3597.348
+    assert shared_bs4k["start"] == 3581.448 and shared_bs4k["end"] == 3588.748
 
 
 def test_music_mark_subtitle_does_not_stretch_cue():

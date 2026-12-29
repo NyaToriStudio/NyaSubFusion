@@ -262,11 +262,24 @@ def _detect(eng, img, min_score):
         if len(n) == 1 and score < 0.9:
             continue
         out.append({"rect": rect, "text": txt, "score": score, "vertical": h > w * 1.5 and len(txt) > 1})
-    eng.unread = _unread(getattr(eng, "raw", []), out, img.shape[1], img.shape[0])
+    raw = getattr(eng, "raw", [])
+    eng.unread = _unread(raw, out, img.shape[1], img.shape[0])
+    eng.raw_rects = _all_raw_rects(raw, out)
     return out
 
 
 UNREAD_MIN = 0.04  # 认不出字的框，长边不到画面的这么多不算（小块的多半是树叶、纹理）
+
+
+def _all_raw_rects(raw, dets):
+    """当前帧底层检测器看到的全部文字轮廓框（含低分或小尺寸单字），用于判断转场后原位置是否已彻底无字。"""
+    out = [d["rect"] for d in dets]
+    for box, _, _ in raw:
+        xs, ys = box[:, 0], box[:, 1]
+        rect = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
+        if rect[2] - rect[0] >= 4 and rect[3] - rect[1] >= 4:
+            out.append(rect)
+    return out
 
 
 def _unread(raw, dets, W, H):
@@ -349,7 +362,8 @@ def _shift(a, b):
 
 class Track:
     __slots__ = ("id", "first", "last", "rects", "times", "obs", "vertical", "snapshot", "rect", "snap_len",
-                 "snap_rect", "snap_t", "snaps", "v", "chg", "p_snap", "p_snaps", "parent", "chg_exact", "exact_split")
+                 "snap_rect", "snap_t", "snaps", "v", "chg", "p_snap", "p_snaps", "parent", "chg_exact", "exact_split",
+                 "last_thumb")
 
     def __init__(self, tid, t, d):
         self.id = tid
@@ -373,6 +387,7 @@ class Track:
         self.parent = None  # 从哪条轨迹拆出来的（拆完两条最后认定的字一样，说明是认错了一阵，再并回去）
         self.chg_exact = False
         self.exact_split = False
+        self.last_thumb = None
 
     def add(self, t, d):
         prev_v = self.v
@@ -760,13 +775,16 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
 
     active, closed = [], []
     next_id = 1
-    prev_thumb, prev_gray, prev_dets, prev_blank = None, None, [], []
+    prev_thumb, prev_gray, prev_dets, prev_blank, prev_raw = None, None, [], [], []
     unread_regions = []
     n_frames = n_ocr = 0
     t0 = time.time()
     last_report = 0.0
     duration = info["duration"] or 1
     max_gap = float(c["max_gap"])
+    # 静止字未检出容忍间隔按帧率自适应（容忍偶发漏认 2~3 帧，避免 10fps 下连续消失 6~7 帧跨转场误粘连）；滚动字仍用 max_gap
+    static_gap = min(max_gap, max(0.35, 2.25 / max(fps, 0.5)))
+    cut_min_dt = min(0.20, 1.5 / max(fps, 1.0))
     min_score = float(c["min_score"])
     change_frames = max(2, math.ceil(CHANGE_SECONDS * fps))  # 同一处换成另一句、稳定这么多帧才拆开
     cancel_ev = cancel_event()
@@ -787,6 +805,7 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
                 try:
                     dets = _detect(eng, img_buf, min_score)
                     blank = list(getattr(eng, "unread", []))
+                    raw_rects = list(getattr(eng, "raw_rects", [])) or [d["rect"] for d in dets]
                     break
                 except Exception as e:
                     if not slot_cuda or not _is_cuda_runtime_error(e):
@@ -814,17 +833,37 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
                 rc = d["rect"]
                 d["rect"] = (rc[0] + roi[0], rc[1] + roi[1], rc[2] + roi[0], rc[3] + roi[1])
             blank = [(rc[0] + roi[0], rc[1] + roi[1], rc[2] + roi[0], rc[3] + roi[1]) for rc in blank]
+            raw_rects = [(rc[0] + roi[0], rc[1] + roi[1], rc[2] + roi[0], rc[3] + roi[1]) for rc in raw_rects]
         if filter_regions:
             dets = [d for d in dets if _in_regions(d["rect"], W, H, include, exclude)]
             blank = [rc for rc in blank if _in_regions(rc, W, H, include, exclude)]
-        return dets, blank
+            raw_rects = [rc for rc in raw_rects if _in_regions(rc, W, H, include, exclude)]
+        return dets, blank, raw_rects
 
-    def _consume(idx, t, frame, gray, thumb, dets, blank, was_ocr):
-        nonlocal active, closed, next_id, prev_thumb, prev_gray, prev_dets, prev_blank, n_ocr, last_report
+    def _track_expired(tr, t, thumb, raw_rects):
+        dt = t - tr.last
+        if dt <= 0:
+            tr.last_thumb = thumb
+            return False
+        ph = min(tr.rect[2] - tr.rect[0], tr.rect[3] - tr.rect[1])
+        is_moving = len(tr.rects) >= 2 and ph > 0 and math.hypot(tr.v[0], tr.v[1]) >= 0.8 * ph
+        if is_moving:
+            return dt > max_gap
+        if dt > static_gap:
+            return True
+        # 跨空镜头断轨：画面已发生切镜/划像转场，且原框位置连底层未识字文字轮廓都彻底消失，立即结清旧镜头静止轨迹
+        if (dt >= cut_min_dt and tr.last_thumb is not None
+                and float(np.abs(thumb - tr.last_thumb).mean()) > 25.0
+                and not any(_overlap(tr.rect, rc) >= 0.25 for rc in raw_rects)):
+            return True
+        return False
+
+    def _consume(idx, t, frame, gray, thumb, dets, blank, raw_rects, was_ocr):
+        nonlocal active, closed, next_id, prev_thumb, prev_gray, prev_dets, prev_blank, prev_raw, n_ocr, last_report
         if was_ocr:
-            prev_thumb, prev_gray, prev_dets, prev_blank = thumb, gray, dets, blank
+            prev_thumb, prev_gray, prev_dets, prev_blank, prev_raw = thumb, gray, dets, blank, raw_rects
             n_ocr += 1
-        _track_unread(unread_regions, blank, t, max_gap)
+        _track_unread(unread_regions, blank, t, static_gap)
 
         snap_path = None
 
@@ -838,7 +877,7 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
         next_id = _step(active, dets, t, next_id, change_frames, snap)
         still = []
         for tr in active:
-            (still if t - tr.last <= max_gap else closed).append(tr)
+            (closed if _track_expired(tr, t, thumb, raw_rects) else still).append(tr)
         active = still
 
         progress(t, duration, "扫描")
@@ -858,10 +897,10 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
                 thumb = cv2.resize(gray, (192, 108), interpolation=cv2.INTER_AREA).astype(np.int16)
                 if (c["skip_static"] and prev_thumb is not None and np.percentile(np.abs(thumb - prev_thumb), 99.5) < 8
                         and not _boxes_changed(gray, prev_gray, prev_dets, roi)):
-                    _consume(n_frames, t, frame, gray, thumb, prev_dets, prev_blank, False)
+                    _consume(n_frames, t, frame, gray, thumb, prev_dets, prev_blank, prev_raw, False)
                 else:
-                    dets, blank = _run_ocr(np.ascontiguousarray(img))
-                    _consume(n_frames, t, frame, gray, thumb, dets, blank, True)
+                    dets, blank, raw_rects = _run_ocr(np.ascontiguousarray(img))
+                    _consume(n_frames, t, frame, gray, thumb, dets, blank, raw_rects, True)
         else:
             max_inflight = workers * 2
             pending = deque()
@@ -872,13 +911,13 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
                 idx, t, frame, img, gray, thumb, fut = pending.popleft()
                 check_cancel()
                 if fut is not None:
-                    dets, blank = fut.result()
-                    _consume(idx, t, frame, gray, thumb, dets, blank, True)
+                    dets, blank, raw_rects = fut.result()
+                    _consume(idx, t, frame, gray, thumb, dets, blank, raw_rects, True)
                 elif prev_gray is not None and not _boxes_changed(gray, prev_gray, prev_dets, roi):
-                    _consume(idx, t, frame, gray, thumb, prev_dets, prev_blank, False)
+                    _consume(idx, t, frame, gray, thumb, prev_dets, prev_blank, prev_raw, False)
                 else:
-                    dets, blank = _run_ocr(np.ascontiguousarray(img))
-                    _consume(idx, t, frame, gray, thumb, dets, blank, True)
+                    dets, blank, raw_rects = _run_ocr(np.ascontiguousarray(img))
+                    _consume(idx, t, frame, gray, thumb, dets, blank, raw_rects, True)
 
             try:
                 for t, frame in frame_iter:

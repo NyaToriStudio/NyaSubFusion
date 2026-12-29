@@ -587,3 +587,76 @@ def test_scan_cuda_warmup_fallback_and_mid_scan_recovery(monkeypatch, tmp_path):
     except ValueError:
         pass
     assert closed_flag["closed"] is True
+
+
+def test_scan_splits_same_badge_across_empty_wipe_or_cut_without_breaking_same_shot_flicker(monkeypatch, tmp_path):
+    """跨空镜头（转场黑条/切镜 0.6s 无字）同模板位置的『水』『BS4K』在 10fps 与 3fps 下均必须拆为两段独立轨迹；
+    而同一镜头内偶发漏认 1~2 帧（或 10fps 下单帧闪光）仍保持不断轨。"""
+    import numpy as np
+    from nyasub.core.config import OcrCfg
+    from nyasub.sources import media
+
+    W, H = 320, 180
+    info = {"duration": 120.0, "start_time": 0.0, "video": {"width": W, "height": H, "aspect": W / H}}
+
+    class FakeEng:
+        def __init__(self):
+            self.unread = []
+            self.raw_rects = []
+
+    monkeypatch.setattr(media, "frame_size", lambda vinfo, h: (W, H))
+    monkeypatch.setattr(ocr, "make_engine", lambda *a, **kw: FakeEng())
+    monkeypatch.setattr(ocr, "resolve", lambda c: dict(c, use_cuda=False, det_model="small", rec_model="small"))
+
+    # 1) 10fps：0.0..1.0s 第一段『水』（背景灰 40），1.1..1.5s 转场空画面（背景灰 150，共 0.6s 间隔），1.6..2.6s 第二段『水』（背景灰 190）；
+    #    同时在 0.5s 插入 1 帧单帧闪白漏检（250），验证第一段不会因单帧闪白被误拆
+    seq_10 = []
+    for i in range(27):
+        t = round(i * 0.1, 2)
+        if i == 5:
+            val, has_txt = 250, False  # 单帧闪白漏检
+        elif i <= 10:
+            val, has_txt = 40, True
+        elif i <= 15:
+            val, has_txt = 150, False  # 0.6s 转场空镜头
+        else:
+            val, has_txt = 190, True
+        img = np.full((H, W, 3), val, dtype=np.uint8)
+        if has_txt:
+            img[140:170, 20:60] = 255
+        seq_10.append((t, img))
+
+    def detect_badge(eng, img, min_score):
+        has = int(img[155, 40, 0]) == 255
+        dets = [{"rect": (20.0, 140.0, 60.0, 170.0), "text": "水", "score": 0.99, "vertical": False}] if has else []
+        eng.unread = []
+        eng.raw_rects = [d["rect"] for d in dets]
+        return dets
+
+    monkeypatch.setattr(ocr, "_detect", detect_badge)
+    monkeypatch.setattr(media, "iter_frames", lambda *a, **k: ((t, im.copy()) for t, im in seq_10))
+    cfg_10 = OcrCfg(fps=10.0, height=H, workers=1, use_cuda=False, skip_static=True).model_dump()
+    ev_10 = ocr.scan("dummy.ts", info, cfg_10, str(tmp_path / "fps10"), "japan")
+    assert len(ev_10) == 2
+    assert ev_10[0]["end"] <= 1.1 and ev_10[1]["start"] >= 1.5
+
+    # 2) 3fps：0.0, 0.33, 0.67 第一段『BS4K』；1.00 切镜空画面（间隔 0.66s <= max_gap 0.75s）；1.33, 1.67, 2.00 第二段『BS4K』
+    seq_3 = []
+    for i in range(7):
+        t = round(i / 3.0, 3)
+        if i <= 2:
+            val, has_txt = 35, True
+        elif i == 3:
+            val, has_txt = 160, False  # 切镜且无任何文字轮廓
+        else:
+            val, has_txt = 165, True
+        img = np.full((H, W, 3), val, dtype=np.uint8)
+        if has_txt:
+            img[140:170, 20:90] = 255
+        seq_3.append((t, img))
+
+    monkeypatch.setattr(media, "iter_frames", lambda *a, **k: ((t, im.copy()) for t, im in seq_3))
+    cfg_3 = OcrCfg(fps=3.0, height=H, workers=1, use_cuda=False, skip_static=True).model_dump()
+    ev_3 = ocr.scan("dummy.ts", info, cfg_3, str(tmp_path / "fps3"), "japan")
+    assert len(ev_3) == 2
+    assert ev_3[0]["end"] < 1.0 and ev_3[1]["start"] > 1.1

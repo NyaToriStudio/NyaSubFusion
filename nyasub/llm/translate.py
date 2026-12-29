@@ -161,9 +161,26 @@ def info_geometry(srcs):
             break
         group += add
         rest = [s for s in rest if s not in add]
+    s_start = lambda s: s.get("visual_start", s["start"])
+    b0, b1 = s_start(best), best["end"]
+    b_dur = max(0.1, b1 - b0)
+    b_area = area(best["rect"])
+    b_len = max(1, len(norm(best.get("text") or "")))
+
+    def _cross_card_badge(s):
+        """跨连续多张卡片常驻的小角标（如两段周三预告共享的『水』或『BS4K』）：合并空间框但不拉长当前主体卡片起止时间。"""
+        if s is best:
+            return False
+        s0, s1 = s_start(s), s["end"]
+        n_ch = len(norm(s.get("text") or ""))
+        return (0 < n_ch <= 5 and n_ch < b_len and area(s["rect"]) < 0.45 * b_area
+                and ((b0 - s0) >= 1.5 or (s1 - b1) >= 1.5)
+                and (s1 - s0) >= b_dur + 1.5)
+
+    core = [s for s in group if not _cross_card_badge(s)]
     return {"rect": [min(s["rect"][0] for s in group), min(s["rect"][1] for s in group),
                      max(s["rect"][2] for s in group), max(s["rect"][3] for s in group)],
-            "start": min(s.get("visual_start", s["start"]) for s in group), "end": max(s["end"] for s in group)}
+            "start": min(s_start(s) for s in core), "end": max(s["end"] for s in core)}
 
 
 def shown(cues):
