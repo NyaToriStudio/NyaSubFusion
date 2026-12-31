@@ -801,7 +801,9 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
                 st["sub_links"].append(c)
             st["per_item_hits"][c["id"]] = st["per_item_hits"].get(c["id"], 0) + m_len
 
-    # 第二阶段：说话画面字 ocr_items 在剩余未核销的 ASR 词素上做一对一字面核销（不切碎句子，仅用于整句去重或与 subs 互补拼齐）
+    # 第二阶段：记录画面字 ocr_items 与未核销 ASR 词素的字面重合关联（绝不在规则层凭画面字删除语音！
+    # 因规则层无法区分画面字是 info 说明牌还是 dialogue 台词硬字幕，去留与合并统一交由带画面的 organize 大模型裁决；
+    # 此处关联仅用于：① 半句广播字幕 + 半句画面字时挂载整句语序参考 asr_hint；② 为送入 organize 的语音标注客观的 ocr_overlap 标记）
     for o in ocr_items:
         if o.get("persistent") or (pack.name_super and pack.name_super.search(o["text"])):
             continue
@@ -809,7 +811,6 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
         if not op:
             continue
         o_used = [False] * len(op)
-        bc_long = _bottom_center(o) and len(norm(o["text"])) >= 6
         cands = []
         for st in a_states:
             a = st["a"]
@@ -825,10 +826,6 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
             rem_a = [i for i, (us, uo) in enumerate(zip(st["cons_sub"], st["cons_ocr"])) if not us and not uo]
             if not rem_o or not rem_a:
                 continue
-            # 排除非底部居中长句、且只是从未核销语音里摘出不到一半字数的短花字（如「伝統工芸」「建築」「宮城野」）；
-            # 半句字幕已核销前半句、画面字补齐后半句（如 c69「そうそう。」+ o443「個人です」）时 len(op) == len(rem_a)，正常核销
-            if not bc_long and len(op) * 2 <= len(rem_a) and _quoted(o["text"], st["a"]["text"]):
-                continue
             rem_o_s = "".join(op[i] for i in rem_o)
             rem_a_s = "".join(st["p_str"][i] for i in rem_a)
             if len(rem_o) == 1 or len(rem_a) == 1:
@@ -839,7 +836,6 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
             else:
                 blocks = [b for b in SequenceMatcher(None, rem_o_s, rem_a_s, autojunk=False).get_matching_blocks() if b.size >= 2]
             m_len = sum(b.size for b in blocks)
-            # 画面字自身必须确实在这句语音里被说出（>=55% 读音命中，排除「河北新報(昭和3年7月31日)」这种未念出的出处牌局部撞年号）
             if m_len / len(op) < 0.55 and full_sim(o["text"], st["a"]["text"]) < asr_th:
                 continue
             if ov <= 0 and (m_len / len(rem_a) < 0.70 or m_len / len(op) < 0.70):
@@ -852,7 +848,7 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
                 st["ocr_links"].append(o)
             st["per_item_hits"][o["id"]] = st["per_item_hits"].get(o["id"], 0) + m_len
 
-    # 第三阶段：结算每条 ASR（完整核销 / 切出未覆盖前缀或后缀半句 / 挂入未吃饱字幕的 asr_hint / 原样放行）
+    # 第三阶段：结算每条 ASR（仅官方广播字幕 subs 有权核销语音；半截 subs 覆盖自动切出未覆盖前缀或后缀半句；画面字重合语音一律放行至 organize）
     asr_items, n_hint = [], 0
     for st in a_states:
         a = st["a"]
@@ -861,9 +857,23 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
         a_cp = pack.phonetic_norm(a_content) if a_cnorm else ""
         p_len = len(st["p_str"])
         units = st["units"]
+        all_links = st["sub_links"] + st["ocr_links"]
+        eff_denom = min(p_len, max(1, len(a_cp))) if a_cp else p_len
 
-        # 先检查广播字幕部分核销后是否留下了未覆盖的前半句或后半句（2C：#414 / u13 / u15 / u18）
-        if st["sub_links"] and not st["ocr_links"] and units:
+        # 半句广播字幕 + 半句画面字互补覆盖同一句原声（如 #118 c69「そうそう。」+ o443「個人です」）时，先把完整原声附为语序参考
+        if len(a_cnorm) >= 3 and st["sub_links"] and st["ocr_links"]:
+            n_both = sum(1 for us, uo in zip(st["cons_sub"], st["cons_ocr"]) if us or uo)
+            if n_both / max(1, eff_denom) >= 0.65:
+                best_single = max((st["per_item_hits"].get(x["id"], 0) / max(1, eff_denom) for x in all_links), default=0.0)
+                if best_single < 0.75:
+                    target = max(all_links, key=lambda x: overlap(x["start"], x["end"], a["start"], a["end"]))
+                    hint = target.get("asr_hint", "")
+                    if a["text"] not in hint:
+                        target["asr_hint"] = (hint + " " + a["text"]).strip()
+                        n_hint += 1
+
+        # 检查官方广播字幕部分核销后是否留下了未覆盖的前半句或后半句（2C：#414 / u13 / u15 / u18，以及 #640 同类的 a411「…行われるのが、仙台七夕祭り。」）
+        if st["sub_links"] and units:
             u_tot = [len(u["p"]) for u in units]
             u_hit = [0] * len(units)
             for pi, used in enumerate(st["cons_sub"]):
@@ -911,53 +921,30 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
                     s0, e0, sl_txt = sliced_item
                     asr_items.append({
                         "id": a["id"], "src": "asr", "start": round(s0, 3), "end": round(e0, 3), "text": sl_txt,
-                        "uncovered": True, **({"second_pass": True} if a.get("second_pass") else {}),
+                        "uncovered": True,
+                        **({"ocr_overlap": True} if st["ocr_links"] else {}),
+                        **({"second_pass": True} if a.get("second_pass") else {}),
                         **({"speaker": a["speaker"]} if a.get("speaker") else {}),
                     })
                     continue
 
-        # 计算总核销比例（去掉纯语气词后看实词读音覆盖率，兼顾整句读音覆盖率）
+        # 仅官方广播字幕 sub_links 有权核销删除语音（去掉纯语气词后看实词读音覆盖率，兼顾整句读音覆盖率）
         n_sub = sum(st["cons_sub"])
-        n_both = sum(1 for us, uo in zip(st["cons_sub"], st["cons_ocr"]) if us or uo)
-        ratio_total = (n_both / p_len) if p_len else 0.0
-        # 若原句夹带较多「ね、そう、あ、うん」语气词（如「ね。そう、あ、踊り食いね、うん。」），按去语气词后的实词长度折算核销率
-        eff_denom = min(p_len, max(1, len(a_cp))) if a_cp else p_len
-        ratio_content = (n_both / eff_denom) if eff_denom else 0.0
-        eff_ratio = max(ratio_total, min(1.0, ratio_content))
-
-        all_links = st["sub_links"] + st["ocr_links"]
-        if st["sub_links"]:
-            is_consumed = (eff_ratio >= 0.55) if len(a_cnorm) >= 3 else (n_sub > 0 or ratio_total >= 0.70)
-        elif st["ocr_links"]:
-            # 纯画面字核销：要求实词覆盖率 >= 0.65，或底部居中 >=14 字的浓缩采访长句硬字幕（原声显著更长）
-            condensed_bc = any(
-                _bottom_center(o) and len(norm(o["text"])) >= 14
-                and len(a_cnorm) >= len(norm(o["text"])) + 10
-                and (covered(o["text"], a["text"]) >= 0.75 or st["per_item_hits"].get(o["id"], 0) >= 0.75 * max(1, len(pack.phonetic_norm(o["text"]))))
-                for o in st["ocr_links"]
-            )
-            if len(a_cnorm) >= 3:
-                is_consumed = eff_ratio >= 0.65 or condensed_bc
-            elif len(a_cnorm) >= 1:
-                is_consumed = any(full_sim(a_content, o["text"]) >= asr_th or eff_ratio >= 0.80 for o in st["ocr_links"])
-            else:
-                is_consumed = False
-        else:
-            is_consumed = False
-
+        ratio_sub_total = (n_sub / p_len) if p_len else 0.0
+        ratio_sub_content = (n_sub / eff_denom) if eff_denom else 0.0
+        eff_sub_ratio = max(ratio_sub_total, min(1.0, ratio_sub_content))
+        is_consumed = bool(st["sub_links"]) and (
+            (eff_sub_ratio >= 0.55) if len(a_cnorm) >= 3 else (n_sub > 0 or ratio_sub_total >= 0.70)
+        )
         if is_consumed:
-            attach_ref = False
-            if len(a_cnorm) >= 3 and len(all_links) >= 2:
-                best_single = max((st["per_item_hits"].get(x["id"], 0) / max(1, eff_denom) for x in all_links), default=0.0)
-                attach_ref = best_single < 0.75
-            elif not st["sub_links"] and eff_ratio < 0.65 and st["ocr_links"]:
-                attach_ref = True
-            if attach_ref and all_links:
-                target = max(all_links, key=lambda x: overlap(x["start"], x["end"], a["start"], a["end"]))
-                hint = target.get("asr_hint", "")
-                if a["text"] not in hint:
-                    target["asr_hint"] = (hint + " " + a["text"]).strip()
-                    n_hint += 1
+            if len(a_cnorm) >= 3 and len(st["sub_links"]) >= 2:
+                best_single = max((st["per_item_hits"].get(x["id"], 0) / max(1, eff_denom) for x in st["sub_links"]), default=0.0)
+                if best_single < 0.75:
+                    target = max(st["sub_links"], key=lambda x: overlap(x["start"], x["end"], a["start"], a["end"]))
+                    hint = target.get("asr_hint", "")
+                    if a["text"] not in hint:
+                        target["asr_hint"] = (hint + " " + a["text"]).strip()
+                        n_hint += 1
             continue
 
         # 未被字面核销的语音：仅当同期存在“未吃饱”（自身读音在 ASR 轴上命中 <55%，如重度方言听错）且说话人不冲突的广播字幕时，
@@ -974,7 +961,7 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
             n_hint += 1
             continue
 
-        # 无广播字幕时，仅底部居中日文台词硬字幕期间的纯语气应答（「うん。」）或外语受访原声（配同期日文译文字幕）附为参考
+        # 无广播字幕时，仅底部居中台词硬字幕期间的纯语气应答（「うん。」）或外语受访原声（配同期源语言译文字幕）附为参考
         hit_ocr, _ = _concat(ocr_items, a["start"], a["end"], slack=0.0)
         bc_caps = [
             o for o in hit_ocr
@@ -992,7 +979,9 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
             continue
 
         asr_items.append({"id": a["id"], "src": "asr", "start": a["start"], "end": a["end"], "text": a["text"],
-                          "uncovered": True, **({"second_pass": True} if a.get("second_pass") else {}),
+                          "uncovered": True,
+                          **({"ocr_overlap": True} if st["ocr_links"] else {}),
+                          **({"second_pass": True} if a.get("second_pass") else {}),
                           **({"speaker": a["speaker"]} if a.get("speaker") else {})})
     return asr_items, n_hint
 

@@ -156,19 +156,20 @@ def test_fuse_keeps_speech_when_screen_only_quotes_a_few_words():
     kept = {it["id"]: it for it in out["items"]}
     assert kept["a1"]["src"] == "asr" and {"o1", "o2"} <= set(kept)
     assert not ocr[0].get("dup_of") and not ocr[1].get("dup_of")
-    assert {"o3", "o4", "o5", "o6"} <= set(kept) and "a2" not in kept and "a3" not in kept
+    assert {"o3", "o4", "o5", "o6", "a2", "a3"} <= set(kept)
+    assert kept["a2"].get("ocr_overlap") is True and kept["a3"].get("ocr_overlap") is True
     assert {"o154", "o155", "a96"} <= set(kept) and not ocr[6].get("dup_of")
 
 
 def test_fuse_keeps_bottom_interview_caption_shorter_than_speech():
-    """采访硬字幕把话缩短了（语音还多说了两句）：底部居中的是这句话的字幕，不是摘出的几个字，照旧用字幕，语音附为参考。"""
+    """采访硬字幕把话缩短了（语音还多说了两句）：融合层不预删画面字或语音，标记 ocr_overlap 一并交由 organize 合并去重。"""
     ja = lang.get("ja")
     ocr = [_ocr("o632", 1378.7, 1385.6, "豆を煮た弁当も何も\n雪の中に迷い込んでしまった", rect=(0.27, 0.83, 0.73, 0.98), lines=2)]
     asr = [{"id": "a281", "start": 1378.9, "end": 1385.2,
             "text": "豆を煮た弁当もなにも雪の中さ舞い込んでしまって、どこに置いたか忘れてしまって、見えないくなってしまって、"}]
     out = fuse([], ocr, asr, FUSION, ja, 2000)
     kept = {it["id"]: it for it in out["items"]}
-    assert "o632" in kept and "a281" not in kept and not ocr[0].get("dup_of")
+    assert "o632" in kept and "a281" in kept and kept["a281"].get("ocr_overlap") is True and not ocr[0].get("dup_of")
 
 
 def test_fuse_rescues_left_aligned_caption_line_from_sign_box():

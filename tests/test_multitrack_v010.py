@@ -42,16 +42,17 @@ def test_fuse_word_level_snap_prevents_order_inversion_and_attaches_order_hint()
     }]
     out = fuse(subs, ocr, asr, FUSION, ja, 1000.0)
     by_id = {it["id"]: it for it in out["items"]}
-    assert [it["id"] for it in out["items"]] == ["c69", "o443"]
+    assert [it["id"] for it in out["items"]] == ["c69", "a153", "o443"]
     assert by_id["c69"]["start"] == 506.4 and by_id["o443"]["start"] == 507.4
+    assert by_id["a153"]["text"] == "個人です" and by_id["a153"].get("ocr_overlap") is True
     assert by_id["c69"]["speaker"] == "S11" and by_id["o443"]["speaker"] == "S11"
     assert "そうそう、個人です" in (by_id["c69"].get("asr_hint", "") + by_id["o443"].get("asr_hint", ""))
 
     # 无逐词时间戳时，后半句画面字也不应吸附到整段语音开头（506.0）而倒挂到字幕之前
     asr_no_words = [{k: v for k, v in asr[0].items() if k != "words"}]
     out2 = fuse(subs, [dict(ocr[0])], asr_no_words, FUSION, ja, 1000.0)
-    assert [it["id"] for it in out2["items"]] == ["c69", "o443"]
-    assert out2["items"][1]["start"] == 507.5
+    by_id2 = {it["id"]: it for it in out2["items"]}
+    assert {"c69", "o443"} <= set(by_id2) and by_id2["o443"]["start"] == 507.5
 
 
 def test_fuse_does_not_hard_drop_echo_with_different_asr_utterance_or_speaker():
@@ -396,13 +397,76 @@ def test_multilingual_turn_containment_speaker_align_and_organize_repeat_boundar
     out = fuse([], ocr_evs, asr_evs, cfg.fusion.model_dump(), ja, 3600)
     by_id = {it["id"]: it for it in out["items"]}
     assert by_id["o990"]["speaker"] == "S16"
-    assert "a509" not in by_id  # 大姐原声「大阪。」已由同说话人补充画面字「大阪から」一对一核销
+    assert by_id["a509"]["speaker"] == "S16" and by_id["a509"].get("ocr_overlap") is True
     assert "a508" in by_id and by_id["a508"]["speaker"] == "S11"
-    assert "a510" in by_id and by_id["a510"]["speaker"] == "S11"  # 记者接话完整保留，且与 o990(S16) 说话人分明
+    assert "a510" in by_id and by_id["a510"]["speaker"] == "S11" and not by_id["a510"].get("ocr_overlap")
 
-    # 3) organize 提示词同时护住跨人复述与同人另起一遍重复
+    # 3) organize 提示词同时护住跨人复述、同人另起一遍重复及 info 说明字与旁白共存
     org_sys = prompts.organize_system(ja, "")
     assert "另一位说话人紧接前文做出的反问、确认或感叹复述" in org_sys
     assert "同一说话人在前一句说完停顿后、时间错开另起一遍" in org_sys
-    assert "同一说话人在同一轮发言内已被同期字幕或画面字覆盖/浓缩" in org_sys
+    assert "同一说话人在同一轮发言内已被同期说话字幕（subs 或说话类画面硬字幕）覆盖/浓缩" in org_sys
+
+
+def test_fuse_ocr_never_pre_deletes_asr_and_dialogue_merge_anchors_hardsub_timing():
+    """议题 6 回归（#640『アニメ「ムーミン谷のなかまたち」。』及同类『仙台味噌です。』『…仙台七夕祭り。』）：
+    1. fuse 规则层彻底取消凭画面字（ocr）预删语音（asr）：无论是 8.8s 预告标题卡 o2381、菜名卡 o1569，
+       还是未完广播字幕 c217 后半句搭配的标题卡 o547，同期旁白语音均完整保留（或切出未完后半句）送入 organize；
+    2. 同期有画面字字面重合的语音在 item_line 中标注客观「无自带字幕，同期有画面字」，不虚标「无字幕覆盖」；
+    3. organize 将画面字判为 info 时与旁白共存；将画面硬字幕与同句语音合并为 dialogue（src=[o*, a*]）时，
+       起止时间严格锚定画面硬字幕在屏时间（不被语音气音拉歪），而未完广播字幕补尾（src=[c*, a*]）则覆盖完整句时长。"""
+    ja = lang.get("ja")
+    subs = [
+        {"id": "c217", "start": 1768.63, "end": 1771.90, "text": "この竹を飾りつけて行われるのが…"},
+        {"id": "c377", "start": 2718.70, "end": 2723.07, "text": "日本三大味噌の一つに数えられる赤味噌…"},
+    ]
+    ocr = [
+        _ocr("o547", 1768.15, 1774.55, "仙台七夕まつり", rect=(0.3875, 0.8778, 0.6141, 0.9458)),
+        _ocr("o1569", 2720.45, 2725.75, "仙台味噌", rect=(0.4242, 0.875, 0.5742, 0.9486)),
+        _ocr("o2381", 3588.75, 3597.55, "ムーミン谷の\nなかまたち", rect=(0.3984, 0.6486, 0.6641, 0.9069), lines=2),
+    ]
+    asr = [
+        {"id": "a411", "start": 1769.19, "end": 1773.37, "speaker": "解说", "text": "この竹を飾り付けて行われるのが、仙台七夕祭り。"},
+        {"id": "a667", "start": 2719.21, "end": 2722.33, "speaker": "解说", "text": "日本三大味噌の一つに数えられる赤味噌、"},
+        {"id": "a668", "start": 2722.75, "end": 2724.21, "speaker": "解说", "text": "仙台味噌です。"},
+        {"id": "a880", "start": 3588.95, "end": 3591.19, "speaker": "解说", "text": "そして日曜夜10時50分は、"},
+        {"id": "a881", "start": 3591.51, "end": 3593.50, "speaker": "解说", "text": "アニメ「ムーミン谷のなかまたち」。"},
+    ]
+    out = fuse(subs, ocr, asr, FUSION, ja, 3615.0)
+    by_id = {it["id"]: it for it in out["items"]}
+
+    # 1) 三处旁白语音均未被画面说明字吞掉（a667 由广播字幕 c377 正常核销）
+    assert "a667" not in by_id
+    assert by_id["a411"]["text"] == "仙台七夕祭り。" and by_id["a411"].get("ocr_overlap") is True
+    assert by_id["a668"]["text"] == "仙台味噌です。" and by_id["a668"].get("ocr_overlap") is True
+    assert by_id["a880"]["text"] == "そして日曜夜10時50分は、"
+    assert by_id["a881"]["text"] == "アニメ「ムーミン谷のなかまたち」。" and by_id["a881"].get("ocr_overlap") is True
+
+    # 2) 提示词客观标签校验
+    line_ov = prompts.item_line(by_id["a881"])
+    assert "无自带字幕，同期有画面字" in line_ov and "无字幕覆盖" not in line_ov
+
+    # 3) organize 合并结果校验：info 与 narration 共存；硬字幕合并锁硬字幕时间；未完广播字幕+尾音覆盖全句时间
+    hard_o = _ocr("o632", 1378.7, 1385.6, "豆を煮た弁当も何も\n雪の中に迷い込んでしまった", lines=2)
+    hard_o["src"] = "ocr"
+    hard_a = {"id": "a281", "src": "asr", "start": 1378.1, "end": 1386.3,
+              "text": "豆を煮た弁当もなにも雪の中さ舞い込んでしまって", "ocr_overlap": True}
+    chunk = [hard_o, hard_a, by_id["c217"], by_id["o547"], by_id["a411"], by_id["o2381"], by_id["a881"]]
+    res = {
+        "cues": [
+            {"src": ["o632", "a281"], "type": "dialogue", "orig": "豆を煮た弁当も何も / 雪の中に迷い込んでしまった"},
+            {"src": ["o547"], "type": "info", "orig": "仙台七夕まつり"},
+            {"src": ["c217", "a411"], "type": "narration", "orig": "この竹を飾りつけて行われるのが仙台七夕まつり。"},
+            {"src": ["o2381"], "type": "info", "orig": "ムーミン谷の / なかまたち"},
+            {"src": ["a881"], "type": "narration", "orig": "アニメ「ムーミン谷のなかまたち」。"},
+        ],
+        "drop": [],
+    }
+    cues, missing = translate.apply_result(chunk, res, "zh-Hans", "ja", has_visual=True)
+    assert not missing
+    by_src = {tuple(c["sources"]): c for c in cues}
+    assert (by_src[("o632", "a281")]["start"], by_src[("o632", "a281")]["end"]) == (1378.7, 1385.6)
+    assert "asr_only" not in by_src[("o632", "a281")]["flags"]
+    assert (by_src[("c217", "a411")]["start"], by_src[("c217", "a411")]["end"]) == (1768.63, by_id["a411"]["end"])
+    assert by_src[("o2381",)]["type"] == "info" and by_src[("a881",)]["type"] == "narration"
 

@@ -790,7 +790,7 @@ def test_caption_line_merged_with_scene_text_is_kept():
     o = items["o84"]
     assert o["src"] == "ocr" and o["text"] == "この“赤がえる”撮りたいの私" and o["rect"] == [0.268, 0.9, 0.7289, 0.9833]
     assert 129.7 <= o["start"] <= 130.1 and o["end"] <= 132.8
-    assert "a3-3" not in items and "o85" not in items and sign["dropped"] == "scene"
+    assert "a3-3" in items and items["a3-3"].get("ocr_overlap") is True and "o85" not in items and sign["dropped"] == "scene"
     assert box["caption"]["from"].startswith("岳南電車") and out["stats"]["ocr_caption"] == 1
 
 

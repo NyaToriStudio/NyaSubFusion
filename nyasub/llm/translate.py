@@ -44,13 +44,24 @@ def fix_type(typ, srcs):
     return typ
 
 
-def _timing(srcs):
-    """定时间用的来源：没说话的字幕（♬〜、（笑い声））常常一挂十几秒，和别的来源并在一起时不算，免得把整条拉长
-    （「♬〜」和片名并成一条，片名没出来译文就先出来了）。"""
+def _timing(srcs, orig=""):
+    """定时间用的来源：
+    1) 没说话的字幕（♬〜、（笑い声））常常一挂十几秒，和别的来源并在一起时不算，免得把整条拉长；
+    2) 说话台词硬字幕（ocr）或自带字幕（subs）与同句语音（asr）合并去重时，若非 asr 来源已完整覆盖该条原文（>=80%），
+       起止时间严格锚定画面硬字幕/自带字幕，避免语音前后气音把画面硬字幕的对齐时间拉歪；
+       若语音补齐了未打字幕的另半句（如未完句 subs + 续接尾句 asr），则保留语音一起计算完整起止时间。"""
     from ..fusion.fuse import spoken
 
     said = [s for s in srcs if s["src"] not in SPEECH or spoken(s["text"])]
-    return said or srcs
+    base = said or srcs
+    non_asr = [s for s in base if s["src"] != "asr"]
+    has_asr = any(s["src"] == "asr" for s in base)
+    if non_asr and has_asr and orig:
+        clean_orig = orig.replace("｜", "").strip()
+        non_asr_txt = "\n".join(s.get("text") or "" for s in non_asr)
+        if clean_orig and covered(clean_orig, non_asr_txt) >= 0.80:
+            return non_asr
+    return base
 
 
 def _fix_info_line_order(orig, srcs):
@@ -98,7 +109,7 @@ def make_cue(srcs, orig, tr, tgt, typ, src_lang, fallback=False):
     typ = fix_type(typ, srcs)
     if typ in ("info", "name", "title"):
         orig = _fix_info_line_order(orig, srcs)
-    ts = _timing(srcs)
+    ts = _timing(srcs, orig)
     if tr:
         tr = lang.get(tgt).normalize_orthography(tr)
     cue = {"start": min(s["start"] for s in ts), "end": max(s["end"] for s in ts),
