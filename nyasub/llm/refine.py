@@ -357,11 +357,29 @@ def _moment_inside_safe(e, m, target_t=None, clean_span=None):
 
 def plan_moments(todo):
     """给每处字定一个画面时刻：静态画面字优先取避开淡入/叠化交叠的稳定中段时刻，移动字幕严格保持原截图时刻；
+    同生同灭的紧邻多行静态字幕同步移入共同干净时刻（避免一行留在换句交界处、另一行移到中段被拆成两帧）；
     前面已有的时刻里它已稳定在画面上（框对得上、不在首尾过渡边、且同一位置没叠着另一条字）就共用那一帧。
     返回 {时刻: [在这一刻复核的字]}。"""
     moments = {}
-    targets = {id(e): _sample_t(e, todo) for e in todo}
     windows = {id(e): _clean_static_window(e, todo) for e in todo}
+    targets = {id(e): _sample_t(e, todo) for e in todo}
+    for e in todo:
+        if e.get("moving") or _moved(e):
+            continue
+        peers = [
+            o for o in todo
+            if o is not e and not o.get("moving") and not _moved(o)
+            and abs(o["start"] - e["start"]) <= 0.35 and abs(o["end"] - e["end"]) <= 0.35
+            and _adjacent_line(e, o)
+        ]
+        if peers and any(windows[id(p)] != (p["start"], p["end"]) for p in [e, *peers]):
+            cs = max(windows[id(x)][0] for x in [e, *peers])
+            ce = min(windows[id(x)][1] for x in [e, *peers])
+            if ce > cs + 0.1:
+                mid = round((cs + ce) / 2, 3)
+                for x in [e, *peers]:
+                    windows[id(x)] = (cs, ce)
+                    targets[id(x)] = mid
     for e in sorted(todo, key=lambda e: (targets[id(e)], e["start"])):
         tgt = targets[id(e)]
         win = windows[id(e)]

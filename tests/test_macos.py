@@ -294,7 +294,7 @@ def test_cli_backend_fresh_path_darwin(monkeypatch):
 
     monkeypatch.setattr(sys, "platform", "darwin")
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
-    p = cli_backend._fresh_path()
+    p = cli_backend._fresh_path().replace("\\", "/")
     assert "/opt/homebrew/bin" in p
     assert ".gemini/antigravity/bin" in p
 

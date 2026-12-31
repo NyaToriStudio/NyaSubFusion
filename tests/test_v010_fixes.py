@@ -191,7 +191,8 @@ def test_refine_boundary_moment_and_keep_local_disjoint_guard():
 
     moments = refine.plan_moments([o1451, o1452, o1453, o1454])
     assert [e["id"] for e in moments[3503.16]] == ["o1452"]
-    assert {e["id"] for e in moments[3503.26]} == {"o1453", "o1454"}
+    t_next = next(t for t, evs in moments.items() if any(e["id"] == "o1453" for e in evs))
+    assert t_next > 3503.3 and {e["id"] for e in moments[t_next]} == {"o1453", "o1454"}
 
     # _keep_local 零交集不变量：完全无关的串帧文本严禁拼接进高置信度本地字幕
     assert refine._keep_local("嫌だなって感じ", "嫌だなって感じ", "ほんとにそういう感じだよ") == "ほんとにそういう感じだよ"
