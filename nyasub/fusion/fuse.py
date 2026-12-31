@@ -73,8 +73,10 @@ def _bottom_center(e):
 def _is_junk(e, pack):
     n = e["text"].replace("\n", "")
     dur = e["end"] - e["start"]
-    if not pack.meaningful.search(n) and len(n) <= 8:
-        return True  # 很短、不像这门语言的文字：招牌、标签、OCR 噪声
+    if not norm(n):
+        return True  # 纯标点、空白或空串
+    if e.get("kind") != "caption" and not pack.meaningful.search(n) and len(n) <= 8:
+        return True  # 未经整帧确认为叠加字幕的短非本语文字：招牌、标签、OCR 噪声
     if dur < 1.0 and not _bottom_center(e):
         return True  # 一闪而过的背景文字
     return False

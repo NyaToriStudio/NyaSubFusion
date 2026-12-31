@@ -1704,13 +1704,15 @@ def create_app(token: str | None = None) -> FastAPI:
         avoiding = {b["id"] for b in boxes if b.get("id")}
         # 振假名（并到了下面那条画面字上）与融合阶段并入主卡的子行：与 _hardsub_boxes 保持一致（主卡使用合并后 card_rect，子行不重复画框）
         ocr = []
+        has_fuse = bool(fused)
         for e in res.get("ocr_refine") or []:
             oid = e["id"]
             mk = marks.get(oid) or {}
             if mk.get("merged_into") and oid not in used and oid not in avoid_ov:
                 continue
+            base = {k: v for k, v in e.items() if k != "dropped"} if (oid in used or has_fuse) else dict(e)
             item = dict(
-                e,
+                base,
                 **({} if oid in used else {**mk, **({"dropped": "ruby"} if e.get("ruby_of") else {})}),
                 avoiding=oid in avoiding,
                 **({"avoid_override": avoid_ov[oid]} if oid in avoid_ov else {}),

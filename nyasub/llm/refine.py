@@ -102,13 +102,23 @@ READ_SYSTEM = f"""你是影视节目的画面文字校对员。给你视频里�
 3. bbox：这块字在画面上的范围 [x0, y0, x1, y1]，按画面宽高归一到 0~1000（左上角是 0,0，右下角是 1000,1000），把每个字的笔画完整包进去。
 输出 JSON：{{"items": [{{"text": "原文", "kind": "caption", "bbox": [x0, y0, x1, y1]}}, ...]}}；画面上没有字就输出 {{"items": []}}。"""
 
-RECHECK_SYSTEM = f"""你是影视节目的画面文字校对员。给你视频画面里一处文字的高清特写（四周多截了一圈背景）。
-1. text：严格逐字忠实转写特写中间那一块文字（一行或几行字幕、一列或几列竖排字、一个标题、招牌上的一组字），每一个字都要照画面真实笔画转写；边上露出来的别处无关文字不要写。
+RECHECK_SYSTEM = """你是影视节目的画面文字校对员。给你视频画面里一处文字的高清特写（四周多截了一圈背景）。
+这处文字在整帧画面上的类型已经确定，你只需核对高清笔画，严格逐字忠实转写特写中间那一块文字（一行或几行字幕、一列或几列竖排字、一个标题、招牌上的一组字），每一个字都要照画面真实笔画转写；边上露出来的别处无关文字不要写。
+- 逐字忠实印字（严禁语法脑补）：方言、口语省略助词（如不带「と」「は」「を」）、特殊词尾、异体字、浊点都必须 100% 照图上真实笔画原样转写，严禁按标准语语法自行补字或改写成常见词；
+- 若附有多个候选（本地识别与整帧识别结果，或同框子块结果），请专门放大核对各候选有出入的位置在图中是否真有独立清晰的文字笔画或浊点，一切以图像真实笔画为准；
+- 同一块内的多行或多列文字（含错位排版）：按该语言与该版面自然的阅读顺序，先把当前行/列完整读完再接下一行/列，用 " / " 分隔，不要中途跨列跳读或漏掉列尾及两列间的连接小字；
+- 振假名（标读音的小字）不要转写；看不清就输出空字符串。
+输出 JSON：{"text": "原文"}"""
+
+UNSEEN_RECHECK_SYSTEM = f"""你是影视节目的画面文字校对员。给你同一时刻的两张图：
+- 第一张是「整帧画面（红框标出目标位置）」，红框标出了需要判断的那一处文字在全屏中的位置；
+- 第二张是「红框处的放大特写」，供你看清笔画细节。
+请结合两张图完成两件事：
+1. text：看放大特写，严格逐字忠实转写红框中间那一块文字（一行或几行字幕、一列或几列竖排字、一个标题、招牌上的一组字），边上露出来的红框外别处文字不要写。
    - 逐字忠实印字（严禁语法脑补）：方言、口语省略助词（如不带「と」「は」「を」）、特殊词尾、异体字、浊点都必须 100% 照图上真实笔画原样转写，严禁按标准语语法自行补字或改写成常见词；
-   - 若附有多个候选（本地识别与整帧识别结果，或同框子块结果），请专门放大核对各候选有出入的位置在图中是否真有独立清晰的文字笔画或浊点，一切以图像真实笔画为准；
    - 同一块内的多行或多列文字（含错位排版）：按该语言与该版面自然的阅读顺序，先把当前行/列完整读完再接下一行/列，用 " / " 分隔，不要中途跨列跳读或漏掉列尾及两列间的连接小字；
    - 振假名（标读音的小字）不要转写；看不清就输出空字符串。
-2. kind：这块字是哪一类——
+2. kind：必须看「整帧画面」中红框所在的位置、载体与全屏版面构图来判断这处文字是哪一类（严禁仅凭局部特写猜测）——
 {_KINDS}
 输出 JSON：{{"text": "原文", "kind": "caption"}}"""
 
@@ -665,6 +675,25 @@ class _Frame:
         p = os.path.join(self.dir, f"{name}.jpg")
         return p if _imwrite(p, img) else None
 
+    def marked(self, r, name):
+        """带红框标注目标文字位置的整帧画面（供整帧漏检项结合全屏版面构图判断 kind，红框外扩不压笔画）。"""
+        import cv2
+
+        from ..sources.ocr import _imwrite
+
+        H, W = self.img.shape[:2]
+        img = self.img.copy() if W <= self.width else cv2.resize(
+            self.img, (self.width, round(H * self.width / W)), interpolation=cv2.INTER_AREA
+        )
+        mh, mw = img.shape[:2]
+        pad = max(3, round(mw * 0.003))
+        thick = max(2, round(mw * 0.002))
+        x0, y0 = max(0, int(r[0] * mw) - pad), max(0, int(r[1] * mh) - pad)
+        x1, y1 = min(mw - 1, int(r[2] * mw) + pad), min(mh - 1, int(r[3] * mh) + pad)
+        cv2.rectangle(img, (x0, y0), (x1, y1), (48, 59, 255), thick)
+        p = os.path.join(self.dir, f"{name}_ctx.jpg")
+        return p if _imwrite(p, img) else None
+
     def crop(self, r, name):
         """这一块字的特写：原分辨率，四周多留一圈（左右留字宽的 15%，上下留字高的 30%），太宽的缩到 CROP_MAX_W。"""
         import cv2
@@ -691,15 +720,26 @@ class _Frame:
         return p if _imwrite(p, c) else None
 
 
-def _recheck_path(llm, p, cands, errors=None):
-    """给定已裁好的特写图路径，问视觉模型并返回 {"text", "kind"}（失败或无图返回 {}）。"""
+def _recheck_path(llm, p, cands, errors=None, ctx_path=None):
+    """给定已裁好的特写图路径，问视觉模型：
+    - ctx_path 为 None（整帧已定好 kind）：仅看高清特写核对笔画并返回 {"text"}；
+    - ctx_path 不为 None（整帧未检出该框）：同时附上带红框的整帧画面与高清特写，由整帧判断 kind、特写转写 text。"""
     if not p:
         return {}
     cand = "\n".join(f"候选 {i + 1}：{c.replace(chr(10), ' / ')}" for i, c in enumerate(dict.fromkeys(c for c in cands if c)))
     from .client import FatalLLMError
 
     try:
-        g = llm.chat_json(RECHECK_SYSTEM, cand or "（没有候选）", images=[{"path": p, "label": "特写", "detail": "high"}])
+        if ctx_path:
+            g = llm.chat_json(
+                UNSEEN_RECHECK_SYSTEM, cand or "（没有候选）",
+                images=[
+                    {"path": ctx_path, "label": "整帧画面（红框标出目标位置）", "detail": "high"},
+                    {"path": p, "label": "红框处的放大特写", "detail": "high"},
+                ],
+            )
+        else:
+            g = llm.chat_json(RECHECK_SYSTEM, cand or "（没有候选）", images=[{"path": p, "label": "特写", "detail": "high"}])
     except (Cancelled, FatalLLMError):
         raise
     except Exception as ex:
@@ -707,14 +747,17 @@ def _recheck_path(llm, p, cands, errors=None):
         if errors is not None:
             errors.append(ex)
         return {}
-    return {"text": (g.get("text") or "").strip().replace(" / ", "\n"),
-            **({"kind": g["kind"]} if g.get("kind") in ("caption", "scene") else {})}
+    out = {"text": (g.get("text") or "").strip().replace(" / ", "\n")}
+    if ctx_path and g.get("kind") in ("caption", "scene"):
+        out["kind"] = g["kind"]
+    return out
 
 
-def _recheck(llm, frame, r, cands, name):
-    """截特写再问一次。返回 {"text", "kind"}（问不出来返回 {}）。"""
+def _recheck(llm, frame, r, cands, name, with_context=False):
+    """截特写再问一次（with_context=True 时一并附上带红框的整帧供判断 kind）。"""
     p = frame.crop(r, name) if frame.img is not None else None
-    return _recheck_path(llm, p, cands)
+    ctx = frame.marked(r, name) if (with_context and p and frame.img is not None) else None
+    return _recheck_path(llm, p, cands, ctx_path=ctx)
 
 
 def _merge_into(keep, others):
@@ -1047,7 +1090,8 @@ def _plan_frame_groups(frame, key, groups, gone, aspect, n, recheck_jobs, frame_
             its = caps
         its = _reading_order(its, keep.get("vertical"))
         text = "\n".join(it["text"] for it in its)
-        kind = max(its, key=lambda it: _area(it["box"]))["kind"]
+        valid_kinds = [it for it in its if it.get("kind") in ("caption", "scene")]
+        kind = max(valid_kinds, key=lambda it: _area(it["box"]))["kind"] if valid_kinds else max(its, key=lambda it: _area(it["box"]))["kind"]
         box = _union([it["box"] for it in its])
         score = max(e.get("score", 0) for e in evs)
         need_settle = _fold(text) != _fold(local) and (score >= TRUST_LOCAL or (kind == "caption" and full_sim(text, local) < 90))
@@ -1070,15 +1114,16 @@ def _plan_frame_groups(frame, key, groups, gone, aspect, n, recheck_jobs, frame_
 
 
 def _plan_unseen_crops(entries, frame, key, boxes, recheck_jobs, frame_tag):
-    """为模型整帧没读到的本地字提前裁好特写，并排入本批共享的 recheck_jobs。"""
+    """为模型整帧没读到的本地字提前裁好带红框的整帧与放大特写，并排入本批共享的 recheck_jobs。"""
     if frame.img is None:
         return
     for ei, mode, evs, keep, local, *_ in entries:
         if mode == "unseen":
             r = _union([boxes[e["id"]] for e in evs])
             p = frame.crop(r, f"{key}_{keep['id']}")
+            ctx = frame.marked(r, f"{key}_{keep['id']}") if p else None
             if p:
-                recheck_jobs.append(((frame_tag, "g", ei), p, [local]))
+                recheck_jobs.append(((frame_tag, "g", ei), p, [local], ctx))
 
 
 def _dbnet_span_anchor(box, t, events, gone, unread):
@@ -1133,7 +1178,6 @@ def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, fr
             continue
         if mode == "settle":
             close = g.get("text") or ""
-            kind = g.get("kind", kind)
             text, sure = _settle(text, close, local, score, keep.get("moving"), lock_local=lock_local)
             if not sure:
                 keep["unverified"] = True
@@ -1142,7 +1186,6 @@ def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, fr
         elif mode == "recheck":
             if g.get("text"):
                 text = g["text"]
-            kind = g.get("kind", kind)
         if truncated(text, local):  # 这一帧字还没出全（逐字出现的字幕）：换一帧再问
             short.append(keep)
             if kind in ("caption", "scene"):
@@ -1172,6 +1215,11 @@ def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, fr
             keep["rect_local"] = mine_box
             keep["rect"] = keep["snap_rect"] = chosen
             keep["zone"] = _zone(chosen, keep.get("vertical"))
+        if (keep.get("dropped") == "junk" and keep.get("kind") == "caption" and norm(keep.get("text") or "")
+                and ((keep["end"] - keep["start"]) >= 1.0
+                     or (keep.get("zone") == "bottom" and abs((keep["rect"][0] + keep["rect"][2]) / 2 - 0.5) < 0.12))):
+            keep.pop("dropped", None)
+            keep.pop("prefiltered", None)
 
 
 def _plan_frame_misses(frame, key, misses, only, events, gone, added, W, H, aspect, t, recheck_jobs, frame_tag,
@@ -1227,13 +1275,13 @@ def _apply_frame_misses(frame, key, cands, events, gone, added, aspect, video, w
         if kind == "caption":
             # 有证据才补：本地一个字都没认出的地方，整帧读到的字幕要截特写再读一遍、读得一样才补
             # （字幕淡出那一刻、满是纹理的背景上，模型整帧读时会编出一句）
-            if not (g.get("text") and _same(g["text"], text) and g.get("kind", kind) == "caption"):
+            if not (g.get("text") and _same(g["text"], text)):
                 n["unconfirmed"] += 1
                 log(f"  {t:.1f}s 整帧读到「{text.replace(chr(10), ' / ')}」，特写读成「{(g.get('text') or '').replace(chr(10), ' / ')}」，不补")
                 continue
             text = g["text"]
         elif _needs_small_recheck(b, text, vertical, kind, aspect, skip_small_scene):
-            text, kind = g.get("text") or text, g.get("kind", kind)
+            text = g.get("text") or text
         start, end = track_region(str(video), t, b, aspect)
         anchor = _dbnet_span_anchor(b, t, events, gone, unread)
         if anchor is not None:
@@ -1370,7 +1418,12 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
             progress(ci + 0.5 * len(part) + 0.5 * len(part) * (rc_done / len(recheck_jobs)), len(times), "复核")
 
         rc_errors = []
-        rc_results = parallel_map(recheck_jobs, lambda j: _recheck_path(llm, j[1], j[2], rc_errors), workers, on_done=on_rc)
+        rc_results = parallel_map(
+            recheck_jobs,
+            lambda j: _recheck_path(llm, j[1], j[2], rc_errors, ctx_path=j[3] if len(j) > 3 else None),
+            workers,
+            on_done=on_rc,
+        )
         if rc_errors:
             n["recheck_err"] += len(rc_errors)
             n["last_err"] = str(rc_errors[-1])
@@ -1465,9 +1518,12 @@ def _retry_short(llm, short, workdir, video, batch, fps, workers=1):
         if got is None:
             continue
         for e, g in zip(group, got):
+            prev_kind = e.get("kind")
             # 还是半截：几行字幕先后出现、没有哪一帧同时有全部的字。本地识别把各帧的字都记下了，置信度高就信本地的
             if truncated(g.get("text") or "", e["text_local"]) and e.get("score", 0) >= 0.95:
-                if g.get("kind") in ("caption", "scene"):
+                if prev_kind not in ("caption", "scene") and g.get("kind") in ("caption", "scene"):
                     e["kind"] = g["kind"]
                 continue
+            if prev_kind in ("caption", "scene"):
+                g = {k: v for k, v in g.items() if k != "kind"}
             _apply(e, g)

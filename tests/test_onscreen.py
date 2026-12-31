@@ -435,8 +435,8 @@ def test_refine_rechecks_when_confident_local_reading_differs(tmp_path, monkeypa
         def chat_json(self, system, user, images=None):
             asked.append(system)
             if system == refine.READ_SYSTEM:
-                return {"items": [{"text": "冬の食と手に発信しよう", "kind": "caption", "bbox": [590, 0, 685, 846]}]}
-            return {"text": "西和賀の良さを\n全国に発信しよう", "kind": "scene"}
+                return {"items": [{"text": "冬の食と手に発信しよう", "kind": "scene", "bbox": [590, 0, 685, 846]}]}
+            return {"text": "西和賀の良さを\n全国に発信しよう"}
 
     import nyasub.llm.client as client
     monkeypatch.setattr(client, "LLM", lambda *a, **k: Fake())
@@ -2018,6 +2018,111 @@ def test_organize_visual_skips_split_labels_and_multiselect_merge_block(tmp_path
     undone = edits_mod.apply(base_cues, store.load(), "ja")
     assert len(undone) == 3
     assert next(c for c in undone if c["id"] == "q3")["tr"]["zh-Hans"]["text"] == "周二"
+
+
+def test_full_frame_kind_authority_unseen_boxed_frame_and_caption_not_junk(tmp_path, monkeypatch):
+    """议题 7 第 1、3 点不变量：
+    1) 整帧已检出项（settle / recheck / 漏检补出）的 kind 完全由整帧权威决定，局部特写 RECHECK_SYSTEM 仅核对笔画，绝不把整帧判准的 caption（如『世界ネコ歩き』『ニッポン』『未来へ』）翻成 scene；
+    2) 整帧漏检的本地框（mode='unseen'）必须同时传入『整帧画面（红框标出目标位置）』+『红框处的放大特写』（UNSEEN_RECHECK_SYSTEM），保证 kind 始终基于整帧判断；
+    3) 经整帧确认为 kind='caption' 的短英文/数字叠加字幕（如『BS4K』『Travel』『14:47:16』）不再被误标为 dropped='junk'，而 scene 或未确认为 caption 的短外文招牌/噪点照旧按 junk 过滤。"""
+    import cv2
+    import numpy as np
+
+    import nyasub.llm.client as client
+    from nyasub import lang
+    from nyasub.core.config import Config
+    from nyasub.fusion.fuse import fuse, prefilter
+    from nyasub.llm import refine
+    from nyasub.sources import media, ocr
+
+    frame = tmp_path / "frame.jpg"
+    cv2.imwrite(str(frame), np.full((2160, 3840, 3), 120, np.uint8))
+    monkeypatch.setattr(media, "grab_frames", lambda video, times, out, **kw: {round(t, 3): frame for t in times})
+    monkeypatch.setattr(ocr, "track_region", lambda video, t, rect, aspect=16 / 9: (round(t - 1, 3), round(t + 1, 3)))
+    (tmp_path / "crops").mkdir()
+    video = tmp_path / "v.ts"
+    video.write_bytes(b"x")
+
+    events = [
+        # o9：本地漏了猫图形字（世界歩き -> 世界ネコ歩き），触发 settle 特写
+        {"id": "o9", "start": 0.0, "end": 5.2, "snap_t": 0.9, "rect": [0.715, 0.395, 0.890, 0.455],
+         "text": "世界歩き", "vertical": False, "lines": 1, "score": 0.96, "zone": "top",
+         "pieces": [[0.715, 0.395, 0.890, 0.455, "世界歩き"]]},
+        # o15：小字高 < SMALL_LINE（0.025 < 0.035），触发 small_recheck 特写
+        {"id": "o15", "start": 0.0, "end": 5.2, "snap_t": 0.9, "rect": [0.730, 0.700, 0.805, 0.725],
+         "text": "ニッポン", "vertical": False, "lines": 1, "score": 0.99, "zone": "bottom",
+         "pieces": [[0.730, 0.700, 0.805, 0.725, "ニッポン"]]},
+        # o12 / o20：复核前被 prefilter 预标为 junk 的短英文/数字叠加字幕
+        {"id": "o12", "start": 0.0, "end": 5.2, "snap_t": 0.9, "rect": [0.433, 0.540, 0.578, 0.650],
+         "text": "BS4K", "vertical": False, "lines": 1, "score": 1.0, "zone": "middle",
+         "pieces": [[0.433, 0.540, 0.578, 0.650, "BS4K"]]},
+        {"id": "o20", "start": 6.0, "end": 11.0, "snap_t": 7.0, "rect": [0.350, 0.420, 0.650, 0.520],
+         "text": "Travel", "vertical": False, "lines": 1, "score": 1.0, "zone": "middle",
+         "pieces": [[0.350, 0.420, 0.650, 0.520, "Travel"]]},
+        # o_unseen：整帧未检出，走 unseen 分支，必须收到带红框整帧 + 放大特写
+        {"id": "o_unseen", "start": 0.0, "end": 5.2, "snap_t": 0.9, "rect": [0.120, 0.200, 0.240, 0.260],
+         "text": "営業中", "vertical": False, "lines": 1, "score": 0.95, "zone": "top",
+         "pieces": [[0.120, 0.200, 0.240, 0.260, "営業中"]]},
+        # o_sign：真实街边英文短词（整帧判为 scene），融合阶段仍须作为 junk 丢弃
+        {"id": "o_sign", "start": 0.0, "end": 5.2, "snap_t": 0.9, "rect": [0.020, 0.200, 0.090, 0.250],
+         "text": "EXIT", "vertical": False, "lines": 1, "score": 0.98, "zone": "top",
+         "pieces": [[0.020, 0.200, 0.090, 0.250, "EXIT"]]},
+    ]
+    ja = lang.get("ja")
+    prefilter(events, 60.0, ja)
+    assert events[2]["dropped"] == "junk" and events[3]["dropped"] == "junk"
+
+    calls = []
+
+    class FakeVLM:
+        def chat_json(self, system, user, images=None):
+            labels = [im.get("label") for im in (images or ())]
+            if system == refine.UNSEEN_RECHECK_SYSTEM:
+                ctx_img = cv2.imread(images[0]["path"])
+                # 验证整帧图上确实画出了红色标注框
+                red_px = ((ctx_img[:, :, 2] > 200) & (ctx_img[:, :, 1] < 90)).sum()
+                calls.append(("unseen", labels, int(red_px)))
+                return {"text": "営業中", "kind": "scene"}
+            if system == refine.RECHECK_SYSTEM:
+                calls.append(("recheck", labels, user))
+                # 故意返回 scene 字段，验证即使模型多返回了 kind='scene' 也绝不污染整帧已判准的 caption
+                if "世界" in user:
+                    return {"text": "世界ネコ歩き", "kind": "scene"}
+                if "ニッポン" in user:
+                    return {"text": "ニッポン", "kind": "scene"}
+                return {"text": "14:47:16", "kind": "scene"}
+            return {"items": [
+                {"text": "世界ネコ歩き", "kind": "caption", "bbox": [715, 395, 890, 455]},
+                {"text": "ニッポン", "kind": "caption", "bbox": [730, 700, 805, 725]},
+                {"text": "BS4K", "kind": "caption", "bbox": [433, 540, 578, 650]},
+                {"text": "Travel", "kind": "caption", "bbox": [350, 420, 650, 520]},
+                {"text": "EXIT", "kind": "scene", "bbox": [20, 200, 90, 250]},
+                {"text": "14:47:16", "kind": "caption", "bbox": [820, 50, 960, 100]},
+            ]}
+
+    monkeypatch.setattr(client, "LLM", lambda *a, **k: FakeVLM())
+    refined = refine.refine_ocr(events, Config(), str(tmp_path), None, video=str(video), size=(3840, 2160))
+    by_id = {e["id"]: e for e in refined}
+
+    # 1) 整帧 caption 绝不被特写翻成 scene；漏检补出的 14:47:16 也成功补出且保持 caption
+    assert by_id["o9"]["text"] == "世界ネコ歩き" and by_id["o9"]["kind"] == "caption"
+    assert by_id["o15"]["text"] == "ニッポン" and by_id["o15"]["kind"] == "caption"
+    assert by_id["v1"]["text"] == "14:47:16" and by_id["v1"]["kind"] == "caption"
+
+    # 2) unseen 收到带红框整帧 + 放大特写两张图，成功从整帧判出 scene
+    unseen_calls = [c for c in calls if c[0] == "unseen"]
+    assert len(unseen_calls) == 1
+    assert unseen_calls[0][1] == ["整帧画面（红框标出目标位置）", "红框处的放大特写"]
+    assert unseen_calls[0][2] > 100
+    assert by_id["o_unseen"]["kind"] == "scene"
+
+    # 3) 整帧确认为 caption 的 BS4K / Travel / 14:47:16 清除预筛 junk 且融合正常放行；EXIT / 営業中 正常过滤
+    assert "dropped" not in by_id["o12"] and "dropped" not in by_id["o20"]
+    fused = fuse([], [dict(e) for e in refined], [], Config().fusion.model_dump(), ja, duration=60.0)
+    kept_texts = {it["text"] for it in fused["items"]}
+    assert {"世界ネコ歩き", "ニッポン", "BS4K", "Travel", "14:47:16"} <= kept_texts
+    assert "EXIT" not in kept_texts and "営業中" not in kept_texts
+
 
 
 
