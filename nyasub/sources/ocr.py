@@ -584,9 +584,13 @@ class Track:
         return tuple(statistics.median(r[i] for r in rects) for i in range(4))
 
     def converged_snapshot(self, text, mr):
-        """为静态轨迹挑选与最终文本一致、且字高未发生单帧畸变的代表截图；返回 (path, snap_rect, snap_t)。"""
+        """为静态轨迹挑选与最终文本一致、且字高未发生单帧畸变的代表截图；返回 (path, snap_rect, snap_t)。
+        静态轨迹的采样时刻 snap_t 优先取最终文本稳定帧段的中段，避开首帧刚淡入/叠化时的半透明残影。"""
         target = norm(text)
         mr_h = (mr[2] - mr[0]) if self.vertical else (mr[3] - mr[1])
+        hit_t = ([t for t, (txt, _) in zip(self.times, self.obs) if fuzz.ratio(norm(txt), target) >= 85]
+                 if (target and len(self.obs) == len(self.times)) else [])
+        mid_t = hit_t[len(hit_t) // 2] if len(hit_t) >= 3 else None
         cands = []
         for path, n, r, t, txt, sc in self.snaps:
             if not path:
@@ -597,14 +601,13 @@ class Track:
             cands.append((fuzz.ratio(norm(txt), target) if target else 100.0, sc, n, t, path, r))
         good = [c for c in cands if c[0] >= 85]
         if good:
-            best = max(good, key=lambda x: (x[0], x[2], x[1], x[3]))
-            return best[4], best[5], best[3]
-        # 没有匹配的干净截图时，保留原截图路径但几何框以多帧中位数为准，snap_t 落在最终文本帧段内
-        t_fallback = self.snap_t
-        if target and len(self.obs) == len(self.times):
-            hit_t = [t for t, (txt, _) in zip(self.times, self.obs) if fuzz.ratio(norm(txt), target) >= 85]
-            if hit_t and (t_fallback is None or t_fallback < hit_t[0] - 0.1 or t_fallback > hit_t[-1] + 0.1):
-                t_fallback = hit_t[len(hit_t) // 2]
+            best = max(good, key=lambda x: (x[0], x[2], x[1], -abs(x[3] - mid_t) if mid_t is not None else x[3]))
+            chosen_t = mid_t if (mid_t is not None and best[3] < hit_t[0] + min(0.6, (hit_t[-1] - hit_t[0]) * 0.35)) else best[3]
+            return best[4], best[5], chosen_t
+        # 没有匹配的干净截图时，保留原截图路径但几何框以多帧中位数为准，snap_t 落在最终文本帧段中点
+        t_fallback = mid_t if mid_t is not None else self.snap_t
+        if hit_t and (t_fallback is None or t_fallback < hit_t[0] - 0.1 or t_fallback > hit_t[-1] + 0.1):
+            t_fallback = hit_t[len(hit_t) // 2]
         return self.snapshot, mr, t_fallback
 
     def score(self):
@@ -1525,6 +1528,34 @@ def drop_offscreen(e):
     return e
 
 
+def _scroll_meta(members, W, H, rect):
+    """从轴向匀速移动轨迹提取归一化滚动几何元数据，供 ASS \\move 同步滚动渲染使用；斜向/抖动镜头移动返回 None。"""
+    motions = [m["motion"] for m in members if m.get("motion")]
+    if not motions:
+        return None
+    vx = sum(v[0] for v in motions) / len(motions) / max(1, W)
+    vy = sum(v[1] for v in motions) / len(motions) / max(1, H)
+    if abs(vx) >= abs(vy) * 3.0 and abs(vx) >= 0.04:
+        all_y0 = min(min(r[1] for r in m["tr"].rects) for m in members) / max(1, H)
+        all_y1 = max(max(r[3] for r in m["tr"].rects) for m in members) / max(1, H)
+        return {
+            "axis": "x",
+            "dir": -1 if vx < 0 else 1,
+            "band": [round(max(0.0, all_y0), 4), round(min(1.0, all_y1), 4)],
+            "w_norm": round(max(0.04, rect[2] - rect[0]), 4),
+        }
+    if abs(vy) >= abs(vx) * 3.0 and abs(vy) >= 0.04:
+        all_x0 = min(min(r[0] for r in m["tr"].rects) for m in members) / max(1, W)
+        all_x1 = max(max(r[2] for r in m["tr"].rects) for m in members) / max(1, W)
+        return {
+            "axis": "y",
+            "dir": -1 if vy < 0 else 1,
+            "band": [round(max(0.0, all_x0), 4), round(min(1.0, all_x1), 4)],
+            "h_norm": round(max(0.03, rect[3] - rect[1]), 4),
+        }
+    return None
+
+
 def _compose(members, W, H):
     moving = any(m.get("moving") for m in members)
     if moving:
@@ -1554,6 +1585,7 @@ def _compose(members, W, H):
     # 静态轨迹的 rect 已按收敛文本帧段求中位数，不再把单帧背景噪点撑大的 snap_rect 混进 crop_rect
     crop_rect = list(rect)
     snap_rect = list(rect)
+    scroll = _scroll_meta(members, W, H, rect) if moving else None
     return {
         "start": round(min(m["start"] for m in members), 3),
         "end": round(max(m["end"] for m in members), 3),
@@ -1571,6 +1603,7 @@ def _compose(members, W, H):
         "pieces": [[round(m["rect"][0] / W, 4), round(m["rect"][1] / H, 4), round(m["rect"][2] / W, 4),
                     round(m["rect"][3] / H, 4), m["text"]] for m in members],
         **({"moving": True} if moving else {}),
+        **({"scroll": scroll} if scroll else {}),
     }
 
 

@@ -1048,6 +1048,34 @@ function RefineStep({ ctx }: { ctx: StepCtx }) {
             onChange={(e) => set("ocr.refine_frame_width", Number(e.target.value))}>
             <option value={1024}>1024 宽（省）</option><option value={1280}>1280 宽</option><option value={1920}>1920 宽（默认，1080p/4K 更清晰）</option></select>
             <Tip text="给模型读的整帧画面缩到多宽（不超过原视频自身分辨率）。1920 对 1080p/4K 片源的浅色背景细字、艺术字识别最准；1280 约 1300 token；1024 约 700 token（小字易漏读）。" /></div>
+          <Lbl ctx={ctx} k="ocr.refine_vlm_box">模型分框</Lbl>
+          <label className="row"><input type="checkbox" checked={!!val("ocr.refine_vlm_box")}
+            onChange={(e) => set("ocr.refine_vlm_box", e.target.checked)} />优先使用视觉大模型的分块与位置框
+            <Tip text="开启后，非滚动的静态画面字优先采用视觉大模型给出的文字框坐标（若单框异常压扁自动回退本地框）；当本地 OCR 把左右/上下多块独立文字（如播出时间与艺术字标题）粘连进同一个框时，直接按大模型的分块拆成各自独立的画面字。" /></label>
+          <Lbl ctx={ctx} k="ocr.refine_scroll">滚动字幕</Lbl>
+          <div className="col" style={{ gap: 4 }}>
+            <div className="row">
+              <select className="inp" value={String(val("ocr.refine_scroll") ?? "single")}
+                onChange={(e) => set("ocr.refine_scroll", e.target.value)}>
+                <option value="single">单帧快照（默认 · 常规无滚屏视频）</option>
+                <option value="filmstrip">连续抽帧序列（适应变速 / 缓动滚屏）</option>
+                <option value="slit">全景长条拼接（匀速片尾表 / 跑马灯推荐）</option>
+              </select>
+              <Tip text={
+                "三种滚动字幕复核方式的适用场景：\n" +
+                "1. 单帧快照（默认）：每条移动字幕仅在滚入画面的一帧单独复核。适用于没有长片尾演职员表、或无需精细提取滚动字幕的普通视频，最省时间。\n" +
+                "2. 连续抽帧序列：按约 60% 重叠步长连续抽取原生帧序列拼图，单次请求结合平移去重转写。适用于缓入缓出、中途变速或带动态特效的非匀速滚屏，原生帧生僻字锐度极高；但不适合单组宽度超过一整屏的超长跑马灯。\n" +
+                "3. 全景长条拼接（推荐）：自动测速校验匀速性后将整段滚动条带无缝拼成一张紧凑全景图（非匀速段自动回退），单次请求读完全部署名并由像素坐标精确反推入画/出画时间（误差约 0.05s）。适用于纪录片、影视剧、动画的标准匀速横滚跑马灯或竖滚片尾演职员表，最省 Token、无惧跨屏超长字幕，配合「输出 › 跟随原片滚动（\\move）」效果最佳。"
+              } />
+            </div>
+            <span className="hint">
+              {String(val("ocr.refine_scroll") ?? "single") === "slit"
+                ? "适用：标准匀速横滚跑马灯 / 竖滚片尾演职员表（最省 Token、跨屏不截断、时间轴与 \\move 精度最高；非匀速段自动回退）"
+                : String(val("ocr.refine_scroll") ?? "single") === "filmstrip"
+                  ? "适用：缓入缓出、中途变速或带特效的滚动字幕（原生单帧锐度高、单次去重；不适合超出一整屏宽的单组长跑马灯）"
+                  : "适用：无片尾滚动演职员表或仅需常规处理的视频（长滚屏在边缘易产生碎片或重复，有片尾滚屏建议选后两种）"}
+            </span>
+          </div>
           <Lbl ctx={ctx} k="ocr.refine_lock_local">本地锁定</Lbl>
           <label className="row"><input type="checkbox" checked={!!val("ocr.refine_lock_local")}
             onChange={(e) => set("ocr.refine_lock_local", e.target.checked)} />锁定高分本地识别（仅弱视觉模型建议开启）

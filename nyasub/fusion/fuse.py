@@ -1053,7 +1053,9 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
             e["dropped"] = "unverified"
             continue
         item = {"id": e["id"], "src": "ocr", "start": e["start"], "end": e["end"], "text": e["text"],
-                "zone": e["zone"], "rect": e["rect"], "ocr_score": e["score"]}
+                "zone": e["zone"], "rect": e["rect"], "ocr_score": e["score"],
+                **({"moving": True} if e.get("moving") else {}),
+                **({"scroll": e["scroll"]} if e.get("scroll") else {})}
         if e.get("crop"):
             item["crop"] = e["crop"]
         if persistent_card:

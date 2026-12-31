@@ -737,6 +737,25 @@ function FileEditor({ r, update, setSel, doc, i, setInlineStyleKey }: {
             <button key={v} className={(p.simultaneous ?? "stack") === v ? "on" : ""} onClick={() => updP({ simultaneous: v })}>{t}</button>)}</div>
           <span className="hint">{(p.simultaneous ?? "stack") === "stack" ? "几条几乎同时开始时，每条单独一块、上下错开" : "放在同一屏里，每条的译文和原文仍挨在一起"}</span>
         </div>
+        {p.format === "ass" && (
+          <>
+            <span className="lbl">滚动字幕</span>
+            <div className="col" style={{ gap: 4 }}>
+              <div className="row">
+                <div className="seg">
+                  {([[false, "普通固定位置"], [true, "跟随原片滚动（\\move）"]] as const).map(([v, t]) => (
+                    <button key={String(v)} className={Boolean(p.scroll_move) === v ? "on" : ""} onClick={() => updP({ scroll_move: v })}>{t}</button>
+                  ))}
+                </div>
+              </div>
+              <span className="hint">
+                {p.scroll_move
+                  ? "适用：片尾演职员表与底部新闻/信息跑马灯——译文贴在原滚动条带旁按相同方向和速度同步滑过画面（避免多条同时在屏堆成高塔；建议配合「处理 › 全景长条拼接」获得最准起止时间）"
+                  : "适用：常规阅读习惯或滚速较快的画面——与其他说明字幕一样固定位置显示（多条时间重叠时自动上下错开）"}
+              </span>
+            </div>
+          </>
+        )}
       </div>
     </div>
   </>);

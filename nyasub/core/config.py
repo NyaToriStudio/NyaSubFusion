@@ -115,6 +115,8 @@ class OcrCfg(_M):
     # crop = 本地截图（本地截的特写连同认出的字几处一批问，省，但只能改错字、判断类型）
     refine_mode: Literal["frame", "crop"] = "frame"
     refine_frame_width: int = 1920           # 整帧画面方式：给模型读的整帧画面缩到多宽（不超原片自身宽度）：1920 对 1080p/4K 浅色背景细字最准；1280 约 1300 token；1024 约 700
+    refine_vlm_box: bool = False             # 整帧画面方式：非滚动静态字优先采用视觉大模型的分块与位置框（本地粘连框按模型分块拆开，异常压扁自动回退本地框）
+    refine_scroll: Literal["single", "filmstrip", "slit"] = "single"  # 整帧画面方式下连续滚动字幕复核策略：single 单帧快照 / filmstrip 连续抽帧序列 / slit 全景长条拼接
     refine_lock_local: bool = False          # 锁定高分本地识别（>=0.9 时禁止模型改字或句中补字，仅能力较弱的小视觉模型建议开启）
     refine_context: bool = True              # 本地截图方式：附上框了编号的整帧画面（同一时刻的几处共用一张），判断是叠加字幕还是实物上的字准得多
     refine_context_width: int = 640          # 本地截图方式：附的整帧画面缩到多宽：640 一张约 300 token，看清字在什么东西上够了；1024 / 1280 更清楚，约 2 / 4 倍
@@ -254,6 +256,7 @@ class ProfileCfg(_M):
     # 几乎同时开始的几条字幕（两个人同时说、旁白和画面上的台词同时出现）：
     # stack 各自成块、各自的时间，同时显示时上下错开；merge 合成一屏（每条的译文和原文仍挨在一起）
     simultaneous: Literal["stack", "merge"] = "stack"
+    scroll_move: bool = False                # ASS 滚动字幕渲染：False 普通固定位置 / True 使用 \move 跟随原片方向与速度同步滚动
 
 
 DEFAULT_STYLES = {

@@ -172,6 +172,7 @@ export interface PreviewItem {
   start: number; end: number; sources: string[];
   margin_v?: number; rows?: PreviewRow[]; type?: string;
   style?: string; lines?: string[]; top?: boolean; an?: number; x?: number | null; y?: number | null;
+  move?: [number, number, number, number];   // ASS \move(x1, y1, x2, y2) 同步滚动轨迹
   cue?: string; moved?: boolean; align?: number | null;   // 属于哪条字幕；是不是手动拖过位置；手动指定的对齐锚点
   vbox?: [number, number, number, number];   // 竖排：整块的左、上、宽、高
   vchars?: [number, number, string][];       // 竖排：每个字的中心和字
@@ -205,6 +206,7 @@ export interface Profile {
   default_layout: string; type_layouts: Record<string, string>; follow_cue_layout: boolean;
   avoid_hardsub: boolean; max_lines: number; min_duration: number;
   simultaneous?: "stack" | "merge";   // 几乎同时开始的几条字幕：分开显示（上下错开）/ 合成一屏
+  scroll_move?: boolean;              // ASS 滚动字幕：false 普通固定位置 / true 使用 \move 跟随原片方向与速度同步滚动
 }
 export type Cfg = Record<string, any>;
 

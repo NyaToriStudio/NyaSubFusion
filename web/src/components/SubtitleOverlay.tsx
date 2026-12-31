@@ -281,7 +281,7 @@ export function SubtitleOverlay({ preview, time, width, height, boxes, onMove, o
         </div>
       )}
       {items.map((it, i) => (
-        <Main key={`${it.cue ?? i}-${it.start}`} it={it} preview={preview} k={k} ctl={ctl} hl={hl} />
+        <Main key={`${it.cue ?? i}-${it.start}`} it={it} preview={preview} k={k} time={time} ctl={ctl} hl={hl} />
       ))}
       {guides?.x.map((x) => <div key={`x${x}`} className="guide v" style={{ left: x }} />)}
       {guides?.y.map((y) => <div key={`y${y}`} className="guide h" style={{ top: y }} />)}
@@ -424,7 +424,7 @@ function useDrag(it: PreviewItem, ctl?: Ctl) {
 
 const shift = (off: [number, number] | null) => (off ? ` translate(${off[0]}px, ${off[1]}px)` : "");
 
-function Main({ it, preview, k, ctl, hl }: { it: PreviewItem; preview: Preview; k: number; ctl?: Ctl; hl?: PreviewHl }) {
+function Main({ it, preview, k, time, ctl, hl }: { it: PreviewItem; preview: Preview; k: number; time: number; ctl?: Ctl; hl?: PreviewHl }) {
   const { off, props } = useDrag(it, ctl);
   const vHl = !!((hl?.style && it.style === hl.style) || (hl?.layout && it.layout === hl.layout));
   if (it.vchars && it.vbox) {  // 竖排：每个字按导出的 ASS 一样的位置放
@@ -440,14 +440,22 @@ function Main({ it, preview, k, ctl, hl }: { it: PreviewItem; preview: Preview; 
       </div>
     );
   }
-  // 手动放过位置、贴原文旁或九宫格停靠：按 an（默认 \an2 底边中点）对齐定位；否则居中，离底边 margin_v
+  // 手动放过位置、贴原文旁、九宫格停靠或 ASS \move 同步滚动：按 an（默认 \an2 底边中点）对齐定位；否则居中，离底边 margin_v
   const an = it.an ?? 2;
   const tx = an % 3 === 1 ? "0" : an % 3 === 2 ? "-50%" : "-100%";
   const ty = an <= 3 ? "-100%" : an <= 6 ? "-50%" : "0";
   const alignItems = an % 3 === 1 ? "flex-start" : an % 3 === 0 ? "flex-end" : "center";
   const textAlign = an % 3 === 1 ? "left" : an % 3 === 0 ? "right" : "center";
-  const at: CSSProperties = it.x != null && it.y != null
-    ? { left: it.x * k, top: it.y * k, right: "auto", transform: `translate(${tx}, ${ty})${shift(off)}`, alignItems, textAlign }
+  let effX = it.x;
+  let effY = it.y;
+  if (it.move) {
+    const [x1, y1, x2, y2] = it.move;
+    const u = Math.max(0, Math.min(1, (time - it.start) / Math.max(0.01, it.end - it.start)));
+    effX = x1 + (x2 - x1) * u;
+    effY = y1 + (y2 - y1) * u;
+  }
+  const at: CSSProperties = effX != null && effY != null
+    ? { left: effX * k, top: effY * k, right: "auto", transform: `translate(${tx}, ${ty})${shift(off)}`, alignItems, textAlign }
     : { bottom: (it.margin_v ?? 46) * k, ...(off ? { transform: shift(off).trim() } : {}) };
   return (
     <div {...props} className={`blk ${props.className ?? ""}`} style={at}>

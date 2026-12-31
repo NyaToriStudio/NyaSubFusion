@@ -963,6 +963,39 @@ def _derive_item_styles(items, styles: dict, used: dict, fallback: str):
     return out
 
 
+def _scroll_move_spec(it, w, h, px, py):
+    """按原片滚动几何元数据计算 ASS \\move(x1, y1, x2, y2) 起止锚点坐标（默认 \\an2 底中或 \\an8 顶中）。"""
+    sc = it["scroll"]
+    axis = sc.get("axis", "x")
+    direction = -1 if sc.get("dir", -1) < 0 else 1
+    b0, b1 = sc.get("band") or ([0.82, 0.96] if axis == "x" else [0.25, 0.75])
+    if axis == "x":
+        if (b0 + b1) / 2 >= 0.45:
+            an = 2
+            y = max(int(round(h + 10)), int(round(b0 * py - 8)))
+        else:
+            an = 8
+            y = min(int(round(py - h - 10)), int(round(b1 * py + 8)))
+        span_w = max(w, round(float(sc.get("w_norm") or 0.22) * px))
+        x_right = int(round(px + span_w / 2))
+        x_left = int(round(-span_w / 2))
+        x1, x2 = (x_right, x_left) if direction < 0 else (x_left, x_right)
+        return an, [x1, y, x2, y]
+    span_h = max(h, round(float(sc.get("h_norm") or 0.08) * py))
+    an = 2
+    if (b1 - b0) <= 0.48 and (1.0 - b1) * px >= w + 32:
+        x = int(round(b1 * px + 20 + w / 2))
+        y_bot, y_top = int(round(py + span_h)), 0
+    elif (b1 - b0) <= 0.48 and b0 * px >= w + 32:
+        x = int(round(b0 * px - 20 - w / 2))
+        y_bot, y_top = int(round(py + span_h)), 0
+    else:
+        x = int(round(max(w / 2 + 16, min(px - w / 2 - 16, (b0 + b1) / 2 * px))))
+        y_bot, y_top = int(round(py + span_h + h + 8)), int(round(h + 8))
+    y1, y2 = (y_bot, y_top) if direction < 0 else (y_top, y_bot)
+    return an, [x, y1, x, y2]
+
+
 def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fallback="main"):
     """算出每条字幕在 1080p 画布上的位置（导出 ASS 和界面预览共用）。
 
@@ -1018,7 +1051,8 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
         rows = _rows(it, used)
         ruby = any(r["ruby"] for r in rows)
         ref_rect = it.get("near") or (it.get("rect") if placement == "near" else None)
-        auto_v = bool(ref_rect) and is_vertical(ref_rect, aspect) and it["layers"][0][1].split("-")[0] in VERTICAL_LANGS
+        auto_v = (bool(ref_rect) and not isinstance(it.get("scroll"), dict)
+                  and is_vertical(ref_rect, aspect) and it["layers"][0][1].split("-")[0] in VERTICAL_LANGS)
         vert = it["vertical"] if it.get("vertical") is not None else auto_v
 
         if vert:
@@ -1056,6 +1090,17 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
 
         w = max((r["width"] for r in rows), default=0) + 12
         h = sum(r["height"] for r in rows)
+
+        if getattr(profile, "scroll_move", False) and isinstance(it.get("scroll"), dict) and not it.get("pos") and not it.get("align"):
+            an_m, mv_coords = _scroll_move_spec(it, w, h, px, py)
+            placed.append({
+                "kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
+                "margin_v": 0, "rows": rows, "ruby": ruby, "an": an_m,
+                "x": int(round((mv_coords[0] + mv_coords[2]) / 2)),
+                "y": int(round((mv_coords[1] + mv_coords[3]) / 2)),
+                "move": mv_coords,
+            })
+            continue
 
         if it.get("pos"):  # 手动拖过：不再自动避让硬字幕，但钳制在画布安全区内防止越界
             pos_an = it.get("align") or 2
@@ -1129,6 +1174,13 @@ def write(path, items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46
         if p["ruby"]:
             an = p.get("an") or 2
             total_h = sum(r["height"] for r in p["rows"])
+            mv_c = p.get("move")
+            if mv_c:
+                x1, y1, x2, y2 = mv_c
+                bottom1 = y1 + total_h if an >= 7 else (y1 + total_h / 2 if an >= 4 else y1)
+                out += _positioned(it, p["rows"], px, bottom1, x1, an=an, layer_no=layer_no, gaiji=gaiji,
+                                   move_delta=(x2 - x1, y2 - y1))
+                continue
             if p.get("y") is not None:
                 bottom = p["y"] + total_h if an >= 7 else (p["y"] + total_h / 2 if an >= 4 else p["y"])
             else:
@@ -1145,10 +1197,17 @@ def write(path, items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46
         if not parts:
             continue
         body = "\\N".join(parts)
-        if p.get("x") is not None:
+        if p.get("move"):
+            an = p.get("an") or 2
+            x1, y1, x2, y2 = p["move"]
+            body = f"{{\\an{an}\\move({x1},{y1},{x2},{y2})}}" + body
+            mv = 0
+        elif p.get("x") is not None:
             an = p.get("an") or 2
             body = f"{{\\an{an}\\pos({p['x']},{p['y']})}}" + body
-        mv = 0 if p.get("x") is not None else p["margin_v"]
+            mv = 0
+        else:
+            mv = p["margin_v"]
         out.append(f"Dialogue: {layer_no},{ts(it['start'])},{ts(it['end'])},{first},,0,0,{mv},,{body}")
     _save(path, out)
 
@@ -1191,13 +1250,20 @@ def _rows(it, used):
     return rows
 
 
-def _positioned(it, rows, px, bottom, cx=None, an=2, layer_no=0, gaiji=None):
+def _positioned(it, rows, px, bottom, cx=None, an=2, layer_no=0, gaiji=None, move_delta=None):
     """逐块定位：底字和注音都用 \\an2 以同一个中心 x 定位，注音一定正好在底字上方；
     宽度只影响块与块之间的间距。没有注音的块用 \\an1 从左边定位。
     an 的列（1/4/7 左对齐、2/5/8 居中、3/6/9 右对齐）决定每行的起始横坐标。"""
     out = []
     t0, t1 = ts(it["start"]), ts(it["end"])
     y = bottom
+
+    def _loc(px0, py0):
+        rx, ry = round(px0), round(py0)
+        if move_delta is not None:
+            return f"\\move({rx},{ry},{round(px0 + move_delta[0])},{round(py0 + move_delta[1])})"
+        return f"\\pos({rx},{ry})"
+
     for r in reversed(rows):
         ly, st = r["ly"], r["st"]
         ax = px / 2 if cx is None else cx
@@ -1213,12 +1279,12 @@ def _positioned(it, rows, px, bottom, cx=None, an=2, layer_no=0, gaiji=None):
         for text, rt, bw, cw in r["chunks"]:
             body = esc(text, gaiji, st.font).replace(" ", "\\h")
             if rt:
-                cx_ = round(x + cw / 2)
-                out.append(f"Dialogue: {layer_no},{t0},{t1},{ly.style},ruby,0,0,0,,{{\\an2\\pos({cx_},{round(y)})}}{body}")
-                out.append(f"Dialogue: {layer_no},{t0},{t1},{ly.style},ruby,0,0,0,,{{\\an2\\pos({cx_},{round(ruby_y)})"
+                cx_ = x + cw / 2
+                out.append(f"Dialogue: {layer_no},{t0},{t1},{ly.style},ruby,0,0,0,,{{\\an2{_loc(cx_, y)}}}{body}")
+                out.append(f"Dialogue: {layer_no},{t0},{t1},{ly.style},ruby,0,0,0,,{{\\an2{_loc(cx_, ruby_y)}"
                            f"\\fs{r['rsize']:.0f}\\bord{bord:.1f}\\shad{st.shadow * ly.annotate.size:.1f}{col}}}{esc(rt, gaiji, st.font)}")
             elif text:
-                out.append(f"Dialogue: {layer_no},{t0},{t1},{ly.style},ruby,0,0,0,,{{\\an1\\pos({round(x + (cw - bw) / 2)},{round(y)})}}{body}")
+                out.append(f"Dialogue: {layer_no},{t0},{t1},{ly.style},ruby,0,0,0,,{{\\an1{_loc(x + (cw - bw) / 2, y)}}}{body}")
             x += cw
         y -= r["height"]
     return out

@@ -485,6 +485,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
             "vertical": eff_v, "align": eff_align, "text_align": eff_ta, "style_override": style_ov,
             "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
             "text": first_shown,  # 没折行的（竖排时按换行分列，同行空格留为列内间距）
+            **({"scroll": cue["scroll"]} if isinstance(cue.get("scroll"), dict) and not _pos(cue) else {}),
             "sources": cue.get("sources", []), "onscreen": cue.get("onscreen", False),
             "manual_time": cue_mt, "manual_start": cue_ms, "manual_end": cue_me,
         }]
@@ -565,6 +566,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
                 "vertical": eff_v, "align": eff_align, "text_align": eff_ta, "style_override": style_ov,
                 "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
                 **({"text": raw_vtext} if raw_vtext else {}),
+                **({"scroll": cue["scroll"]} if isinstance(cue.get("scroll"), dict) and not _pos(cue) else {}),
                 "sources": cue.get("sources", []), "onscreen": seg_on,
                 "manual_time": cue_mt, "manual_start": False, "manual_end": False,
             })

@@ -1770,7 +1770,9 @@ def create_app(token: str | None = None) -> FastAPI:
                 base.update(style=p.get("style") or it["layers"][0][0].style, type=it.get("type"),
                             x=p.get("x"), y=p.get("y"), vbox=p["vbox"], vchars=p["vchars"])
             else:
-                base.update(margin_v=p["margin_v"], type=it.get("type"), an=p.get("an"), x=p.get("x"), y=p.get("y"), rows=[
+                base.update(margin_v=p["margin_v"], type=it.get("type"), an=p.get("an"), x=p.get("x"), y=p.get("y"),
+                            **({"move": p["move"]} if p.get("move") else {}),
+                            rows=[
                     {"style": r["ly"].style, "role": r["ly"].role, "layer": r["layer_idx"],
                      "chunks": [[t, rt] for t, rt, _, _ in r["chunks"]],
                      "rsize": r["rsize"], "rcolor": r["ly"].annotate.color, "height": r["height"]} for r in p["rows"]])

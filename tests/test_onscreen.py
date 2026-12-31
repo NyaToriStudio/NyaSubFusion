@@ -2124,5 +2124,259 @@ def test_full_frame_kind_authority_unseen_boxed_frame_and_caption_not_junk(tmp_p
     assert "EXIT" not in kept_texts and "営業中" not in kept_texts
 
 
+def test_static_midpoint_dual_crop_vlm_box_split_and_moving_untouched(tmp_path, monkeypatch):
+    """议题 7 第 2 点 + 静态选帧/双时刻特写不变量（移动字幕严格保持单帧锁定不动）：
+    1) 静态叠化画面字（如 #40 o76『千年の美』[213.55, 215.35] 与前镜 o74 [211.05, 214.05] 交叠，原 snap_t=213.70）
+       自动避开叠化过渡带，改取干净稳定区间的中点（~214.80s）；
+    2) 移动字幕（moving=True，如片尾滚动职员表 snap_t=50.15s）严格锁定在原 snap_t=50.15s，且绝不触发双时刻特写；
+    3) 长停留静态字触发特写重核（如 #41 o78『旅』1.6s）时，传入同一位置前后两个时刻的特写（『特写（前段时刻）』『特写（后段时刻）』）；
+    4) 开启 refine_vlm_box=True 后：
+       - 本地粘连单框（如 o17 粘连『夜7:30』与『ぶらり』）直接按 VLM 拆成独立条目 o17 与 o17_2，各自拥有独立 VLM 框并经 4K 特写核正笔画（『ふらり』→『ぶらり』）；
+       - 1 对 1 静态字采用 VLM 位置框，若单框触发 _clipped 异常压扁则自动回退本地 DBNet 框。"""
+    import cv2
+    import numpy as np
+
+    import nyasub.llm.client as client
+    from nyasub.core.config import Config
+    from nyasub.llm import refine
+    from nyasub.sources import media, ocr
+
+    frame = tmp_path / "frame.jpg"
+    cv2.imwrite(str(frame), np.full((2160, 3840, 3), 110, np.uint8))
+    monkeypatch.setattr(media, "grab_frames", lambda video, times, out, **kw: {round(t, 3): frame for t in times})
+    monkeypatch.setattr(ocr, "track_region", lambda video, t, rect, aspect=16 / 9: (round(t - 1, 3), round(t + 1, 3)))
+    (tmp_path / "crops").mkdir()
+    video = tmp_path / "v.ts"
+    video.write_bytes(b"x")
+
+    # 0) 验证静态轨迹 Track.converged_snapshot：首帧截图卡在刚露头 0.15s 时，snap_t 自动推进到稳定帧段中点
+    tr_static = ocr.Track(1, 213.55, {"rect": (200, 10, 500, 680), "text": "千年美", "score": 0.98, "vertical": True})
+    tr_static.set_snapshot("crops/o76.jpg", 3, (200, 10, 500, 680), 213.70, "千年美", 0.98)
+    for k in range(1, 10):
+        tr_static.add(round(213.55 + k * 0.2, 2), {"rect": (200, 10, 500, 680), "text": "千年美", "score": 0.99, "vertical": True})
+    _, _, conv_t = tr_static.converged_snapshot("千年美", tr_static.median_rect("千年美"))
+    assert 214.3 <= conv_t <= 214.7
+
+    # 1) 验证 plan_moments：静态叠化避开交叠区取干净中点，而 moving=True 严格保留原 snap_t
+    o74 = {"id": "o74", "start": 211.048, "end": 214.048, "snap_t": 211.198,
+           "rect": [0.20, 0.05, 0.48, 0.92], "text": "夢", "vertical": True}
+    o76 = {"id": "o76", "start": 213.548, "end": 215.348, "snap_t": 213.698,
+           "rect": [0.182, 0.0, 0.4875, 0.9583], "text": "千年美", "vertical": True}
+    credit = {"id": "o_roll", "start": 50.0, "end": 56.0, "snap_t": 50.15, "moving": True,
+              "rect": [0.30, 0.40, 0.70, 0.55], "snap_rect": [0.30, 0.40, 0.70, 0.55], "text": "制作 NHK"}
+    moms = refine.plan_moments([o74, o76, credit])
+    t_o76 = next(t for t, evs in moms.items() if any(e["id"] == "o76" for e in evs))
+    t_roll = next(t for t, evs in moms.items() if any(e["id"] == "o_roll" for e in evs))
+    assert t_o76 > 214.4  # 完全避开 [213.548, 214.048] 叠化残影带
+    assert t_roll == 50.15  # 移动字幕一毫秒也不挪动
+
+    # 2) 验证双时刻静态特写 + 移动字幕单帧保护 + refine_vlm_box 拆分与 _clipped 回退
+    events = [
+        # 图 1 右下角 o17：DBNet 粘连框 [0.5445, 0.7417, 0.843, 0.8569]，本地只读出『夜7:30』
+        {"id": "o17", "start": 0.748, "end": 5.948, "snap_t": 0.898,
+         "rect": [0.5445, 0.7417, 0.843, 0.8569], "text": "夜7:30", "vertical": False, "lines": 1,
+         "score": 0.998, "zone": "bottom", "pieces": [[0.5445, 0.7417, 0.843, 0.8569, "夜7:30"]]},
+        # #41 o78：静态大字『旅』1.6s，整帧因枫叶误读『秋』，触发前后双时刻特写
+        {"id": "o78", "start": 216.948, "end": 218.548, "snap_t": 217.098,
+         "rect": [0.4109, 0.3993, 0.7539, 0.9111], "text": "旅", "vertical": False, "lines": 1,
+         "score": 1.0, "zone": "bottom", "pieces": [[0.4109, 0.3993, 0.7539, 0.9111, "旅"]]},
+        # o_flat：1 对 1 静态字，但 VLM 框故意压扁触发 _clipped -> 必须自动回退本地框
+        {"id": "o_flat", "start": 0.748, "end": 5.948, "snap_t": 0.898,
+         "rect": [0.3836, 0.9069, 0.6133, 0.9792], "text": "回せ回せ回せ", "vertical": False, "lines": 1,
+         "score": 0.99, "zone": "bottom", "pieces": [[0.3836, 0.9069, 0.6133, 0.9792, "回せ回せ回せ"]]},
+        # o_roll：移动字幕触发特写时仍只能发单张特写，绝不发双时刻特写
+        {"id": "o_roll", "start": 50.0, "end": 56.0, "snap_t": 50.15, "moving": True,
+         "rect": [0.30, 0.40, 0.70, 0.55], "snap_rect": [0.30, 0.40, 0.70, 0.55],
+         "text": "映像技術 西田", "vertical": False, "lines": 1, "score": 0.99, "zone": "middle",
+         "pieces": [[0.30, 0.40, 0.70, 0.55, "映像技術 西田"]]},
+    ]
+
+    recheck_labels = {}
+
+    class Fake:
+        def chat_json(self, system, user, images=None):
+            if system == refine.READ_SYSTEM:
+                s = str(images)
+                if "000050150" in s:
+                    return {"items": [{"text": "映像技術 西田彩華", "kind": "caption", "bbox": [300, 400, 700, 550]}]}
+                if "000217" in s:
+                    return {"items": [{"text": "秋", "kind": "caption", "bbox": [420, 410, 740, 900]}]}
+                return {"items": [
+                    {"text": "夜7:30", "kind": "caption", "bbox": [546, 782, 670, 835]},
+                    {"text": "ふらり", "kind": "caption", "bbox": [698, 735, 833, 849]},
+                    {"text": "回せ回せ回せ", "kind": "caption", "bbox": [389, 960, 610, 979]},  # 异常压扁框
+                ]}
+            labels = [im.get("label") for im in (images or ())]
+            if "ふらり" in user:
+                recheck_labels["burari"] = labels
+                return {"text": "ぶらり"}
+            if "秋" in user:
+                recheck_labels["tabi"] = labels
+                return {"text": "旅"}
+            recheck_labels["roll"] = labels
+            return {"text": "映像技術 西田彩華"}
+
+    monkeypatch.setattr(client, "LLM", lambda *a, **k: Fake())
+    cfg = Config()
+    cfg.ocr.refine_vlm_box = True
+    out = {e["id"]: e for e in refine.refine_ocr(events, cfg, str(tmp_path), None, video=str(video), size=(3840, 2160))}
+
+    # 1) o17 被拆成独立的 o17（左：夜7:30）与 o17_2（右：ぶらり），各自采用 VLM 独立框且经双时刻 4K 特写补正浊点
+    assert out["o17"]["text"] == "夜7:30" and out["o17"]["rect"] == [0.546, 0.782, 0.67, 0.835]
+    assert out["o17_2"]["text"] == "ぶらり" and out["o17_2"]["rect"] == [0.698, 0.735, 0.833, 0.849]
+    assert recheck_labels["burari"] == ["特写（前段时刻）", "特写（后段时刻）"]
+
+    # 2) #41 o78 静态字收到前后双时刻特写，抗枫叶干扰认回『旅』，且在 refine_vlm_box=True 下采用正常 VLM 框
+    assert out["o78"]["text"] == "旅" and out["o78"]["rect"] == [0.42, 0.41, 0.74, 0.9]
+    assert recheck_labels["tabi"] == ["特写（前段时刻）", "特写（后段时刻）"]
+
+    # 3) 异常压扁的 VLM 框自动回退本地 DBNet 框
+    assert out["o_flat"]["rect"] == [0.3836, 0.9069, 0.6133, 0.9792]
+
+    # 4) 移动字幕严格保持单张特写，绝不跨时刻截第 2 张
+    assert recheck_labels["roll"] == ["特写"]
+    assert out["o_roll"]["text"] == "映像技術 西田彩華"
+
+
+def test_scroll_refine_slit_filmstrip_fallback_and_ass_move_render(tmp_path, monkeypatch):
+    """滚动字幕三模式（single / filmstrip / slit）与 ASS \\move 同步滚动渲染全链路验证：
+    1) slit（全景长条拼接）：对匀速横滚视频自动测速、无插值拼全景长图，单次 VLM 请求消除碎片重复并由像素坐标精确反推入画/出画时间；
+       对非匀速/抖动镜头移动段自动回退常规单帧复核，绝不强拼；
+    2) filmstrip（连续抽帧序列）：按重叠步长抽连续原生帧拼图，单次 VLM 请求去重并过滤 scene 街招；
+    3) scroll_move 开关：关闭时输出常规固定 \\pos 定位，开启时输出同步方向与速度的 {\\an2\\move(x1,y1,x2,y2)}（含带注音图层），且向前端预览暴露 move 坐标。"""
+    import cv2
+    import numpy as np
+
+    import nyasub.llm.client as client
+    from nyasub.core.config import AnnotateCfg, Config, LayerCfg, LayoutCfg, ProfileCfg
+    from nyasub.llm import refine, refine_scroll
+    from nyasub.render import ass, layout
+
+    # 生成一段 6.0s、30fps、640x360 的真实匀速右→左底部横滚视频（速度 8px/帧 = 240px/s）
+    vid = tmp_path / "scroll.mp4"
+    vw, vh, fps = 640, 360, 30
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), fps, (vw, vh))
+    canvas_w = 2400
+    strip = np.full((80, canvas_w, 3), 18, dtype=np.uint8)
+    # 在长卷轴 x=700..920 与 x=1120..1380 处画两组高对比度白色横滚字块
+    cv2.putText(strip, "STAFF A", (700, 52), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (245, 245, 245), 3, cv2.LINE_AA)
+    cv2.putText(strip, "DIRECTOR B", (1120, 52), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (245, 245, 245), 3, cv2.LINE_AA)
+    for fi in range(180):
+        img = np.full((vh, vw, 3), 24, dtype=np.uint8)
+        x0 = fi * 8
+        img[270:350, :] = strip[:, x0:x0 + vw]
+        writer.write(img)
+    writer.release()
+    (tmp_path / "crops").mkdir()
+
+    frag_events = [
+        {"id": "o10", "start": 0.3, "end": 3.5, "snap_t": 1.2, "moving": True,
+         "rect": [0.65, 0.76, 0.99, 0.95], "snap_rect": [0.65, 0.76, 0.99, 0.95],
+         "text": "STAFF", "vertical": False, "lines": 1, "score": 0.92, "zone": "bottom"},
+        {"id": "o11", "start": 1.0, "end": 3.9, "snap_t": 2.0, "moving": True,
+         "rect": [0.30, 0.76, 0.70, 0.95], "snap_rect": [0.30, 0.76, 0.70, 0.95],
+         "text": "STAFF A", "vertical": False, "lines": 1, "score": 0.95, "zone": "bottom"},
+        {"id": "o12", "start": 2.0, "end": 5.2, "snap_t": 2.6, "moving": True,
+         "rect": [0.70, 0.76, 0.99, 0.95], "snap_rect": [0.70, 0.76, 0.99, 0.95],
+         "text": "DIRECT", "vertical": False, "lines": 1, "score": 0.89, "zone": "bottom"},
+        {"id": "o13", "start": 2.5, "end": 5.6, "snap_t": 3.6, "moving": True,
+         "rect": [0.25, 0.76, 0.75, 0.95], "snap_rect": [0.25, 0.76, 0.75, 0.95],
+         "text": "DIRECTOR B", "vertical": False, "lines": 1, "score": 0.96, "zone": "bottom"},
+    ]
+
+    asked_systems = []
+
+    class FakeScrollVLM:
+        def chat_json(self, system, user, images=None):
+            asked_systems.append(system)
+            if system == refine_scroll.SLIT_X_SYSTEM:
+                return {"items": [
+                    {"text": "撮影 吉野 耕作", "kind": "caption", "bbox": [180, 120, 360, 420]},
+                    {"text": "ディレクター 望月 澪 / 中澤 秀彰", "kind": "caption", "bbox": [480, 120, 760, 460]},
+                    {"text": "SHOP SIGN", "kind": "scene", "bbox": [820, 120, 920, 300]},
+                ]}
+            if system == refine_scroll.FILMSTRIP_X_SYSTEM:
+                return {"items": [
+                    {"text": "撮影 吉野 耕作", "kind": "caption", "first_frame": 1, "last_frame": 3},
+                    {"text": "ディレクター 望月 澪 / 中澤 秀彰", "kind": "caption", "first_frame": 2, "last_frame": 4},
+                    {"text": "SHOP SIGN", "kind": "scene", "first_frame": 1, "last_frame": 2},
+                ]}
+            return {"items": []}
+
+    monkeypatch.setattr(client, "LLM", lambda *a, **k: FakeScrollVLM())
+
+    # 1) slit 模式：4 条残缺重复碎片整理为 2 组完整滚动 caption，仅发 1 次请求，且附带 scroll 元数据
+    cfg_slit = Config()
+    cfg_slit.ocr.refine_scroll = "slit"
+    out_slit = refine.refine_ocr([dict(e) for e in frag_events], cfg_slit, str(tmp_path), None, video=str(vid), size=(vw, vh))
+    assert asked_systems == [refine_scroll.SLIT_X_SYSTEM]
+    assert [e["text"] for e in out_slit] == ["撮影 吉野 耕作", "ディレクター 望月 澪\n中澤 秀彰"]
+    assert all(e.get("moving") and e.get("scroll", {}).get("axis") == "x" and e["scroll"]["dir"] == -1 for e in out_slit)
+    assert out_slit[0]["start"] < out_slit[1]["start"]
+
+    # 2) filmstrip 模式：连续抽帧序列去重并过滤 scene
+    asked_systems.clear()
+    cfg_film = Config()
+    cfg_film.ocr.refine_scroll = "filmstrip"
+    out_film = refine.refine_ocr([dict(e) for e in frag_events], cfg_film, str(tmp_path), None, video=str(vid), size=(vw, vh))
+    assert refine_scroll.FILMSTRIP_X_SYSTEM in asked_systems
+    assert [e["text"] for e in out_film] == ["撮影 吉野 耕作", "ディレクター 望月 澪\n中澤 秀彰"]
+    assert all(e.get("scroll", {}).get("axis") == "x" for e in out_film)
+
+    # 3) 非匀速/无滚动纹理帧序列：estimate_velocity 不满足匀速条件，slit 自动跳过不强拼
+    blank_frames = np.full((30, 80, 640, 3), 30, dtype=np.uint8)
+    step_b, _, _, n_val_b = refine_scroll.estimate_velocity(blank_frames, "x")
+    assert n_val_b == 0 and step_b == 0.0
+
+    # 4) ASS 渲染对比：scroll_move=False 走常规固定 \pos；scroll_move=True 输出同步 \move(x1,y1,x2,y2)（含注音层）
+    cues = [{
+        "id": "q_cr1", "start": 3529.7, "end": 3534.9, "type": "info", "onscreen": True,
+        "rect": out_slit[0]["rect"], "scroll": out_slit[0]["scroll"], "sources": [out_slit[0]["id"]],
+        "orig": {"lang": "ja", "text": "撮影 吉野 耕作"},
+        "tr": {"zh-Hans": {"text": "摄影 吉野耕作"}},
+    }]
+    rcfg = Config()
+    prof_static = ProfileCfg(name="st", default_layout="translation", scroll_move=False)
+    items_st = layout.build(cues, prof_static, rcfg, "ja")
+    ass_st = tmp_path / "static.ass"
+    ass.write(str(ass_st), items_st, prof_static, rcfg.render.styles, 16 / 9, [])
+    txt_st = ass_st.read_text(encoding="utf-8-sig")
+    assert "\\move(" not in txt_st and "\\pos(" in txt_st
+
+    prof_move = ProfileCfg(name="mv", default_layout="translation", scroll_move=True)
+    items_mv = layout.build(cues, prof_move, rcfg, "ja")
+    _, _, _, placed_mv = ass.place(items_mv, prof_move, rcfg.render.styles, 16 / 9, [])
+    assert placed_mv[0].get("move") and placed_mv[0]["move"][0] > placed_mv[0]["move"][2]  # 右→左：x1 > x2
+    ass_mv = tmp_path / "move.ass"
+    ass.write(str(ass_mv), items_mv, prof_move, rcfg.render.styles, 16 / 9, [])
+    txt_mv = ass_mv.read_text(encoding="utf-8-sig")
+    assert "\\move(" in txt_mv and "摄影 吉野耕作" in txt_mv
+
+    # 竖向滚动（axis='y', 下→上 dir=-1）+ 注音图层同样支持 \move
+    cues_v = [{
+        "id": "q_cr2", "start": 10.0, "end": 16.0, "type": "info", "onscreen": True,
+        "rect": [0.35, 0.40, 0.65, 0.50],
+        "scroll": {"axis": "y", "dir": -1, "band": [0.35, 0.65], "h_norm": 0.10},
+        "sources": ["o_v1"],
+        "orig": {"lang": "ja", "text": "撮影"},
+        "tr": {"zh-Hans": {"text": "摄影"}},
+    }]
+    rcfg.render.layouts["ruby_info"] = LayoutCfg(
+        layers=[LayerCfg(role="original", style="info", annotate=AnnotateCfg(kind="furigana", scope="all"))],
+        placement="near",
+    )
+    prof_v = ProfileCfg(name="mv_v", default_layout="ruby_info", type_layouts={"info": "ruby_info"}, scroll_move=True)
+    toks = {"q_cr2": {"orig": [{"t": "撮影", "segs": [["撮", "さつ"], ["影", "えい"]], "pos": "名詞", "p": False, "num": False, "src": "dict", "guess": False}], "tr": {}}}
+    items_v = layout.build(cues_v, prof_v, rcfg, "ja", tokens=toks)
+    _, _, _, placed_v = ass.place(items_v, prof_v, rcfg.render.styles, 16 / 9, [])
+    assert placed_v[0]["move"][1] > placed_v[0]["move"][3]  # 下→上：y1 > y2
+    ass_v = tmp_path / "move_ruby.ass"
+    ass.write(str(ass_v), items_v, prof_v, rcfg.render.styles, 16 / 9, [])
+    txt_v = ass_v.read_text(encoding="utf-8-sig")
+    assert txt_v.count("\\move(") >= 4  # 底字与振假名逐块同步 \move
+
+
+
+
 
 
