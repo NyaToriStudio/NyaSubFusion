@@ -26,7 +26,10 @@ def respond(system, user):
         return {"items": [{"id": i, "tr": "EN:" + t} for i, t in _EXTRA.findall(user)]}
     if '"items": [{"ids"' in system:  # 翻译
         body = user.split("## 本段字幕")[-1] if "## 本段字幕" in user else user.split("## 这一组")[-1].split("## 后文")[0]
-        return {"items": [{"ids": [i], "tr": "译:" + t.replace(" / ", "\n")} for i, _, t in _ITEM.findall(body)]}
+        res = {"items": [{"ids": [i], "tr": "译:" + t.replace(" / ", "\n")} for i, _, t in _ITEM.findall(body)]}
+        if "深浦町" in body:
+            res["new_terms"] = [{"src": "深浦町", "tr": "深浦町", "type": "地名"}]
+        return res
     organize = "不翻译" in system
     cues, drop = [], []
     for i, label, text in _ITEM.findall(user):

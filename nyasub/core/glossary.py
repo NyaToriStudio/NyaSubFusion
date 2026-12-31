@@ -45,6 +45,12 @@ def merge_terms(known, new=()) -> list[dict]:
             by_key[k] = item
             out.append(item)
             continue
+        if not (prev.get("tr") or "").strip() and (t.get("tr") or "").strip():
+            prev["tr"] = t["tr"].strip()
+            if not prev.get("type") and t.get("type"):
+                prev["type"] = t["type"]
+            if not prev.get("note") and t.get("note"):
+                prev["note"] = t["note"]
         if not prev.get("reading") and t.get("reading"):
             prev["reading"] = t["reading"]
         if t.get("aliases"):
@@ -180,7 +186,8 @@ def save_episode_glossary(episode_path: Path, terms: list[dict], episode_stem: s
     saved = merge_terms(raw_saved)
     keep = [t for t in saved if not (t.get("from") == episode_stem and not t.get("edited"))]
     known = {term_key(t.get("src")) for t in keep}
-    incoming = [dict(t, **{"from": episode_stem}) for t in (terms or []) if term_key(t.get("src"))]
+    incoming = [dict(t, **{"from": episode_stem}) for t in (terms or [])
+                if term_key(t.get("src")) and (t.get("tr") or "").strip()]
     merged = merge_terms(keep, incoming)
     new_cnt = sum(1 for t in merged if term_key(t.get("src")) not in known)
     if merged == raw_saved and episode_path.exists():
@@ -195,7 +202,8 @@ def save_series_glossary(series_path: Path, terms: list[dict], episode_stem: str
     saved = merge_terms(raw_saved)
     keep = [t for t in saved if not (t.get("from") == episode_stem and not t.get("edited"))]
     known = {term_key(t.get("src")) for t in keep}
-    incoming = [dict(t, **{"from": episode_stem}) for t in (terms or []) if term_key(t.get("src"))]
+    incoming = [dict(t, **{"from": episode_stem}) for t in (terms or [])
+                if term_key(t.get("src")) and (t.get("tr") or "").strip()]
     merged = merge_terms(keep, incoming)
     new_cnt = sum(1 for t in merged if term_key(t.get("src")) not in known)
     if merged == raw_saved:

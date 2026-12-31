@@ -23,6 +23,14 @@ def is_asr_speech_primary(items) -> bool:
     return bool(items) and any(it.get("src") == "asr" for it in items) and not any(it.get("src") == "subs" for it in items)
 
 
+CONTENT_KIND_LABELS = {
+    "documentary": "纪录片",
+    "drama": "剧情片 / 电视剧",
+    "anime": "动画",
+    "variety": "综艺节目",
+}
+
+
 def _kind_hint(content_kind: str = "auto") -> str:
     if content_kind in ("anime", "drama"):
         return ("\n- 类型区分：角色内心独白、回忆自述标为 monologue（保留角色第一人称口吻）；"
@@ -30,6 +38,48 @@ def _kind_hint(content_kind: str = "auto") -> str:
     if content_kind == "documentary":
         return ("\n- 类型区分：节目画外解说标为 narration；受访者或人物自述标为 dialogue / monologue。")
     return ("\n- 类型区分：角色内心独白或第一人称回忆自述标为 monologue；客观画外解说标为 narration。")
+
+
+def source_glossary_system(src, context: str = "", synopsis: str = "",
+                           asr_only: bool = False, content_kind: str = "auto") -> str:
+    """整理阶段（纯源语言）前置扫描：提取源语言概要、体裁语体基调与源语言专名正字/读音（绝不提前猜目标语言译名）。"""
+    source_desc = (
+        f"给你一集节目里由语音识别得到的全部{src.name}文本（无内封字幕与画面字，专有名词可能有同音错字，请结合节目说明与上下文辨别）。"
+        if asr_only else
+        f"给你一集节目里出现的全部{src.name}文本（字幕 + 画面字 OCR + 未覆盖语音，可能有错字）。"
+    )
+    kind_label = CONTENT_KIND_LABELS.get(content_kind, "")
+    kind_req = (
+        f"已知用户指定节目大类为「{kind_label}」，请在此基础上用一两句话具体概括本集的实际内容体裁与语体构成"
+        if kind_label else
+        "根据文本自动识别并用一两句话概括本集的内容体裁与语体构成"
+    )
+    return f"""你是影视字幕的源语言术语整理助手，负责整理本集{src.name}原文脉络与专名正字。
+{_background(context, synopsis)}
+{source_desc}
+请只输出 JSON（不要翻译成其他语言）：
+{{"summary": "完全用{src.name} 3~6 句话客观概括本集内容（地点、人物、核心主题；所有专名与特色事物保留{src.name}原文正式写法）",
+ "style_profile": "{kind_req}（例如：人文历史纪实，旁白以正式考据语体介绍历史与传统工艺，穿插当地匠人与市民的日常口语方言访谈）",
+ "terms": [{{"src": "{src.name}正式写法（不带敬称）", "reading": "准确读音（知道就填）", "type": "地名/人名/团体/场所/物品/方言/其他"}}]}}
+要求：
+- 只收专有名词、地方特色名物、特定器物工艺名、反复出现的方言词，最多 150 条，按重要程度排序；不要输出任何目标语言译名字段。
+- 人名一个都不能漏：节目里出现的每一个人（包括假名名字、昵称）都收一条，src 写不带敬称的正式写法（背景资料或后文正式字幕有对应汉字时用正式汉字），reading 尽量填准确读音。
+- 具体场所（店、馆、学校、寺庙、建筑等）type 写“场所”。
+- OCR 或语音同音错字明显时，按{src.name}正确写法收录（供后续整理原文时统一写法及注音使用）。
+- 本集简介只是背景资料：summary 可以补充能从本集文本确认的地点、人物和主题，不要把没有文本依据的推测写进概要。
+- 如果提供了“已有术语表”，其中的条目不要重复输出，只补充新的。"""
+
+
+def scene_term_rules(src, tgt) -> str:
+    """翻译选词与动态专名归档通用规则（普通分段翻译与分组精翻共用）。"""
+    return f"""- 选词与语体（宏观基调参考 + 微观多模态场景决定）：
+  节目信息中的类型、概要与语体说明仅作宏观大前提参考（同一集内部不同段落、不同对话的语体也会变化）；具体译成什么词，必须结合当前这几句的**画面截图实物形态、听音语气、原句句式与表记（正式解说中的汉字固有专名 vs 日常闲聊中的口语/假名泛称）以及前后文意思**判断：
+  - 传统工艺、历史制度、固有文化名物在正式介绍或专指语境下，采用正式专名或权威学名（若{src.name}汉字专名本身符合{tgt.name}规范正字法、辞书有据且表意贴切，保留正式专名或按画面器物真实形制准确译写，严禁硬套指代变窄的现代日常词造成器物失真）；
+  - 日常生活对话中的普通器物泛称，按生活口语习惯与画面实物自然表达，不生搬古雅词；
+  - 自然动植物、食材物种用{tgt.name}规范通行名或学名，不要含糊译成上位词；当地特有方言叫法首次出现需要解释时可简短括注，之后不再重复。
+- 术语统一与动态存档（new_terms）：
+  术语表与人物表里已有的译名按表统一（不同的人绝不能混用名字）；
+  本批字幕中首次出现、术语表尚未收录、且后续需要跨段落保持统一的**真正专有名词或特定文化名物**（人名、地名、具体场所机构、特定工艺名物等），在输出 JSON 中顺手附上 `"new_terms": [{{"src": "原文正式写法，不带敬称", "tr": "你采用的译名", "type": "人名/地名/场所/物品/其他"}}]`（没有新专名则省略该字段），供后续段落参考沿用；普通日常多义词不要放入 new_terms 锁死全局。{_name_rule(tgt)}{_script_rule(src, tgt)}"""
 
 
 def glossary_system(src, tgt, context: str = "", synopsis: str = "", asr_only: bool = False) -> str:
@@ -45,16 +95,15 @@ def glossary_system(src, tgt, context: str = "", synopsis: str = "", asr_only: b
 {{"summary": "用中文 3~6 句话概括本集内容（地点、人物、主题）",
  "terms": [{{"src": "原文写法", "reading": "读音（知道就填）", "tr": "{tgt.name}译法", "type": "地名/人名/团体/场所/物品/方言/其他", "note": "可选"}}]}}
 要求：
-- 只收专有名词、有地方特色的事物、反复出现的方言词或口头禅，最多 150 条，按重要程度排序。
+- 只收专有名词、有地方特色的特定名物（不要把普通日常多义词锁进全局表），最多 150 条，按重要程度排序。
 - 人名一个都不能漏：节目里出现的每一个人（包括只用片假名 / 平假名写的名字、昵称、称呼里带的名字，比如“キミイさん”）都要收一条，
   src 写不带敬称的正式写法（若背景资料或已有术语表里有对应汉字，用正式汉字），reading 尽量填准确读音（尤其非常规读音的人名），type 写“人名”，note 写清楚是谁（谁的妻子、做什么的），不同的人绝不能混成一个；同一个人的不同写法只收一条。
 - 店、餐馆、酒吧、旅馆、学校、车站、公园、寺庙、建筑物等具体场所的名字，type 写“场所”（不要写“其他”）。
 - 人名、地名按{tgt.name}的惯用译法；没有惯用译法的给出合适的音译。{_name_rule(tgt)}
-- 定下的译名全集通用：tr 选最合适的一种，之后每一处都用它。
-- 动物、植物、食物、器物、工艺、病名这类事物，tr 用{tgt.name}里最常用、观众一看就懂的叫法；
-  有通用名就用通用名（比如鱼、虫、野菜的{tgt.name}常用名），常用名不明确时用学名 / 正式名，不要泛泛地译成上位词（“某某幼虫”“一种鱼”）。
-  当地特有的叫法、方言名：tr 写成“{tgt.name}常用名（当地叫法的音译或直译）”，note 里写清楚是什么。
-  拿不准具体物种时，按节目里的描述（样子、产地、季节）判断，并在 note 里写出依据。
+- 定下的专名译法全集通用：tr 选最合适的一种，之后专指同一事物时沿用。
+- 自然动植物、食材、病名用{tgt.name}规范通行名或学名，不要泛泛地译成上位词（“某某幼虫”“一种鱼”）；
+  传统工艺专名、历史文化名物与传统器物：若原汉字专名本身符合{tgt.name}规范正字法、辞书有据且表意准确，优先保留正式专名或按器物真实形制译写，严禁硬套指代变窄的现代日常口语词造成器物失真；
+  当地特有的方言叫法：tr 写成“{tgt.name}常用名（当地叫法的音译或直译）”，note 里写清楚是什么。
 - tr 就是字幕里直接要用的写法，要简短；不要在 tr 里写长篇解释。{_script_rule(src, tgt)}
 - {tgt.prompt_lexicon_rules()}
 - OCR 错字明显时按正确写法收录。
@@ -227,11 +276,17 @@ def item_line(it, asr_only: bool = False) -> str:
     return f"[{it['id']}] {fmt_time(it['start'])}-{fmt_time(it['end'])} {tag}：{text}{hint}"
 
 
-def glossary_text(terms) -> str:
+def glossary_text(terms, *, include_untranslated: bool = False) -> str:
     if not terms:
         return "（无）"
     lines = []
     for t in terms[:400]:
+        src_txt = (t.get("src") or "").strip()
+        if not src_txt:
+            continue
+        tr_txt = (t.get("tr") or "").strip()
+        if not tr_txt and not include_untranslated:
+            continue
         r = f"（{t['reading']}）" if t.get("reading") else ""
         # 人工写的备注（手动加的、导入的）以及结构化人物关系一起给；自动整理的备注不给
         note_parts = []
@@ -244,16 +299,19 @@ def glossary_text(terms) -> str:
             if aliases:
                 note_parts.append("别名：" + " / ".join(aliases))
         note = "；".join(note_parts)
-        lines.append(f"{t.get('src', '')}{r} → {t.get('tr', '')}" + (f"　备注：{note}" if note else ""))
-    return "\n".join(lines)
+        head = f"{src_txt}{r} → {tr_txt}" if tr_txt else f"{src_txt}{r}"
+        lines.append(head + (f"　备注：{note}" if note else ""))
+    return "\n".join(lines) if lines else "（无）"
 
 
 def glossary_input(items, known_terms) -> str:
     asr_only = is_asr_only(items)
     seen, lines, total = set(), [], 0
-    for it in items:
-        if not asr_only and it["src"] == "asr":
-            continue
+    # 优先收录可靠文字（字幕 + 画面字），预算有富余时再补入无字幕覆盖的语音段，避免纯语音段落里的专名漏收
+    ordered = items if asr_only else (
+        [it for it in items if it.get("src") != "asr"] + [it for it in items if it.get("src") == "asr"]
+    )
+    for it in ordered:
         t = it["text"].replace("\n", " ")
         if t in seen:
             continue
@@ -262,7 +320,8 @@ def glossary_input(items, known_terms) -> str:
         total += len(t)
         if total > 40000:
             break
-    head = f"## 已有术语表\n{glossary_text(known_terms)}\n\n## 本集文本\n" if known_terms else ""
+    known_txt = glossary_text(known_terms, include_untranslated=True) if known_terms else ""
+    head = f"## 已有术语表\n{known_txt}\n\n## 本集文本\n" if known_terms and known_txt != "（无）" else ""
     return head + "\n".join(lines)
 
 
@@ -416,9 +475,7 @@ def translate_system(src, tgt, context: str, tgt_opts: dict) -> str:
     return f"""你是资深{src.name}→{tgt.name}影视字幕译者。节目信息：{context or "（未提供）"}
 你会收到一段已经整理好的{src.name}字幕（按时间顺序，带类型），请逐条翻译成{tgt.name}。
 {translate_rules(tgt, tgt_opts)}
-- 人名、地名、专有名词、动植物和食物名称严格按术语表统一（同一个名字全集只用一种译法，不同的人不能混用名字）；
-  本段第一次出现、术语表里没有的人名 / 地名 / 专有名词，在 new_terms 里给出你采用的译名（{{"new_terms": [{{"src": "原文写法，不带敬称", "tr": "译名"}}]}}，和 items 写在同一个 JSON 里），后面各段会沿用；
-  术语表里没有的，用{tgt.name}观众最熟悉的常用叫法，常用叫法不明确时用学名 / 正式名，不要含糊地译成上位词。当地特有叫法第一次出现时可以在括号里简短注明，之后不再重复注释。"""
+{scene_term_rules(src, tgt)}"""
 
 
 def song_split_note(c, tgt_code: str = "") -> str:

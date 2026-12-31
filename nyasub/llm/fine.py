@@ -31,8 +31,8 @@ def cast_system(src, tgt):
 - 节目里有名字的人和动物都要收，宠物、家畜也算。同一个人 / 动物的所有叫法合成一条，每种叫法都写进 names：
   全名、只叫名字、昵称、呼唤时的音变（「ミルク」「ミル」「ミルー」「ミルや」「ミーちゃん」是同一只猫）、平假名 / 片假名不同的写法（照原文写，可带「ちゃん」）。
   names 只放名字本身，不要放「ばあちゃん」「お母さん」「妻」「先生」「店長」这类称呼。不同的人 / 动物绝不能合成一条。
-- tr：每种叫法各给译法，原文怎么叫就怎么译：全名译成全名，只叫名字的译成名字，
-  昵称和呼唤的音变译成和正名一样的名字，不要另起名字（观众要一眼看出是同一个：「ミーちゃん」「ミルー」都译成“牛奶”）。
+- tr：人物表的核心作用是锚定同一身份（防止把同一个角色的昵称、简称翻成毫无关联的另一个人），每种叫法的译法按原文语感与{tgt.name}自然度决定：
+  全名译成全名，单叫名字的译成名字；昵称、爱称和呼唤音变：若{tgt.name}有自然亲昵且观众能一眼看出与正名对应关系的叫法（如「健太」的「ケンちゃん」译为“小健 / 阿健”），保留昵称的亲昵色彩；仅当音变简称译出后完全看不出与正名的关联、也没有自然的昵称叫法时（如「ミルク→牛奶」的「ミーちゃん」若音译“小咪”会失去关联），才回退沿用正名（“牛奶”）。同一种原文叫法在全集保持一致。
   {_name_rule(tgt)}宠物名有意思的按意思译（「ミルク」→“牛奶”），没有意思的音译。
 - {tgt.prompt_lexicon_rules()}
 - “已有术语表”里有的名字，照术语表的译法。作品里的角色有通行译名的用通行译名。
@@ -127,21 +127,22 @@ def _fallback_groups(cues):
 
 # ---------- 3. 一组一组翻 ----------
 def tr_system(src, tgt, context, opts):
-    from .prompts import translate_rules
+    from .prompts import scene_term_rules, translate_rules
 
-    return f"""你是资深{src.name}译{tgt.name}纪录片字幕译者。节目信息：{context or "（未提供）"}
+    return f"""你是资深{src.name}译{tgt.name}影视字幕译者。节目信息：{context or "（未提供）"}
 每次给你一组连续的字幕（同一段对话或同一个话题），连同前后文和这几句出现时的画面截图，请把这一组的每一条翻译成{tgt.name}；前文、后文只帮助理解，不要翻译。
 {translate_rules(tgt, opts)}
 - 先把这一组当成一段完整的话读懂：谁在说、对谁说、省略的主语 / 宾语是谁（看画面和前后文）、语气（调侃、改口、反问、玩笑）、句和句怎么接（一个人连着说的几句要译得前后连贯）。
 - 只译原文有的意思：不要加原文没有的内容，也不要漏掉（程度、时间、转折、语气词表达的意思）。原文省略的主语看不出是谁时，译文也不要硬补人称。
-- 人名、地名、专有名词、动植物和食物名称按术语表统一；“本集人物”里同一行的叫法指同一个人 / 动物，原文用哪种叫法就用那种叫法后面的译名。"""
+{scene_term_rules(src, tgt)}
+- “本集人物”里同一行的叫法指同一个人 / 动物，原文用哪种叫法就用那种叫法后面的译名。"""
 
 
 def _glossary_for(text, terms, cast):
-    """只给这一组（含前后文）里出现了的术语和人物。"""
+    """只给这一组（含前后文）里出现了、且已有目标语言译法的术语和人物。"""
     norm_text = ws_norm(text)
     has = lambda src: bool(src) and bool(k := ws_norm(src)) and k in norm_text
-    tl = [f"{t.get('src')} → {t.get('tr')}" for t in terms if has(t.get("src"))]
+    tl = [f"{t.get('src')} → {t.get('tr')}" for t in terms if (t.get("tr") or "").strip() and has(t.get("src"))]
     rows = []
     for ch in cast:
         if any(has(n["src"]) for n in ch["names"]):
@@ -188,7 +189,7 @@ def run(deep, plain, cues, cfg, src, tgt, tgt_code, glossary, known_terms, frame
     deep：翻每一组用（带思考程度）；plain：人物表、分组用。人物表的叫法并进 glossary["terms"]（作品术语表优先），
     人物表存进 glossary["cast"]。frames：{来源条目 id: 截图路径}。"""
     from . import prompts
-    from .translate import Asker, apply_translation, fix_terms, merge_terms
+    from .translate import Asker, apply_translation, fix_terms, learn_terms, merge_terms
 
     if not cues:
         return []
@@ -240,12 +241,16 @@ def run(deep, plain, cues, cfg, src, tgt, tgt_code, glossary, known_terms, frame
         prompt = group_prompt(cues, a, b, topic, tgt_code, glossary.get("summary"), terms, cast, done)
         pics = [c for c in grp if c.get("type") in ("dialogue", "monologue", "narration")]
         try:
-            out, missing = apply_translation(grp, ask(system, prompt, pics, limit=12), tgt_code)
+            raw_res = ask(system, prompt, pics, limit=12)
+            out, missing = apply_translation(grp, raw_res, tgt_code)
             if missing:
                 retry = prompt + f"\n\n上次输出漏掉了这些 id：{', '.join(c['id'] for c in missing)}。请重新完整输出这一组。"
-                out2, missing2 = apply_translation(grp, ask(system, retry, pics, limit=12), tgt_code)
+                raw_res2 = ask(system, retry, pics, limit=12)
+                out2, missing2 = apply_translation(grp, raw_res2, tgt_code)
                 if len(missing2) < len(missing):
-                    out, missing = out2, missing2
+                    raw_res, out, missing = raw_res2, out2, missing2
+            learn_terms(glossary, raw_res, tgt_pack=tgt)
+            terms = glossary.get("terms") or []
         except Cancelled:
             raise
         except Exception as e:

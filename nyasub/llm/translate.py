@@ -495,18 +495,33 @@ def organize_api(items, cfg, cache_dir, src_code, known_terms, *, video=None, gr
     merge_asr_speech = prompts.is_asr_speech_primary(items)
     content_kind = getattr(cfg.project, "content_kind", "auto") or "auto"
 
-    log("生成术语表 / 本集概要")
+    log("生成源语言概要 / 专名正字与读音")
     gl = llm.chat_json(
-        prompts.glossary_system(src, tgt, cfg.project.context, cfg.project.synopsis, asr_only=asr_only),
+        prompts.source_glossary_system(src, cfg.project.context, cfg.project.synopsis,
+                                       asr_only=asr_only, content_kind=content_kind),
         prompts.glossary_input(items, known_terms),
     )
-    terms = merge_terms(known_terms, gl.get("terms"))
+    src_only_terms = []
+    for t in gl.get("terms") or []:
+        if not isinstance(t, dict) or not (t.get("src") or "").strip():
+            continue
+        entry = {"src": src.normalize_orthography(t["src"].strip())}
+        if (t.get("reading") or "").strip():
+            entry["reading"] = t["reading"].strip()
+        if (t.get("type") or "").strip():
+            entry["type"] = t["type"].strip()
+        src_only_terms.append(entry)
+    terms = merge_terms(known_terms, src_only_terms)
     normalize_terms_orthography(terms, tgt)
-    fix_terms(llm, terms, src, tgt, cfg.project.context)
-    normalize_terms_orthography(terms, tgt)
-    summary_txt = tgt.normalize_orthography(gl.get("summary", "")) if tgt.code.startswith("zh") else gl.get("summary", "")
-    glossary = {"summary": summary_txt, "terms": terms, "new": len(terms) - len(known_terms or [])}
-    gl_text = prompts.glossary_text(terms)
+    summary_txt = src.normalize_orthography((gl.get("summary") or "").strip())
+    style_profile = (gl.get("style_profile") or "").strip()
+    glossary = {
+        "summary": summary_txt,
+        **({"style_profile": style_profile} if style_profile else {}),
+        "terms": terms,
+        "new": 0,
+    }
+    gl_text = prompts.glossary_text(terms, include_untranslated=True)
 
     skip_sound = bool(cfg.subs.skip_sound_annotations)
     system = prompts.organize_system(src, cfg.project.context, cfg.project.synopsis,
@@ -668,22 +683,68 @@ class Asker:
 
 
 def learn_terms(glossary, res, tgt_pack=None):
-    """这一段新定下的译名（术语表里没有的人名等）记下来，后面各段沿用，前后统一。"""
-    learned = [dict(t, type=t.get("type") or "人名", note=t.get("note") or "翻译时补充")
-               for t in (res or {}).get("new_terms") or [] if isinstance(t, dict) and t.get("src") and t.get("tr")]
+    """这一段/这一组新定下的专名译法（术语表里尚未有译名的专有名词/特定名物）记下来，后面各段沿用，并自动继承源语言阶段提取的读音。"""
+    raw_new = (res or {}).get("new_terms") or []
+    learned = []
+    for t in raw_new:
+        if not isinstance(t, dict):
+            continue
+        s = (t.get("src") or "").strip()
+        tr = (t.get("tr") or "").strip()
+        if not s or not tr:
+            continue
+        learned.append({
+            "src": s,
+            "tr": tr,
+            "type": (t.get("type") or "").strip() or "其他",
+            "note": (t.get("note") or "").strip() or "翻译时补充",
+        })
     if learned:
         if tgt_pack is not None:
             normalize_terms_orthography(learned, tgt_pack)
         glossary["terms"] = merge_terms(glossary["terms"], learned)
 
 
-def _translation_context(project_context: str, summary: str) -> str:
-    """合并用户写的节目说明（风格、称呼约定等）与本集概要，避免生成概要后把用户节目说明覆盖丢掉。"""
+def _translation_context(project_context: str, summary: str, style_profile: str = "", content_kind: str = "auto") -> str:
+    """合并用户写的节目说明（风格、称呼约定等）、体裁语体基调与本集概要，作为宏观大前提参考。"""
+    parts = []
     base = (project_context or "").strip()
+    if base:
+        parts.append(base)
+    kind_lbl = prompts.CONTENT_KIND_LABELS.get(content_kind, "")
+    sp = (style_profile or "").strip()
+    macro = "；".join(x for x in (f"节目大类：{kind_lbl}" if kind_lbl else "", sp) if x)
+    if macro and macro not in base:
+        parts.append(f"体裁与语体基调（仅作宏观大前提参考，具体用词依当段场景、画面实物、语气和句式判断）：{macro}")
     ep = (summary or "").strip()
-    if base and ep and ep not in base:
-        return f"{base}\n\n本集概要：{ep}"
-    return base or ep
+    if ep and ep not in base:
+        parts.append(f"本集概要：{ep}" if parts else ep)
+    return "\n\n".join(parts)
+
+
+def _localize_summary(llm, glossary, src, tgt):
+    """整集翻译与专名全部定稿后，按最终确认的术语表将源语言概要译为目标语言，供界面“术语表”页展示且与全集译名 100% 一致。"""
+    raw_sum = (glossary.get("summary") or "").strip()
+    if not raw_sum or src.code == tgt.code or not tgt.leftover(raw_sum):
+        return
+    gl_text = prompts.glossary_text(glossary.get("terms") or [])
+    system = (
+        f"你是{src.name}→{tgt.name}影视字幕编辑。请将下面的本集概要准确译为简洁通顺的{tgt.name}（3~6 句话），"
+        "文中涉及的人名、地名、专有名词与特色名物严格采用给定术语表中的指定译名。\n"
+        f"{tgt.prompt_lexicon_rules()}\n"
+        '只输出 JSON：{"summary": "译好的本集概要"}'
+    )
+    user = (f"## 已定稿术语表\n{gl_text}\n\n" if gl_text != "（无）" else "") + f"## 源语言概要\n{raw_sum}"
+    try:
+        res = llm.chat_json(system, user)
+        tr_sum = (res.get("summary") or "").strip()
+        if tr_sum:
+            glossary["summary_source"] = raw_sum
+            glossary["summary"] = tgt.normalize_orthography(tr_sum) if tgt.code.startswith("zh") else tr_sum
+    except Cancelled:
+        raise
+    except Exception as e:
+        log(f"  本集概要转写目标语言跳过，保留源语言概要：{e}")
 
 
 def translate_chunks(llm, cues, glossary, cfg, src, tgt, tgt_code, frames=None):
@@ -728,8 +789,14 @@ def translate_api(cues, glossary, items, cfg, cache_dir, src_code, known_terms, 
     tgt_code = targets[0]
     tgt = lang.get(tgt_code)
     n_before = len(cues)
+    content_kind = getattr(cfg.project, "content_kind", "auto") or "auto"
     translation_cfg = cfg.model_copy(deep=True)
-    translation_cfg.project.context = _translation_context(cfg.project.context, glossary.get("summary", ""))
+    translation_cfg.project.context = _translation_context(
+        cfg.project.context,
+        glossary.get("summary", ""),
+        style_profile=glossary.get("style_profile", ""),
+        content_kind=content_kind,
+    )
     normalize_terms_orthography(glossary["terms"], tgt)
     fix_terms(llm, glossary["terms"], src, tgt, translation_cfg.project.context)  # 整理时定的译法夹着原文的（旧工程的整理结果）先改好再翻
     normalize_terms_orthography(glossary["terms"], tgt)
@@ -746,11 +813,13 @@ def translate_api(cues, glossary, items, cfg, cache_dir, src_code, known_terms, 
     if len(cues) < n_before:
         log(f"翻译时合并了 {n_before - len(cues)} 处（一句话被拆在几屏里、按原来的分法拆开译不通顺）")
     cues = finalize(cues)
-    glossary["new"] = len(glossary["terms"]) - len(known_terms or [])
     terms = glossary["terms"]
     normalize_terms_orthography(terms, tgt)
     fix_terms(llm, terms, src, tgt, translation_cfg.project.context)  # 人物表、翻译时新收的
     normalize_terms_orthography(terms, tgt)
+    known_tr_cnt = sum(1 for t in (known_terms or []) if (t.get("tr") or "").strip())
+    cur_tr_cnt = sum(1 for t in terms if (t.get("tr") or "").strip())
+    glossary["new"] = max(0, cur_tr_cnt - known_tr_cnt)
     gl_text = prompts.glossary_text(terms)
     translate_missing(llm, cues, src, tgt_code, gl_text, translation_cfg)
     by_id = {it["id"]: it for it in items}
@@ -765,6 +834,7 @@ def translate_api(cues, glossary, items, cfg, cache_dir, src_code, known_terms, 
         tr_obj = (c.get("tr") or {}).get(tgt_code)
         if tr_obj and tr_obj.get("text"):
             tr_obj["text"] = tgt.normalize_orthography(tr_obj["text"])
+    _localize_summary(llm, glossary, src, tgt)
 
     for extra in targets[1:]:
         translate_extra(llm, cues, src, extra, tgt_code, gl_text, translation_cfg)

@@ -70,14 +70,16 @@ DEFS = {
     # 整理：几路来源合并成一条条字幕（多来源合并、纠错字、分类、丢杂字），只出原文（以前是“翻译”的一部分，翻译 v5 时拆出来）
     # v2：不再顺带翻译（要看译文才能定的合并、分屏放到翻译那一步）；v3：同样的话前后说了两遍（时间错开）各成一条
     "organize": StageDef(["fuse"], ["project.targets", "project.context", "project.synopsis", "llm.model", "llm.temperature",
-                                    "llm.chunk_seconds", "llm.chunk_max_items"], version=9),
+                                    "llm.chunk_seconds", "llm.chunk_max_items"], version=10),
+    # v10：整理前置扫描改为纯源语言提取（源语言概要、体裁与语体基调、专名正字与读音，不出目标语言译名 tr），物理隔绝未看画面盲定译名及概要污染；
     # v9：附带参考画面拼图时信任模型对同一视觉信息单元与独立对象标签的合并/分拆裁决，不再用盲几何规则 split_labels 事后强拆（无画面时保留兜底）；
     # v8：画面字去除易误导的「像台词 / 像说明」规则猜测标签，仅提供客观几何位置与字号尺度；
     # v7：整理阶段显示多轨说话人与原声语序参考，并在启用参考画面时附 3×3 缩略画面拼图辅助判断场景与类型；
     # v6：纯语音为主（无官方自带字幕 subs）时允许整理阶段按影视字幕阅读节奏对同一人连贯碎段做保守语义合屏；
     # v5：非纯 ASR 模式下也明确允许保留有意义的独白或背景歌词（标为 song）；v4：大模型整行漏抄了的字幕补回原文（「水鳥が快適に生息できる環境が／守られていると」只抄了第一行）
     "translate": StageDef(["organize"], ["project.targets", "project.context", "project.synopsis", "llm.model", "llm.temperature",
-                                         "llm.chunk_seconds", "llm.chunk_max_items", "render.lang_options"], version=10),
+                                         "llm.chunk_seconds", "llm.chunk_max_items", "render.lang_options"], version=11),
+    # v11：精翻（fine.py）与分段翻统一支持多模态场景定词 + new_terms 动态入表（自动融合 organize 提取的读音），放宽昵称强行同正名教条，整集定稿后按最终术语转写展示用概要；
     # v10：译文记忆 / 重复句一致性检查不再跳过短句（「ほ〜い」），译文记忆带前后句；术语核对按最长匹配、模型可拒绝、改完复查；
     #      后处理确认时带前后文、听原声标注和画面，自动改动记进 auto_edits（审校页可恢复 / 保留 / 采用）
     # v9：连接成分按目标语言的意群跨相邻屏安排，主要信息仍与原屏对应

@@ -225,3 +225,109 @@ def test_glossary_and_term_misses_ignore_cjk_whitespace_differences():
         (0, [("もういちど　日本を見つける", "再次发现日本")]),
         (1, [("私を見つける", "发现自己")]),
     ]
+
+
+def test_source_only_organize_glossary_fuses_with_dynamic_fine_new_terms_and_localizes_summary(tmp_path):
+    """议题 1 回归：organize 仅提取源语言正字与读音（不出 tr），精翻按组动态学习 new_terms 融合读音并供后组沿用，定稿后再转写展示概要。"""
+    from nyasub import lang
+    from nyasub.core import config as config_mod
+    from nyasub.core import glossary as gl_mod
+    from nyasub.llm import prompts
+    from nyasub.llm import translate as tr_mod
+
+    ja = lang.get("ja")
+    zh = lang.get("zh-Hans")
+    cast_sys = fine.cast_system(ja, zh)
+    assert "不要另起名字" not in cast_sys
+    assert "小健 / 阿健" in cast_sys
+
+    # 1. organize 预扫仅保留源语言 src + reading，即使返回了 tr 也不在整理阶段锁定
+    cfg = config_mod.Config()
+    cfg.project.source = "ja"
+    cfg.project.targets = ["zh-Hans"]
+    cfg.project.content_kind = "documentary"
+
+    class FakeOrgLLM:
+        def __init__(self):
+            self.prompts = []
+
+        def chat_json(self, system, user, images=None):
+            self.prompts.append((system, user))
+            if "源语言术语整理助手" in system:
+                return {
+                    "summary": "本回は仙台箪笥とイグネの歴史を紹介する。",
+                    "style_profile": "人文历史纪实，正式考据解说结合当地匠人方言访谈",
+                    "terms": [
+                        {"src": "仙台箪笥", "reading": "せんだいだんす", "tr": "仙台衣柜", "type": "物品"},
+                        {"src": "イグネ", "reading": "いぐね", "type": "物品"},
+                    ],
+                }
+            return {"cues": [{"src": ["c1"], "type": "narration", "orig": "仙台箪笥です。"}], "drop": []}
+
+    fake_org = FakeOrgLLM()
+    items = [{"id": "c1", "src": "subs", "start": 1.0, "end": 3.0, "text": "仙台箪笥です。"}]
+    orig_llm = client.LLM
+    try:
+        client.LLM = lambda *a, **kw: fake_org
+        org_cues, org_gl = tr_mod.organize_api(items, cfg, tmp_path / "cache", "ja", [])
+    finally:
+        client.LLM = orig_llm
+
+    assert len(org_cues) == 1
+    assert org_gl["summary"] == "本回は仙台箪笥とイグネの歴史を紹介する。"
+    assert "人文历史纪实" in org_gl["style_profile"]
+    # 整理阶段产出的自动条目不带 tr，但保留 reading，且传给 organize 段的术语文本包含源语言词条与读音
+    t_tansu = next(t for t in org_gl["terms"] if t["src"] == "仙台箪笥")
+    assert "tr" not in t_tansu and t_tansu["reading"] == "せんだいだんす"
+    assert "仙台箪笥（せんだいだんす）" in fake_org.prompts[1][1]
+    # 翻译提示词默认不渲染无 tr 的源语言词条
+    assert prompts.glossary_text(org_gl["terms"]) == "（无）"
+
+    # 2. 精翻第 1 组动态输出 new_terms 后，自动融合 reading，并在第 2 组提示词里立即生效
+    cues = [
+        {"id": "q1", "start": 10.0, "end": 13.0, "type": "narration", "sources": ["c1"], "flags": [],
+         "orig": {"lang": "ja", "text": "１００年使える仙台箪笥です。"}, "tr": {}},
+        {"id": "q2", "start": 40.0, "end": 43.0, "type": "narration", "sources": ["c2"], "flags": [],
+         "orig": {"lang": "ja", "text": "仙台箪笥の金具を作っています。"}, "tr": {}},
+    ]
+    group_users = []
+
+    class FakeTrLLM:
+        effort = "high"
+
+        def chat_json(self, system, user, images=None):
+            if "整理出登场的人和动物" in system:
+                return {"characters": []}
+            if "分组，翻译时一组一起翻" in system:
+                return {"groups": [{"from": "q1", "to": "q1", "topic": "开场介绍"},
+                                   {"from": "q2", "to": "q2", "topic": "匠人制作"}]}
+            if "每次给你一组连续的字幕" in system:
+                group_users.append(user)
+                if "[q1]" in user:
+                    return {
+                        "items": [{"ids": ["q1"], "tr": "这是能用百年的仙台箪笥"}],
+                        "new_terms": [{"src": "仙台箪笥", "tr": "仙台箪笥", "type": "物品"}],
+                    }
+                return {"items": [{"ids": ["q2"], "tr": "正在制作仙台箪笥的金属件"}]}
+            if "本集概要准确译为" in system:
+                assert "仙台箪笥（せんだいだんす） → 仙台箪笥" in user
+                return {"summary": "本集介绍仙台箪笥与防风林的历史。"}
+            return {}
+
+    fake_tr = FakeTrLLM()
+    done = fine.run(fake_tr, fake_tr, cues, cfg, ja, zh, "zh-Hans", org_gl, [])
+    assert len(done) == 2
+    assert "仙台箪笥 →" not in group_users[0]          # 第 1 组首次遇到前无预设盲猜译名
+    assert "仙台箪笥 → 仙台箪笥" in group_users[1]      # 第 2 组立即沿用第 1 组定下的译名
+    fused_term = next(t for t in org_gl["terms"] if t["src"] == "仙台箪笥")
+    assert fused_term["tr"] == "仙台箪笥" and fused_term["reading"] == "せんだいだんす"
+
+    # 3. 定稿后将源语言概要按最终术语表转写为中文，且落盘术语表过滤未翻译的纯读音条目
+    tr_mod._localize_summary(fake_tr, org_gl, ja, zh)
+    assert org_gl["summary"] == "本集介绍仙台箪笥与防风林的历史。"
+    assert org_gl["summary_source"] == "本回は仙台箪笥とイグネの歴史を紹介する。"
+    ep_gl_path = tmp_path / "glossary.json"
+    gl_mod.save_episode_glossary(ep_gl_path, org_gl["terms"], "ep1")
+    saved_terms = gl_mod.load_episode_terms(ep_gl_path)
+    assert [t["src"] for t in saved_terms] == ["仙台箪笥"]
+
