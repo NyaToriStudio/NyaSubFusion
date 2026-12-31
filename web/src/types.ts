@@ -80,9 +80,9 @@ export interface SongRef {
   orig_before?: string;  // 旧版记录：被歌词库替换前的原文（新版统一记在 auto_edits）
 }
 
-/** 机器改动记录：歌词库替换、重复句一致性检查、术语核对、清残留假名…… */
+/** 机器改动记录：歌词库替换、重复句一致性检查、术语核对、清残留假名、画面字识别待确认…… */
 export interface AutoEdit {
-  kind: "song" | "unify" | "terms" | "leftover" | string;
+  kind: "song" | "unify" | "terms" | "leftover" | "ocr" | string;
   field: string;           // "orig" 或 "tr.<语言>"
   before: string;          // 改之前的文字
   after?: string;          // 改成 / 建议改成的文字

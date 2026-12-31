@@ -8,8 +8,8 @@
 界面上统一显示：仍是 open 且没有被处理掉（已改的还没恢复、建议的还没采用）时提示。
 """
 
-FLAG = {"song": "song_sub_diff", "unify": "unified", "terms": "term_fixed", "leftover": "leftover_fixed"}
-SUGGEST_FLAG = {"terms": "term_check", "unify": "unify_check"}
+FLAG = {"song": "song_sub_diff", "unify": "unified", "terms": "term_fixed", "leftover": "leftover_fixed", "ocr": "ocr_fixed"}
+SUGGEST_FLAG = {"terms": "term_check", "unify": "unify_check", "ocr": "ocr_check"}
 
 
 def get_text(cue, field):

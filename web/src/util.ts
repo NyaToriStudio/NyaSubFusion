@@ -21,6 +21,7 @@ export const FLAG_LBL: Record<string, string> = {
   asr_only: "仅语音", ocr_low_conf: "OCR 低置信", conflict: "来源冲突", reading_guess: "读音待确认",
   cps_high: "语速过快", llm_fallback: "大模型漏译", unified: "已统一译法", song_sub_diff: "歌词与原字幕不同",
   unify_check: "译法待确认", term_fixed: "已按术语改", term_check: "术语待确认", leftover_fixed: "已改残留假名",
+  ocr_check: "画面字待确认", ocr_fixed: "画面字已校",
 };
 export const SRC_LBL: Record<string, string> = { c: "字幕", o: "画面字", a: "语音" };
 export const STAGE_LBL: Record<string, string> = {
@@ -100,6 +101,7 @@ export const AUTO_KIND: Record<string, { title: string; tag: string; flag: strin
   unify: { title: "重复句一致性检查", tag: "⇄ 统一", flag: "unified", suggestFlag: "unify_check" },
   terms: { title: "术语核对", tag: "术语", flag: "term_fixed", suggestFlag: "term_check" },
   leftover: { title: "清残留假名 / 英文", tag: "残留", flag: "leftover_fixed" },
+  ocr: { title: "画面字识别待确认", tag: "画面字", flag: "ocr_fixed", suggestFlag: "ocr_check" },
 };
 
 function fieldText(c: Cue, field: string): string {
@@ -119,7 +121,9 @@ export function openAutoEdits(c: Cue): AutoEdit[] {
   return list.filter((e) => {
     if (e.state !== "open") return false;
     const cur = fieldText(c, e.field);
-    return e.applied ? !(e.before && cur === e.before) : !(e.after && cur === e.after);
+    if (e.applied) return !(e.before && cur === e.before);
+    if (e.after) return cur !== e.after;
+    return !(e.kind === "ocr" && e.before && cur !== e.before);
   });
 }
 
@@ -143,6 +147,10 @@ export function shownFlags(c: Cue, open: AutoEdit[] = openAutoEdits(c)): string[
 /** 一条机器改动的简短说明（悬停提示用） */
 export function autoEditTip(e: AutoEdit): string {
   const k = AUTO_KIND[e.kind];
+  if (e.kind === "ocr") {
+    return [k?.title ?? "画面字识别待确认", e.reason, !e.applied && e.after ? `另一读法：${e.after}` : ""]
+      .filter(Boolean).join("\n");
+  }
   const suffix = e.applied ? "（已自动修改）" : e.after ? "（建议，未修改）" : "（已复核，保持不变）";
   const head = `${k?.title ?? e.kind}${suffix}`;
   return [head, e.reason, e.applied && e.before ? `原：${e.before}` : "", !e.applied && e.after ? `建议：${e.after}` : ""]

@@ -93,10 +93,12 @@ READ_SYSTEM = f"""你是影视节目的画面文字校对员。给你视频里�
 - 画面不同位置各自独立的文字（例如两个人分处不同位置的对话台词、上方/旁边的人名条与下方的说话字幕、画面多处不同的说明标签或招牌）必须各自单独输出一条 item，绝不能合并成一条；
 - 只有确实属于同一个标题、同一句字幕或同一组排版块内部的多行/多列文字，才合在一条 item 里。
 对每一块：
-1. text：严格逐字忠实转写画面实际印出的每一个字（这是逐字 OCR，绝非语句润色）：
+1. text：严格逐字忠实转写画面实际印出的每一个字（这是逐字 OCR，绝非语句润色或看图说话）：
+   - 只看文字笔画本身（严禁看背景景物猜字）：必须逐一依据字形的偏旁、部首与交叉笔画转写，严禁根据背景画面里的景物或氛围（如枫叶、樱花、雪景、器物、建筑）联想或替换成应景字；
+   - 排除非文字几何纹理：屋顶瓦片、窗格、格栅、栏杆、竹帘、树枝等规律排列的明暗几何纹路不是文字，切勿当作文字笔画转写；
    - 方言、口语省略助词（如省略了「と」「は」「を」等）、特殊词尾、异体字、浊点/半浊点甚至原画面错别字，都必须按画面真实笔画一字不差原样照抄，严禁按标准语语法习惯自行补字或改字；
    - 同一块内的多行或多列文字（含上下、左右错位排版的艺术字标题）：按该语言与当前版面自然的阅读顺序，先把当前行/当前列从头到尾完整读完，再接下一行/下一列，行/列之间用 " / " 分隔；不要因相邻行/列位置错开就中途跨列跳读，也不要漏掉行尾/列尾或夹在两列之间的连接小字；
-   - 读不出来的块不要输出；汉字旁标读音的小字（振假名）不要转写，也不单独算一块。
+   - 笔画被遮挡、半透明或模糊读不准的块不要输出，绝不强行猜测；汉字旁标读音的小字（振假名）不要转写，也不单独算一块。
 2. kind：这块字是哪一类——
 {_KINDS}
 3. bbox：这块字在画面上的范围 [x0, y0, x1, y1]，按画面宽高归一到 0~1000（左上角是 0,0，右下角是 1000,1000），把每个字的笔画完整包进去。
@@ -104,11 +106,12 @@ READ_SYSTEM = f"""你是影视节目的画面文字校对员。给你视频里�
 
 RECHECK_SYSTEM = """你是影视节目的画面文字校对员。给你视频画面里一处文字的高清特写（四周多截了一圈背景；若该字在画面上静止停留较久，会同时给你同一位置前段、后段两个时刻的特写）。
 这处文字在整帧画面上的类型已经确定，你只需核对高清笔画，严格逐字忠实转写特写中间那一块文字（一行或几行字幕、一列或几列竖排字、一个标题、招牌上的一组字），每一个字都要照画面真实笔画转写；边上露出来的别处无关文字不要写。
+- 只看真实笔画结构（严禁看背景景物猜字）：必须逐一核对字形的偏旁、部首与交叉笔画，严禁根据背景里的景物（如红叶、樱花、雪景、器物、建筑）联想猜字；屋顶瓦片、格栅、栏杆、树枝等重复几何纹理不是文字；
 - 逐字忠实印字（严禁语法脑补）：方言、口语省略助词（如不带「と」「は」「を」）、特殊词尾、异体字、浊点都必须 100% 照图上真实笔画原样转写，严禁按标准语语法自行补字或改写成常见词；
 - 若同时给了前段、后段两个时刻的特写：静态画面字在两帧中位置固定不动，而背后的树叶、水波、人群或光影可能移动变化；请对照两帧排除背景花纹与光斑干扰，按笔画最清晰完整的一帧转写；
-- 若附有多个候选（本地识别与整帧识别结果，或同框子块结果），请专门放大核对各候选有出入的位置在图中是否真有独立清晰的文字笔画或浊点，一切以图像真实笔画为准；
+- 若附有多个候选（本地识别与整帧识别结果，或同框子块结果）：候选排列顺序不分优先级；当各候选字形结构不同（非形近字）时，必须逐笔比对图像中的偏旁部首与真实笔画，哪个与画面笔画一致就写哪个；若所有候选都对不上真实笔画、或字迹模糊/被遮挡看不清，如实输出空字符串，绝不强行二选一或瞎猜；
 - 同一块内的多行或多列文字（含错位排版）：按该语言与该版面自然的阅读顺序，先把当前行/列完整读完再接下一行/列，用 " / " 分隔，不要中途跨列跳读或漏掉列尾及两列间的连接小字；
-- 振假名（标读音的小字）不要转写；看不清就输出空字符串。
+- 振假名（标读音的小字）不要转写；看不清真实笔画就输出空字符串。
 输出 JSON：{"text": "原文"}"""
 
 UNSEEN_RECHECK_SYSTEM = f"""你是影视节目的画面文字校对员。给你同一处文字的整帧定位图与高清放大特写：
@@ -116,9 +119,10 @@ UNSEEN_RECHECK_SYSTEM = f"""你是影视节目的画面文字校对员。给你�
 - 后面一到两张是「红框处的放大特写」（若给了前段、后段两个时刻，供你对照移动背景排除花纹/光斑干扰）。
 请结合整帧与特写完成两件事：
 1. text：看放大特写，严格逐字忠实转写红框中间那一块文字（一行或几行字幕、一列或几列竖排字、一个标题、招牌上的一组字），边上露出来的红框外别处文字不要写。
+   - 只看真实笔画结构（严禁看背景景物猜字）：严禁根据背景里的景物联想猜字；若红框内只是屋顶瓦片、窗格、格栅、栏杆、树枝等重复几何纹理而非真实文字，直接输出空字符串；
    - 逐字忠实印字（严禁语法脑补）：方言、口语省略助词（如不带「と」「は」「を」）、特殊词尾、异体字、浊点都必须 100% 照图上真实笔画原样转写，严禁按标准语语法自行补字或改写成常见词；
    - 同一块内的多行或多列文字（含错位排版）：按该语言与该版面自然的阅读顺序，先把当前行/列完整读完再接下一行/列，用 " / " 分隔，不要中途跨列跳读或漏掉列尾及两列间的连接小字；
-   - 振假名（标读音的小字）不要转写；看不清就输出空字符串。
+   - 振假名（标读音的小字）不要转写；看不清真实笔画就输出空字符串，绝不猜测。
 2. kind：必须看「整帧画面」中红框所在的位置、载体与全屏版面构图来判断这处文字是哪一类（严禁仅凭局部特写猜测）——
 {_KINDS}
 输出 JSON：{{"text": "原文", "kind": "caption"}}"""
@@ -127,8 +131,8 @@ UNSEEN_RECHECK_SYSTEM = f"""你是影视节目的画面文字校对员。给你�
 VLM_SYSTEM = """你是影视节目的画面文字校对员。会给你若干张截图，每张前面标着「第 n 张」，每张是画面上一处文字及其周围一小圈背景。
 各张图互不相关：每张只转写这一张图里的字，不要把别的图上的字写进来。
 对每张图做两件事：
-1. text：严格按图上真实笔画逐字忠实转写原文（方言、口语省略助词、异体字、浊点一律原样照抄，严禁按标准语语法自行补字或改字）。
-   同一块内的多行或多列按该语言与版面自然的阅读顺序先把当前行/列完整读完再接下一行/列，用 " / " 分隔，不要跳读或漏掉列尾字。看不清就输出空字符串。
+1. text：严格按图上真实笔画逐字忠实转写原文（严禁根据背景景物联想猜字；屋顶瓦片、格栅等几何纹理不是文字；方言、口语省略助词、异体字、浊点一律原样照抄，严禁按标准语语法自行补字或改字）。
+   同一块内的多行或多列按该语言与版面自然的阅读顺序先把当前行/列完整读完再接下一行/列，用 " / " 分隔，不要跳读或漏掉列尾字。看不清真实笔画就输出空字符串，绝不猜测。
    附带的“本地 OCR 参考”可能有错字、多出噪点字符，也可能少字；请核对图像真实笔画决定。
    汉字上方（竖排是右边）标读音的小字（振假名）不是单独的一行，不要转写。
 2. kind：判断这处文字是哪一类——
@@ -714,6 +718,43 @@ def _settle(first, close, local, score, moving=False, lock_local=False):
     return (close or first), False
 
 
+def _inline_text(s: str) -> str:
+    return (s or "").strip().replace("\n", " / ")
+
+
+def _caption_ocr_check(text, first, close, local, kind, *, sure=True, unseen=False):
+    """仅对整帧已确认为 kind='caption'（后期叠加字幕/标题，天然排除 scene 实物字与瓦片/背景杂讯）的条目，
+    纯粹在大模型自身视觉复核出现不确定性（整帧与特写两次读法不一致，或明确有字但特写模糊未看清返回空串）时生成人工核对标记；
+    绝不依赖本地 RapidOCR 的假高分置信度（避免本地错字触发误报）。"""
+    if kind != "caption":
+        return None
+    ft, fl, ff, fc = _fold(text or ""), _fold(local or ""), _fold(first or ""), _fold(close or "")
+    if unseen:
+        # 整帧漏检但带红框整帧已确认为画面字幕（caption），特写因字迹模糊/艺术字未敢盲猜返回空串：提示人工核对
+        if not fc and fl:
+            return {"alt": "", "reason": "整帧确认为画面字幕但特写字迹模糊未能看清，请对照画面核对"}
+        return None
+    if not sure:
+        # 必须整帧与特写两次视觉复核均实际读出文字（排除本地仅 'ER' 乱码且特写为空的单次背景纹理幻觉）
+        if not (ff and fc):
+            return None
+        alt = first if ff != ft else (close if fc != ft else "")
+        reason = (
+            f"整帧读为「{_inline_text(first)}」、特写读为「{_inline_text(close)}」，两次复核字迹有出入，请对照画面确认"
+            if ff != fc else "整帧与特写复核字迹有出入，请对照画面确认"
+        )
+        return {"alt": alt, "reason": reason}
+    # 整帧已读出 caption，且该处确有中日韩笔画（非纯英文噪点），但特写因字迹模糊按“禁乱猜”返回了空串
+    if not fc and ff and bool(_CJK.search(local or "")):
+        alt = first if ff != ft else ""
+        reason = (
+            f"特写字迹模糊未看清（整帧读为「{_inline_text(first)}」），请对照画面确认"
+            if alt else "明确为画面字幕但特写字迹模糊未能完全确认，请对照画面核对"
+        )
+        return {"alt": alt, "reason": reason}
+    return None
+
+
 class _Frame:
     """一个画面时刻：从原视频按原分辨率截的整帧，缩小给模型看，按需截特写。"""
 
@@ -959,6 +1000,8 @@ def fold_dups(events):
                 log(f"  {big['id']}：与跨时段公共块 {small['id']}（{small['text'].replace(chr(10), ' / ')}）不合并时间，各自保留在屏时段")
                 continue
             _merge_into(big, [small])
+            if big.get("ocr_check") and not small.get("ocr_check") and _same(big.get("text") or "", small.get("text") or ""):
+                big.pop("ocr_check", None)
             gone.add(small["id"])
             log(f"  {big['id']}：{small['id']}（{small['text'].replace(chr(10), ' / ')}）是同一块字，合成一条")
     events[:] = [e for e in events if e["id"] not in gone]
@@ -1327,16 +1370,23 @@ def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, fr
         g = rechecks.get((frame_tag, "g", ei), {})
         n["recheck"] += bool(g)
         if mode == "unseen":
+            raw_close = (g.get("text") or "").strip() if g else ""
             if g:
                 keep["text_local"] = local
-            if truncated(g.get("text") or "", local):
+            if truncated(raw_close, local):
                 short.append(keep)
                 g = {"kind": g["kind"]} if g.get("kind") else {}
             if lock_local and g.get("text") and max(e.get("score", 0) for e in evs) >= TRUST_LOCAL:
                 g["text"] = _keep_local(g["text"], "", local)  # 锁本地模式下：只有特写一次读法，本地有把握的字照留
             _apply(keep, g)
             keep["lines"] = len([ln for ln in keep["text"].split("\n") if ln.strip()]) or 1
+            chk = _caption_ocr_check(keep["text"], "", raw_close, local, keep.get("kind"), unseen=True)
+            if chk:
+                keep["ocr_check"] = chk
             continue
+        first_text = text
+        close = None
+        sure = True
         if mode == "settle":
             close = g.get("text") or ""
             text, sure = _settle(text, close, local, score, keep.get("moving"), lock_local=lock_local)
@@ -1345,8 +1395,9 @@ def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, fr
             elif text == local and _fold(local) != _fold(close):
                 n["kept_local"] += 1
         elif mode == "recheck":
-            if g.get("text"):
-                text = g["text"]
+            close = g.get("text") or ""
+            if close:
+                text = close
         if local and truncated(text, local):  # 这一帧字还没出全（逐字出现的字幕）：换一帧再问
             short.append(keep)
             if kind in ("caption", "scene"):
@@ -1356,6 +1407,14 @@ def _apply_frame_groups(entries, boxes, short, aspect, video, t, n, rechecks, fr
             continue
         _apply(keep, {"text": text, "kind": kind})
         keep["lines"] = len([ln for ln in keep["text"].split("\n") if ln.strip()]) or 1
+        chk = (
+            _caption_ocr_check(keep["text"], first_text, close, local, keep.get("kind"), sure=sure)
+            if close is not None else None
+        )
+        if chk:
+            keep["ocr_check"] = chk
+        else:
+            keep.pop("ocr_check", None)
         if split_base_rect is not None:
             mine_box = [round(v, 4) for v in split_base_rect]
             chosen = mine_box if (_clipped(box, text, keep.get("vertical"), aspect)
@@ -1455,14 +1514,27 @@ def _apply_frame_misses(frame, key, cands, events, gone, added, aspect, video, w
             continue
         g = rechecks.get((frame_tag, "m", mi), {})
         n["recheck"] += bool(g)
+        miss_check = None
         if kind == "caption":
-            # 有证据才补：本地一个字都没认出的地方，整帧读到的字幕要截特写再读一遍、读得一样才补
-            # （字幕淡出那一刻、满是纹理的背景上，模型整帧读时会编出一句）
-            if not (g.get("text") and _same(g["text"], text)):
+            # 有证据才补：本地一个字都没认出的地方，整帧读到的字幕要截特写再读一遍：
+            # - 特写完全看不出字（空串）说明可能是复杂纹理上的整帧幻觉，不补；
+            # - 特写确实也认出了真实文字、只是与整帧字迹略有出入（如艺术草书标题、异体字或框边微裁），补入并挂待确认标记请人工核对。
+            close_miss = (g.get("text") or "").strip()
+            if not norm(close_miss):
                 n["unconfirmed"] += 1
-                log(f"  {t:.1f}s 整帧读到「{text.replace(chr(10), ' / ')}」，特写读成「{(g.get('text') or '').replace(chr(10), ' / ')}」，不补")
+                log(f"  {t:.1f}s 整帧读到「{text.replace(chr(10), ' / ')}」，特写读成「」，不补")
                 continue
-            text = g["text"]
+            if _same(close_miss, text):
+                text = close_miss
+            else:
+                chosen = close_miss if len(norm(close_miss)) >= len(norm(text)) else text
+                alt_miss = text if chosen == close_miss else close_miss
+                miss_check = {
+                    "alt": alt_miss,
+                    "reason": f"本地漏检的画面字幕，整帧读为「{_inline_text(text)}」、特写读为「{_inline_text(close_miss)}」，请对照画面确认",
+                }
+                log(f"  {t:.1f}s 整帧读到「{text.replace(chr(10), ' / ')}」，特写读成「{close_miss.replace(chr(10), ' / ')}」，保留并标记待确认")
+                text = chosen
         elif _needs_small_recheck(b, text, vertical, kind, aspect, skip_small_scene):
             text = g.get("text") or text
         start, end = track_region(str(video), t, b, aspect)
@@ -1484,7 +1556,8 @@ def _apply_frame_misses(frame, key, cands, events, gone, added, aspect, video, w
               "rect": b, "vertical": vertical, "lines": len([ln for ln in text.split("\n") if ln.strip()]) or 1,
               "zone": _zone(b, vertical), "score": 1.0, "crop_rect": b, "snap_t": round(t, 3), "snap_rect": b,
               "pieces": [[*b, text]], "found_by": "vlm",
-              **({"kind": kind} if kind in ("caption", "scene") else {})}
+              **({"kind": kind} if kind in ("caption", "scene") else {}),
+              **({"ocr_check": miss_check} if miss_check else {})}
         p = frame.crop(b, f"{key}_v{len(added) + 1}")
         if p:
             dst = os.path.join(workdir, "crops", f"{ev['id']}.jpg")

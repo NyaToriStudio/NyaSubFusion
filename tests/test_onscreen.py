@@ -2376,7 +2376,119 @@ def test_scroll_refine_slit_filmstrip_fallback_and_ass_move_render(tmp_path, mon
     assert txt_v.count("\\move(") >= 4  # 底字与振假名逐块同步 \move
 
 
+def test_caption_ocr_check_pure_vlm_uncertainty_and_anti_regression_invariants(tmp_path, monkeypatch):
+    """议题 2 与防回退契约：
+    1. 提示词严禁根据背景景物联想猜字，明确排除屋顶瓦片、格栅等非文字几何纹理；
+    2. 防回退：整帧与特写达成一致时，绝不因本地假高分（score=1.0）不同而误报 ocr_check，fuse 绝不透传 text_local，
+       invented() 严守防线拦截 organize 篡改纯画面字原文；
+    3. 仅当整帧确认为 kind='caption' 且大模型自身出现不确定性（整帧与特写均读出字但两次读法不一致，或明确有字但特写模糊返回空串）时
+       生成 ocr_check 与 auto_edits(kind='ocr')；屋顶瓦片（scene）与单次背景乱码幻觉绝不挂标并被丢弃。"""
+    import cv2
+    import numpy as np
 
+    from nyasub import lang
+    from nyasub.core.config import Config
+    from nyasub.fusion.fuse import fuse
+    from nyasub.llm import refine
+    from nyasub.llm.translate import apply_result
 
+    for prompt in (refine.READ_SYSTEM, refine.RECHECK_SYSTEM, refine.UNSEEN_RECHECK_SYSTEM, refine.VLM_SYSTEM):
+        assert "瓦片" in prompt and ("景物" in prompt or "联想" in prompt)
+
+    frame_p = tmp_path / "f.jpg"
+    cv2.imwrite(str(frame_p), np.full((1080, 1920, 3), 120, np.uint8))
+    frame = refine._Frame(frame_p, str(tmp_path), 1920)
+
+    # A. 本地假高分错字（score=0.98『古川町视光協会』），整帧与特写一致确认为『古川町観光協会』→ 绝不因本地高分弹 ocr_check
+    e_vlm_sure = {
+        "id": "o50", "start": 216.95, "end": 218.55, "text": "古川町视光協会", "text_local": "古川町视光協会",
+        "score": 0.98, "vertical": False, "rect": [0.41, 0.40, 0.75, 0.91], "zone": "bottom", "lines": 1,
+        "pieces": [[0.41, 0.40, 0.75, 0.91, "古川町视光協会"]],
+    }
+    # B. 整帧未检出（unseen），红框整帧确认为 caption 但特写模糊返回空串 → 挂 ocr_check 待人工确认
+    e_blur = {
+        "id": "o88", "start": 230.0, "end": 233.0, "text": "杜の都", "text_local": "杜の都",
+        "score": 0.96, "vertical": True, "rect": [0.80, 0.20, 0.88, 0.70], "zone": "right", "lines": 1,
+        "pieces": [[0.80, 0.20, 0.88, 0.70, "杜の都"]],
+    }
+    # C. 屋顶瓦片（unseen，红框整帧判为 scene 且特写为空）→ 绝不产生 ocr_check，按实物字过滤
+    e_tile = {
+        "id": "o_tile", "start": 240.0, "end": 243.0, "text": "川三", "text_local": "川三",
+        "score": 0.96, "vertical": True, "rect": [0.20, 0.15, 0.30, 0.45], "zone": "left", "lines": 1,
+        "pieces": [[0.20, 0.15, 0.30, 0.45, "川三"]],
+    }
+    # D. 整帧与特写均读出真实文字但模型自身两次读法不一致的 caption（unverified=True）→ 挂 ocr_check，列出模型两次读法
+    e_diff = {
+        "id": "o2374", "start": 3581.5, "end": 3588.1, "text": "夜9:00刑事ンボ", "text_local": "夜9:00刑事ンボ",
+        "score": 0.79, "vertical": False, "rect": [0.10, 0.75, 0.45, 0.92], "zone": "bottom", "lines": 1,
+        "pieces": [[0.10, 0.75, 0.45, 0.92, "夜9:00刑事ンボ"]],
+    }
+    # E. 背景纹理单次幻觉（本地仅乱码 'ER'，特写为空串）→ unverified=True 且无 ocr_check，fuse 照旧丢弃
+    e_halluc = {
+        "id": "o_hal", "start": 2706.0, "end": 2709.7, "text": "ER", "text_local": "ER",
+        "score": 0.72, "vertical": False, "rect": [0.02, 0.94, 0.45, 0.98], "zone": "bottom", "lines": 1,
+        "pieces": [[0.02, 0.94, 0.45, 0.98, "ER"]],
+    }
+
+    entries = [
+        (0, "settle", [e_vlm_sure], e_vlm_sure, "古川町视光協会", "古川町観光協会", "caption", e_vlm_sure["rect"], 0.98),
+        (1, "unseen", [e_blur], e_blur, "杜の都", None, None, None, 0.96),
+        (2, "unseen", [e_tile], e_tile, "川三", None, None, None, 0.96),
+        (3, "settle", [e_diff], e_diff, "夜9:00刑事ンボ", "夜9:00 刑事コロンボ", "caption", e_diff["rect"], 0.79),
+        (4, "settle", [e_halluc], e_halluc, "ER", "NHKニュース 九州で最盛期", "caption", e_halluc["rect"], 0.72),
+    ]
+    rechecks = {
+        (0, "g", 0): {"text": "古川町観光協会"},
+        (0, "g", 1): {"text": "", "kind": "caption"},
+        (0, "g", 2): {"text": "", "kind": "scene"},
+        (0, "g", 3): {"text": "刑事コロンボ"},
+        (0, "g", 4): {"text": ""},
+    }
+    boxes = {e["id"]: e["rect"] for e in (e_vlm_sure, e_blur, e_tile, e_diff, e_halluc)}
+    n = {"recheck": 0, "kept_local": 0, "retimed": 0, "unconfirmed": 0}
+    refine._apply_frame_groups(entries, boxes, [], 16 / 9, "", 217.5, n, rechecks, 0, frame=frame, key="k", workdir=str(tmp_path))
+
+    assert e_vlm_sure["text"] == "古川町観光協会" and "ocr_check" not in e_vlm_sure
+    assert e_blur["text"] == "杜の都" and e_blur.get("ocr_check") and e_blur["ocr_check"]["alt"] == ""
+    assert e_tile["kind"] == "scene" and "ocr_check" not in e_tile
+    assert e_diff.get("unverified") and e_diff.get("ocr_check", {}).get("alt") == "夜9:00 刑事コロンボ"
+    assert e_halluc.get("unverified") and "ocr_check" not in e_halluc
+
+    # F. 本地漏检的 caption，整帧与特写均认出字但有异体字差异（『崎 都惠』vs『崎 都恵』）→ 补入并挂 ocr_check
+    added = []
+    monkeypatch.setattr("nyasub.sources.ocr.track_region", lambda *a, **k: (3527.0, 3530.0))
+    (tmp_path / "crops").mkdir(exist_ok=True)
+    refine._apply_frame_misses(
+        frame, "mkey", [(0, [0.1, 0.85, 0.3, 0.92], False, "崎 都惠", "caption")],
+        [], set(), added, 16 / 9, "", str(tmp_path), 3528.2, n, {(0, "m", 0): {"text": "崎 都恵"}}, 0,
+    )
+    assert len(added) == 1 and added[0]["text"] == "崎 都恵" and added[0].get("ocr_check", {}).get("alt") == "崎 都惠"
+
+    # G. fuse 不透传 text_local，瓦片(scene)与单次乱码幻觉(e_halluc)丢弃；invented() 拦截 organize 擅改纯画面字原文
+    cfg = Config()
+    ja = lang.get("ja")
+    fused = fuse([], [e_vlm_sure, e_blur, e_tile, e_diff, e_halluc, added[0]], [], cfg.fusion.model_dump(), ja, 3600)
+    kept_map = {it["id"]: it for it in fused["items"]}
+    assert {"o50", "o88", "o2374", "v1"} <= set(kept_map)
+    assert "o_tile" not in kept_map and "o_hal" not in kept_map
+    assert all("text_local" not in it for it in fused["items"])
+
+    # organize 若擅自把『古川町観光協会』改写成毫不相干的词，必须被 invented() 拦下
+    bad_org = {"cues": [{"src": ["o50"], "type": "info", "orig": "仙台市役所"}]}
+    bad_cues, _ = apply_result(fused["items"], bad_org, "zh-Hans", "ja", has_visual=True)
+    assert bad_cues == []
+
+    org_res = {"cues": [
+        {"src": ["o50"], "type": "info", "orig": "古川町観光協会"},
+        {"src": ["o88"], "type": "info", "orig": "杜の都"},
+        {"src": ["o2374"], "type": "info", "orig": "刑事コロンボ"},
+        {"src": ["v1"], "type": "info", "orig": "崎 都恵"},
+    ]}
+    cues, _ = apply_result(fused["items"], org_res, "zh-Hans", "ja", has_visual=True)
+    assert [c["orig"]["text"] for c in cues] == ["古川町観光協会", "杜の都", "刑事コロンボ", "崎 都恵"]
+    assert not cues[0].get("auto_edits") and "ocr_check" not in cues[0]["flags"]
+    assert cues[1]["auto_edits"][0]["kind"] == "ocr" and cues[1]["auto_edits"][0]["after"] == ""
+    assert cues[2]["auto_edits"][0]["kind"] == "ocr" and cues[2]["auto_edits"][0]["after"] == "夜9:00 刑事コロンボ"
+    assert cues[3]["auto_edits"][0]["kind"] == "ocr" and cues[3]["auto_edits"][0]["after"] == "崎 都惠"
 
 

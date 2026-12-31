@@ -717,10 +717,13 @@ export function EditorPage() {
                   <div className="sdiff-hud">
                     {activeAutoEdits.map(({ c, ae }) => {
                       const k = AUTO_KIND[ae.kind];
-                      const stateTag = ae.applied ? "（已自动修改）" : ae.after ? "（建议）" : "（已复核）";
+                      const isOcr = ae.kind === "ocr";
+                      const stateTag = isOcr ? "" : (ae.applied ? "（已自动修改）" : ae.after ? "（建议）" : "（已复核）");
                       const title = ae.kind === "song" && c.song_ref?.title ? `♪ ${k?.title} · 《${c.song_ref.title}》`
                         : `${k?.title ?? ae.kind}${stateTag}`;
-                      const sub = ae.applied && ae.before ? `原：${ae.before}` : !ae.applied && ae.after ? `建议：${ae.after}` : (ae.reason || "");
+                      const sub = ae.applied && ae.before ? `原：${ae.before}`
+                        : !ae.applied && ae.after ? `${isOcr ? "另一读法" : "建议"}：${ae.after}`
+                        : (ae.reason || "");
                       return (
                         <button key={`${c.id}-${ae.kind}-${ae.field}`} type="button" className="sdiff-hud-item" title="点击选中这条字幕"
                                 onClick={(e) => { e.stopPropagation(); setSel(c.id); }}>
@@ -1433,7 +1436,8 @@ function Inspector({ cue, index, onStep, time, onJump, indexMap, panels, onToggl
           {edits.map((ae) => {
             const k = AUTO_KIND[ae.kind];
             const isOrig = ae.field === "orig";
-            const headState = ae.applied ? " · 已自动修改" : ae.after ? " · 建议（未修改）" : ` · 已复核（${isOrig ? "保持原文" : "保持原译"}）`;
+            const isOcr = ae.kind === "ocr";
+            const headState = isOcr ? "" : (ae.applied ? " · 已自动修改" : ae.after ? " · 建议（未修改）" : ` · 已复核（${isOrig ? "保持原文" : "保持原译"}）`);
             const head = ae.kind === "song" && cue.song_ref?.title ? `♪ ${k?.title}（《${cue.song_ref.title}》）`
               : `${k?.title ?? ae.kind}${headState}`;
             return (
@@ -1457,8 +1461,8 @@ function Inspector({ cue, index, onStep, time, onJump, indexMap, panels, onToggl
                   ) : ae.after ? (
                     <>
                       <button type="button" className="btn sm pri" disabled={busy}
-                              onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "kept", ae.after, "已采用建议"); }}>
-                        {`改为建议${isOrig ? "原文" : "译文"}`}
+                              onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "kept", ae.after, isOcr ? "已采用另一读法" : "已采用建议"); }}>
+                        {isOcr ? "改为另一读法" : `改为建议${isOrig ? "原文" : "译文"}`}
                       </button>
                       <button type="button" className="btn sm" disabled={busy}
                               onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "ignored", undefined, isOrig ? "已保持原文，下次不再提示" : "已保持原译，下次不再提示"); }}>
@@ -1474,7 +1478,7 @@ function Inspector({ cue, index, onStep, time, onJump, indexMap, panels, onToggl
                 </div>
                 {ae.reason && <div className="sdiff-box-reason">{ae.reason}</div>}
                 {ae.applied && ae.before && <div className={`sdiff-box-orig${isOrig ? " ja" : ""}`}>{isOrig ? "原字幕：" : "原译文："}{ae.before}</div>}
-                {!ae.applied && ae.after && <div className={`sdiff-box-orig${isOrig ? " ja" : ""}`}>建议：{ae.after}</div>}
+                {!ae.applied && ae.after && <div className={`sdiff-box-orig${isOrig ? " ja" : ""}`}>{isOcr ? "另一读法：" : "建议："}{ae.after}</div>}
                 {ae.refs && ae.refs.length > 0 && (
                   <div className="sdiff-box-refs">
                     <span className="dim" style={{ fontSize: 11 }}>参照：</span>

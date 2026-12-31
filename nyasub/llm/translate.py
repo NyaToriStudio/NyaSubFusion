@@ -136,7 +136,48 @@ def make_cue(srcs, orig, tr, tgt, typ, src_lang, fallback=False):
             if best_d >= 0.6 * sum(spk_durs.values()):
                 cue["speaker"] = best_sp
     cue["flags"] = flags
+    _attach_ocr_check(cue, srcs, orig)
     return cue
+
+
+def _attach_ocr_check(cue, srcs, orig):
+    """将来源中经整帧确认为画面字幕（caption）但大模型自身两次复核字迹不一致或特写模糊未看清的 ocr_check 记录挂载到字幕 auto_edits 上，
+    在编辑器画面右上角与检视栏提示人工确认（若已被同条广播字幕/语音或另一干净同文框印证则不再冗余打扰）。"""
+    from . import autoedit
+    from .refine import _fold
+
+    flagged = [s for s in srcs if s.get("src") in SCREEN and isinstance(s.get("ocr_check"), dict)]
+    if not flagged:
+        return
+    speech_txt = "\n".join(s.get("text", "") for s in srcs if s.get("src") in SPEECH and s.get("text"))
+    if speech_txt and sim(orig, speech_txt) >= 85:
+        return
+    clean_folds = [_fold(s.get("text") or "") for s in srcs if s.get("src") in SCREEN and not s.get("ocr_check")]
+    active = [s for s in flagged if not any(_fold(s.get("text") or "") and _fold(s.get("text") or "") in cf for cf in clean_folds)]
+    if not active:
+        return
+    fo = _fold(orig)
+    other = ""
+    reasons = []
+    for s in active:
+        chk = s["ocr_check"]
+        st = (s.get("text") or "").strip()
+        alt = (chk.get("alt") or "").strip()
+        r = (chk.get("reason") or "").strip()
+        if r and r not in reasons:
+            reasons.append(r)
+        if not other and alt:
+            fs, fa = _fold(st), _fold(alt)
+            if fa and fo == fs and fa != fo:
+                other = alt
+            elif st and st in orig and alt != st:
+                cand_full = orig.replace(st, alt, 1)
+                if _fold(cand_full) != fo:
+                    other = cand_full
+    autoedit.record(
+        cue, "ocr", "orig", orig, other, applied=False,
+        reason="；".join(reasons) or "画面字识别字迹存疑，请对照画面确认",
+    )
 
 
 def info_geometry(srcs):
@@ -407,6 +448,12 @@ def merge_dup_info(cues, keep=()):
                 a["sources"] = a.get("sources", []) + [s for s in b.get("sources", []) if s not in a.get("sources", [])]
                 a["start"], a["end"] = min(a["start"], b["start"]), max(a["end"], b["end"])
                 a["tr"] = {**(b.get("tr") or {}), **(a.get("tr") or {})}
+                a_has_ocr = any(x.get("kind") == "ocr" for x in a.get("auto_edits") or [])
+                b_has_ocr = any(x.get("kind") == "ocr" for x in b.get("auto_edits") or [])
+                if a_has_ocr and not b_has_ocr:
+                    from . import autoedit
+
+                    autoedit.drop(a, "ocr")
                 gone.add(id(b))
     return [c for c in cues if id(c) not in gone]
 
@@ -605,14 +652,32 @@ def merge_cues(group, tr, tgt_code):
     """几条整理好的字幕合成一条：原文按顺序用“｜”接起来（每条原来是一屏），时间、来源合起来。"""
     c = dict(group[0])
     c["flags"] = list(c.get("flags", []))
+    if c.get("auto_edits"):
+        c["auto_edits"] = [dict(x) for x in c["auto_edits"]]
     if len(group) > 1:
-        srcs, flags = [], []
-        for g in group:
+        srcs, flags, merged_edits = [], [], []
+        joined_orig = "｜".join(g["orig"]["text"] for g in group)
+        for gi, g in enumerate(group):
             srcs += [s for s in g.get("sources", []) if s not in srcs]
             flags += [f for f in g.get("flags", []) if f not in flags]
+            for ae in g.get("auto_edits") or ():
+                if any(x.get("kind") == ae.get("kind") and x.get("field") == ae.get("field") for x in merged_edits):
+                    continue
+                cp = dict(ae)
+                if cp.get("field") == "orig":
+                    if cp.get("after"):
+                        parts_after = [x["orig"]["text"] for x in group]
+                        parts_after[gi] = cp["after"]
+                        cp["after"] = "｜".join(parts_after)
+                    cp["before"] = joined_orig
+                merged_edits.append(cp)
         c.update(start=min(g["start"] for g in group), end=max(g["end"] for g in group), sources=srcs, flags=flags,
                  onscreen=any(g.get("onscreen") for g in group),
-                 orig=dict(group[0]["orig"], text="｜".join(g["orig"]["text"] for g in group)))
+                 orig=dict(group[0]["orig"], text=joined_orig))
+        if merged_edits:
+            c["auto_edits"] = merged_edits
+        else:
+            c.pop("auto_edits", None)
         if not (c.get("speaker") or "").strip():
             spk = next((g["speaker"] for g in group if (g.get("speaker") or "").strip()), None)
             if spk:

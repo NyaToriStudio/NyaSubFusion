@@ -339,6 +339,9 @@ def _join_split(ocr_events, gap=0.5):
             prev["start"] = round(min(prev["start"], e["start"]), 3)
             prev["end"] = round(max(prev["end"], e["end"]), 3)
             prev["card_span"] = [prev["start"], prev["end"]]
+            if prev.get("ocr_check") and not e.get("ocr_check"):
+                prev.pop("ocr_check", None)
+                prev.pop("unverified", None)
             e["dup_of"] = [prev["id"]]
             e["merged_into"] = prev["id"]
             continue
@@ -528,6 +531,23 @@ def _group_layout_cards(ocr_events):
         head["lines"] = sum(e.get("lines") or 1 for e in members)
         head["score"] = round(sum(e.get("score", 1.0) for e in members) / len(members), 3)
         head["merged"] = [*(head.get("merged") or []), *[e["id"] for e in members[1:]]]
+        if any(e.get("ocr_check") for e in members):
+            alt_lines, reasons = [], []
+            for m_ev in members:
+                if not m_ev.get("text"):
+                    continue
+                mc = m_ev.get("ocr_check")
+                if mc:
+                    alt_lines.append(mc["alt"] if mc.get("alt") else m_ev["text"])
+                    if mc.get("reason") and mc["reason"] not in reasons:
+                        reasons.append(mc["reason"])
+                else:
+                    alt_lines.append(m_ev["text"])
+            alt_joined = "\n".join(alt_lines)
+            head["ocr_check"] = {
+                "alt": alt_joined if norm(alt_joined) != norm(head["text"]) else "",
+                "reason": "；".join(reasons),
+            }
         # 回写到原事件字典上，供 pipeline._fuse 写入 ocr_marks，闭合 _hardsub_boxes 与审校页画框的卡片几何/时间契约
         members[0]["card_rect"] = list(head["rect"])
         members[0]["card_span"] = [head["start"], head["end"]]
@@ -1048,14 +1068,19 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
             and (s < asr_th or len(norm(e["text"])) / dur_e < 1.2 or len(norm(a_text)) > 2 * max(1, len(norm(e["text"]))))
         )
         # 有证据才用：复核时两次读法对不上、本地也没把握的（unverified），或者从没复核过、本地也没把握的画面字，
-        # 语音又对不上：没有任何一方作证，多半是背景上的字读成了乱码（海报小字「加熱用のわに」读成「加他用のbに」），不要
-        if s < asr_th and (e.get("unverified") or (reviewed and "text_local" not in e and e.get("score", 1.0) < 0.8)):
+        # 语音又对不上：没有任何一方作证，多半是背景上的字读成了乱码（海报小字「加熱用のわに」读成「加他用のbに」），不要；
+        # 但若整帧已确认为 kind='caption' 后期叠加字幕且整帧与特写均实际读出字迹（已标 ocr_check），保留并交审校页提示人工确认。
+        keep_caption_check = e.get("kind") == "caption" and bool(e.get("ocr_check"))
+        if s < asr_th and ((e.get("unverified") and not keep_caption_check)
+                           or (reviewed and "text_local" not in e and e.get("score", 1.0) < 0.8)):
             e["dropped"] = "unverified"
             continue
         item = {"id": e["id"], "src": "ocr", "start": e["start"], "end": e["end"], "text": e["text"],
                 "zone": e["zone"], "rect": e["rect"], "ocr_score": e["score"],
                 **({"moving": True} if e.get("moving") else {}),
                 **({"scroll": e["scroll"]} if e.get("scroll") else {})}
+        if e.get("ocr_check"):
+            item["ocr_check"] = dict(e["ocr_check"])
         if e.get("crop"):
             item["crop"] = e["crop"]
         if persistent_card:
