@@ -261,6 +261,10 @@ def _drop_vlm_dups(ocr_events, gap=1.0):
             e["dropped"] = "dup_vlm"
 
 
+def _rect_area(r):
+    return max(0.0, r[2] - r[0]) * max(0.0, r[3] - r[1])
+
+
 def _same_place(a, b, th=0.6):
     """两个框大半重合（交集占小的那个的 th 以上）。"""
     ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
@@ -326,7 +330,15 @@ def _join_split(ocr_events, gap=0.5):
     kept = []
     for e in ordered:
         a = norm(e["text"])
-        near = [p for p in reversed(kept) if -0.05 <= e["start"] - p["end"] <= gap and _same_place(p["rect"], e["rect"])]
+        # 允许同一位置、文字几乎相同的静态画面字在时间重叠时直接合一（如跨帧分别复核的两段片名大框，或粘了背景移动旗帜的小残框落在大框内）
+        near = [
+            p for p in reversed(kept)
+            if e["start"] - p["end"] <= gap and p["start"] <= e["end"] + gap and _same_place(p["rect"], e["rect"])
+            and (
+                e["start"] - p["end"] >= -0.05
+                or (not p.get("moving") and (not e.get("moving") or (not e.get("scroll") and _rect_area(e["rect"]) <= 0.6 * _rect_area(p["rect"]))))
+            )
+        ]
         prev = next((p for p in near if len(a) >= 2 and full_sim(p["text"], e["text"]) >= 90), None)
         if prev is None and not e.get("moving") and len(a) >= (8 if _bottom_center(e) else 2):
             max_g = 2.0 if _bottom_center(e) else 3.0
@@ -338,6 +350,14 @@ def _join_split(ocr_events, gap=0.5):
         if prev:
             prev["start"] = round(min(prev["start"], e["start"]), 3)
             prev["end"] = round(max(prev["end"], e["end"]), 3)
+            if not e.get("moving") and _rect_area(e["rect"]) > _rect_area(prev["rect"]) * 0.8:
+                prev["rect"] = [
+                    round(min(prev["rect"][0], e["rect"][0]), 4),
+                    round(min(prev["rect"][1], e["rect"][1]), 4),
+                    round(max(prev["rect"][2], e["rect"][2]), 4),
+                    round(max(prev["rect"][3], e["rect"][3]), 4),
+                ]
+                prev["card_rect"] = list(prev["rect"])
             prev["card_span"] = [prev["start"], prev["end"]]
             if prev.get("ocr_check") and not e.get("ocr_check"):
                 prev.pop("ocr_check", None)
@@ -404,15 +424,20 @@ def _split_supers(ocr_events, pack):
 
 def _drop_misread(ocr_events, pack, gap=0.5):
     """本地只认出几个乱码（「ER」）的地方，模型读出了一整句、和同一位置紧挨着的另一条差不多（字幕淡出那一刻，
-    模型把正在消失的「NHKニュース 穴水町で…」编成了「NHKニュース 九州で…」）：是那一条的重复，去掉。"""
+    模型把正在消失的「NHKニュース 穴水町で…」编成了「NHKニュース 九州で…」）：是那一条的重复，去掉。
+    方向保护：参照条目 o 的框面积与持续时长不得显著小于被淘汰条目 e，防止粘了背景乱码的短小残框借 _same_place 小面积分母反向杀掉完整大主框。"""
     for e in ocr_events:
         loc = e.get("text_local")
         if e.get("dropped") or e.get("found_by") == "vlm" or loc is None or len(norm(e["text"])) < 6 \
                 or (pack.meaningful.search(loc) and len(norm(loc)) > 3):
             continue
+        e_area = max(1e-6, _rect_area(e["rect"]))
+        e_dur = max(0.05, e["end"] - e["start"])
         if any(o is not e and not o.get("dropped") and o["start"] - gap <= e["end"] and e["start"] <= o["end"] + gap
                and _same_place(o["rect"], e["rect"]) and sim(o["text"], e["text"]) >= 70
-               and len(norm(o["text"])) >= len(norm(e["text"])) * 0.85 for o in ocr_events):
+               and len(norm(o["text"])) >= len(norm(e["text"])) * 0.85
+               and _rect_area(o["rect"]) >= 0.5 * e_area
+               and (o["end"] - o["start"]) >= 0.5 * e_dur for o in ocr_events):
             e["dropped"] = "dup_vlm"
 
 
@@ -980,8 +1005,9 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
     n_caption = _caption_lines(ocr_events, asr, pack, asr_th)
     ocr_all = ocr_events
     _drop_vlm_dups(ocr_events)
-    _drop_misread(ocr_events, pack)
-    ocr_events = _group_layout_cards(_join_split(_split_supers([e for e in ocr_events if not e.get("dropped")], pack)))
+    alive = _join_split(_split_supers([e for e in ocr_events if not e.get("dropped")], pack))
+    _drop_misread(alive, pack)
+    ocr_events = _group_layout_cards([e for e in alive if not e.get("dropped")])
     by_all = {e["id"]: e for e in ocr_all}
     for e in ocr_all:
         tgt = e.get("merged_into")

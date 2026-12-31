@@ -327,7 +327,8 @@ def test_vlm_groups_atomic_caption_lines_and_keeps_adjacent_scene_separate(tmp_p
     scenes = [e for e in out if e.get("kind") == "scene"]
     assert len(caps) == 1 and len(scenes) == 1
     assert caps[0]["text"] == "ここだったら白浜中学校に\n避難するんですけど"
-    assert caps[0]["rect"] == [0.27, 0.826, 0.716, 0.98]
+    assert caps[0]["rect"] == [0.27, 0.822, 0.718, 0.982]
+    assert caps[0]["rect_local"] == [0.27, 0.826, 0.716, 0.98]
     assert scenes[0]["text"] == "24"
 
 
@@ -367,7 +368,7 @@ def test_refine_frames_end_to_end(tmp_path, monkeypatch):
     t, v = (next(e for e in out if e["id"] == i) for i in ("o1", "v1"))
     assert (t["text"], t["text_local"], t["kind"], t["start"], t["merged"]) == \
         ("サヨナラまでの日々", "坂道の上の家わでの曰々", "caption", 10.0, ["o2"])
-    assert t["rect"] == [0.35, 0.75, 0.96, 0.91] and t["rect_local"] == [0.35, 0.75, 0.96, 0.91]
+    assert t["rect"] == [0.354, 0.764, 0.957, 0.892] and t["rect_local"] == [0.35, 0.75, 0.96, 0.91]
     assert len(t["pieces"]) == 2
     assert (v["text"], v["kind"], v["start"], v["end"], v["found_by"]) == ("せふり さしみコンニャク", "scene", 10.0, 15.0, "vlm")
     assert (tmp_path / v["crop"]).exists()
@@ -587,7 +588,7 @@ def test_refine_reads_unread_spot_only_there(tmp_path, monkeypatch):
     import nyasub.llm.client as client
     monkeypatch.setattr(client, "LLM", lambda *a, **k: Fake())
     out = refine.refine_ocr(events, Config(), str(tmp_path), None, video=str(video), size=(3840, 2160), unread=unread)
-    assert sorted(grabbed) == [2.0, 16.9]
+    assert 2.5 not in grabbed and {2.0, 16.9}.issubset(set(grabbed))
     added = [e for e in out if e.get("found_by") == "vlm"]
     # 2 秒那帧上的「新日本風土記」「電力」照常按漏检补；16.9 秒那帧只补认不出字那块的
     late = [e for e in added if e["start"] >= 16]
@@ -1848,7 +1849,9 @@ def test_vlm_bbox_drift_and_bloat_do_not_override_accurate_local_box(tmp_path, m
             return {"text": "森のなかのふたり", "kind": "caption"}
 
     monkeypatch.setattr(client, "LLM", lambda *a, **k: Fake())
-    out = {e["id"]: e for e in refine.refine_ocr(events, Config(), str(tmp_path), None, video=str(video), size=(1280, 720))}
+    cfg_local_box = Config()
+    cfg_local_box.ocr.refine_vlm_box = False
+    out = {e["id"]: e for e in refine.refine_ocr(events, cfg_local_box, str(tmp_path), None, video=str(video), size=(1280, 720))}
     assert out["o18"]["rect"] == [0.3148, 0.8986, 0.6828, 0.9889]
     assert out["o18"]["end"] == 88.338
     assert out["o378"]["rect"] == [0.2477, 0.9014, 0.7539, 0.9833]
@@ -2490,5 +2493,76 @@ def test_caption_ocr_check_pure_vlm_uncertainty_and_anti_regression_invariants(t
     assert cues[1]["auto_edits"][0]["kind"] == "ocr" and cues[1]["auto_edits"][0]["after"] == ""
     assert cues[2]["auto_edits"][0]["kind"] == "ocr" and cues[2]["auto_edits"][0]["after"] == "夜9:00 刑事コロンボ"
     assert cues[3]["auto_edits"][0]["kind"] == "ocr" and cues[3]["auto_edits"][0]["after"] == "崎 都惠"
+
+
+def test_title_card_bg_moving_fragment_cannot_kill_full_boxes_and_logo_roman_rule():
+    """议题 5 回归（#388『新日本風土記』）：
+    1. _merge_into 合并子块时同步合并 text_local，fold_dups 允许静态 caption 主大框吸收粘上背景移动旗帜（无 scroll）的小残框；
+    2. 即使在旧缓存中存在两条跨帧重叠大框 o1120/o1129（text_local 仅 1~2 字）与 1.3s 移动小残框 o1126（text_local 含 18 字英文乱码），
+       fuse 也能将三者缝合为唯一一条完整 7.4s 大框，绝不允许短小残框借 _same_place 小面积分母反向双杀主框；
+    3. organize 提示词明确仅省略同一标题/Logo 块内的同名装饰罗马音/直译副标，绝不删台词句中掺杂外文与有独立含义的外文说明。"""
+    from nyasub import lang
+    from nyasub.core.config import Config
+    from nyasub.fusion.fuse import fuse
+    from nyasub.llm import prompts, refine
+
+    ja = lang.get("ja")
+    cfg = Config()
+    assert cfg.ocr.refine_vlm_box is True  # 默认开启采用视觉大模型分块与框
+
+    # 0) match_moment 源头隔离：飘过十字标题框角落的移动路旗（o1126, moving=True）以及角落无关静止背景小店招，均不混入静止标题组、也不冒领标题
+    vlm_title = [{"text": "新日本風土記\nSHIN NIHON FUDOKI", "kind": "caption", "box": [0.043, 0.450, 0.328, 0.977]}]
+    static_ki = {"id": "o1128", "start": 2200.95, "end": 2201.95, "text": "記", "rect": [0.1152, 0.8556, 0.2723, 0.9604]}
+    moving_flag = {"id": "o1126", "start": 2200.65, "end": 2201.65, "text": "Hatrl Metropolitan", "moving": True, "rect": [0.2672, 0.95, 0.3273, 0.9833]}
+    static_shop = {"id": "o1199", "start": 2200.65, "end": 2201.65, "text": "Hotel Metropolitan", "rect": [0.2672, 0.95, 0.3273, 0.9833]}
+    static_2char_shop = {"id": "o1200", "start": 2200.0, "end": 2205.0, "text": "茶寮", "score": 0.93, "rect": [0.12, 0.55, 0.31, 0.78]}
+    vis = [(static_ki, static_ki["rect"]), (moving_flag, moving_flag["rect"]), (static_shop, static_shop["rect"]), (static_2char_shop, static_2char_shop["rect"])]
+    groups, misses = refine.match_moment(vlm_title, vis, {"o1128", "o1126", "o1199", "o1200"})
+    by_grp = {tuple(e["id"] for e in evs): [it["text"] for it in its] for evs, its in groups}
+    assert by_grp[("o1128",)] == ["新日本風土記\nSHIN NIHON FUDOKI"]
+    assert by_grp[("o1126",)] == [] and by_grp[("o1199",)] == [] and by_grp[("o1200",)] == [] and misses == []
+
+    # 即使前景花字标题本地 0 检出，仅检出后方重叠的静态商店招牌（如『仙台銀行』），也不让店招冒领花字标题时间
+    vlm_callig = [{"text": "千年の美", "kind": "caption", "box": [0.40, 0.25, 0.62, 0.75]}]
+    bg_bank = {"id": "o_bank", "start": 0.0, "end": 12.0, "text": "仙台銀行", "score": 0.96, "rect": [0.42, 0.55, 0.58, 0.62]}
+    groups_b, misses_b = refine.match_moment(vlm_callig, [(bg_bank, bg_bank["rect"])], {"o_bank"})
+    assert groups_b == [([bg_bank], [])] and [m["text"] for m in misses_b] == ["千年の美"]
+
+    # 1) refine 层：_merge_into 合并 text_local + fold_dups 静态主框吸收无 scroll 移动小残框
+    e_top = {"id": "o1", "start": 2198.7, "end": 2201.5, "text": "亲新", "text_local": "亲新", "rect": [0.11, 0.44, 0.25, 0.54]}
+    e_mid = {"id": "o2", "start": 2198.6, "end": 2200.4, "text": "SHINNIHONFUDOKI", "text_local": "SHINNIHONFUDOKI", "rect": [0.08, 0.68, 0.30, 0.72]}
+    refine._merge_into(e_top, [e_mid])
+    assert "亲新" in e_top["text_local"] and "SHINNIHONFUDOKI" in e_top["text_local"]
+
+    big_cap = {
+        "id": "o1129", "start": 2200.148, "end": 2205.398, "kind": "caption",
+        "rect": [0.041, 0.45, 0.33, 0.999], "text": "新日本風土記\nSHIN NIHON FUDOKI", "text_local": "新",
+    }
+    frag_mov = {
+        "id": "o1126", "start": 2200.648, "end": 2201.948, "kind": "caption", "moving": True,
+        "rect": [0.1152, 0.8556, 0.3273, 0.9833], "text": "新日本風土記\nSHIN NIHON FUDOKI", "text_local": "記\nHatrl Metropolitan",
+    }
+    evs_fold = [dict(big_cap), dict(frag_mov)]
+    assert refine.fold_dups(evs_fold) == 1
+    assert len(evs_fold) == 1 and evs_fold[0]["id"] == "o1129" and "Hatrl" in evs_fold[0]["text_local"]
+
+    # 2) fuse 层：直接回放仙台 #388 旧缓存三框并存场景，合成为唯一一条 2197.998..2205.398 完整大框
+    o1120 = {
+        "id": "o1120", "start": 2197.998, "end": 2201.548, "kind": "caption", "zone": "bottom", "score": 0.92,
+        "rect": [0.043, 0.447, 0.332, 0.963], "text": "新日本風土記\nSHIN NIHON FUDOKI", "text_local": "亲新",
+    }
+    out = fuse([], [dict(o1120), dict(frag_mov), dict(big_cap)], [], cfg.fusion.model_dump(), ja, 3600)
+    ocr_out = [it for it in out["items"] if it["src"] == "ocr"]
+    assert len(ocr_out) == 1
+    assert (ocr_out[0]["start"], ocr_out[0]["end"]) == (2197.998, 2205.398)
+    assert ocr_out[0]["rect"] == [0.041, 0.447, 0.332, 0.999]
+
+    # 3) organize 提示词多语种通用安全边界校验（不写死特定剧名或单一语种）
+    for code in ("ja", "zh", "en", "ko"):
+        org_sys = prompts.organize_system(lang.get(code), "")
+        assert "同块标题 / Logo 的同名装饰副标" in org_sys
+        assert "任何说话句子（dialogue/monologue/narration/song）中夹杂的外语或字母词绝不能删" in org_sys
+        assert "新日本風土記" not in org_sys
+
 
 

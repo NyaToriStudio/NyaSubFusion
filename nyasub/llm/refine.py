@@ -488,16 +488,74 @@ def _line_matches_vlm(local_text, vlm_lines):
     return any(full_sim(lt, vl) >= 80 or (len(lt) >= 3 and sim(lt, vl) >= 85) for vl in vlm_lines if vl)
 
 
+def _same_line_tile(a, b, vbox):
+    """a 与 b 是否位于 VLM 单行框的同一水平行（或同一竖列）且互不重叠地左右/上下拼接（如草书单行被切成左右两半且左半全认错字）。"""
+    if abs(a["start"] - b["start"]) > 0.35 or abs(a["end"] - b["end"]) > 0.35:
+        return False
+    ra, rb = a["rect"], b["rect"]
+    vw, vh = max(1e-6, vbox[2] - vbox[0]), max(1e-6, vbox[3] - vbox[1])
+    if not a.get("vertical") and not b.get("vertical"):
+        ha, hb = ra[3] - ra[1], rb[3] - rb[1]
+        ov_y = min(ra[3], rb[3]) - max(ra[1], rb[1])
+        ov_x = min(ra[2], rb[2]) - max(ra[0], rb[0])
+        return min(ha, hb) >= 0.6 * vh and ov_y >= 0.6 * min(ha, hb) and ov_x <= 0.1 * min(ra[2] - ra[0], rb[2] - rb[0])
+    wa, wb = ra[2] - ra[0], rb[2] - rb[0]
+    ov_x = min(ra[2], rb[2]) - max(ra[0], rb[0])
+    ov_y = min(ra[3], rb[3]) - max(ra[1], rb[1])
+    return min(wa, wb) >= 0.6 * vw and ov_x >= 0.6 * min(wa, wb) and ov_y <= 0.1 * min(ra[3] - ra[1], rb[3] - rb[1])
+
+
+def _text_relates(et: str, vt: str) -> bool:
+    """本地文本 et 是否与大模型文本 vt 存在同源字符/子串关联。"""
+    if not et or not vt:
+        return True
+    if et in vt or vt in et or sim(et, vt) >= 50:
+        return True
+    cjk_e = set(_CJK.findall(et))
+    if cjk_e:
+        return bool(cjk_e & set(_CJK.findall(vt)))
+    return False
+
+
+def _bystander_hit(it, e, b, raw_hit):
+    """判断落在大模型框范围内的本地框是否只是无关的背景路人字（如飘过十字标题框空白角的移动路旗、或重叠在标题后方的静止商店招牌）：
+    1) 该大模型框已命中静止真实本地框时，路过的 moving=True 运动轨迹绝不混入或冒领静止字幕；
+    2) 该大模型框已有文字吻合的同源碎片命中时，其余文字毫无关联（>=2 字符）且并非同行左右拼接的静态框（如重叠店招）一律隔离；
+    3) 即使本地完全漏检了前景花字标题、仅检出后方一小块高置信（>=0.85）静止店招（IoU < 0.25 且文字零关联），也不让店招冒领标题时间。"""
+    if e.get("prefiltered"):
+        return False
+    static_peers = [x[2] for x in raw_hit if not x[2].get("prefiltered") and not x[2].get("moving")]
+    if e.get("moving") and static_peers:
+        return True
+    vt = _fold(it.get("text") or "")
+    et = _fold(e.get("text") or "")
+    if len(et) < 2 or not vt or _text_relates(et, vt):
+        return False
+    text_peers = [
+        x for x in static_peers
+        if x["id"] != e["id"] and _fold(x.get("text") or "") and _text_relates(_fold(x.get("text") or ""), vt)
+    ]
+    if text_peers:
+        if any(_same_line_tile(e, x, it["box"]) for x in text_peers):
+            return False
+        return True
+    if _iou(it["box"], b) < 0.25 and e.get("score", 0) >= 0.85:
+        return True
+    return False
+
+
 def match_moment(items, visible, mine):
     """一帧上模型读出的字和本地的字按位置对上。
     visible：[(这一刻在画面上的本地字, 它这一刻的框)]（包括不在这一刻复核的，免得当成漏检）；mine：这一刻复核的字的 id。
     返回 (groups, misses)：groups = [(合成一条的本地字（第一条留下）, 对上的模型字)]（没对上模型字的组，模型字为空），
     misses = 和本地哪条都对不上的模型字。
     每块模型字按实际交集面积归属于真实文本（或已合并的同组多行），避免极小的振假名以 overlap=1.0 截胡主字幕；
-    几条一起出现的本地字都是和同一块模型字重叠最多（被切开的标题），合成一条；
+    动静属性严格隔离（路过的移动背景字不与静止字混组或冒领静止标题），角落里文字完全无关的背景小框也不并入；
+    几条一起出现的同源本地碎片都是和同一块模型字重叠最多（被切开的标题），合成一条借起止时间；
     VLM 多行框发生轻微偏移导致另一行本地字落单时，按“严格同生同灭 + 同向紧邻 + 行文本命中”做图文联合归组。"""
-    hits = [[(overlap(it["box"], b), _iou(it["box"], b), e, b) for e, b in visible] for it in items]
-    hits = [[x for x in h if x[0] >= MATCH] for h in hits]
+    raw_hits = [[(overlap(it["box"], b), _iou(it["box"], b), e, b) for e, b in visible] for it in items]
+    raw_hits = [[x for x in h if x[0] >= MATCH] for h in raw_hits]
+    hits = [[x for x in h if not _bystander_hit(it, x[2], x[3], h)] for it, h in zip(items, raw_hits)]
     best = {}  # 本地字 id → ((overlap, iou), 模型字序号)
     for k, h in enumerate(hits):
         for o, iou, e, _ in h:
@@ -510,7 +568,12 @@ def match_moment(items, visible, mine):
     for i in (i for i in by_id if i in mine):
         e = by_id[i]
         k = best.get(i, (None, None))[1]
-        g = next((g for g in groups if k is not None and k in g[2] and all(_together(e, x) for x in g[0])), None)
+        g = next(
+            (g for g in groups
+             if k is not None and k in g[2]
+             and all(bool(e.get("moving")) == bool(x.get("moving")) and _together(e, x) for x in g[0])),
+            None,
+        )
         if g is None:
             g = [[], [], set() if k is None else {k}]
             groups.append(g)
@@ -883,6 +946,13 @@ def _merge_into(keep, others):
     keep["end"] = round(max(e["end"] for e in all_evs), 3)
     keep["pieces"] = [p for e in all_evs for p in (e.get("pieces") or [[*e["rect"], e["text"]]])]
     keep["merged"] = [*keep.get("merged", []), *[e["id"] for e in others]]
+    if all("text_local" in e for e in all_evs):
+        loc_lines = []
+        for e in all_evs:
+            for ln in (e.get("text_local") or "").split("\n"):
+                if ln and ln not in loc_lines and not any(ln in prev for prev in loc_lines):
+                    loc_lines.append(ln)
+        keep["text_local"] = "\n".join(loc_lines)
     # 无论是否标记 moving，合并多行/多列时都必须同步更新几何框为并集，防止文字合并成两行而框只留在第一行
     rect = [round(v, 4) for v in _union([e["rect"] for e in all_evs])]
     crop_rect = [round(v, 4) for v in _union([e.get("crop_rect") or e["rect"] for e in all_evs])]
@@ -985,7 +1055,12 @@ def fold_dups(events):
             continue
         for small in keep[i + 1:]:
             inter = min(big["end"], small["end"]) - max(big["start"], small["start"])
-            if (small["id"] in gone or big.get("moving") or small.get("moving") or not norm(small["text"])
+            small_bg_moving = (
+                bool(small.get("moving")) and not small.get("scroll")
+                and not big.get("moving") and big.get("kind") == "caption"
+                and _area(small["rect"]) <= 0.6 * _area(big["rect"])
+            )
+            if (small["id"] in gone or big.get("moving") or (small.get("moving") and not small_bg_moving) or not norm(small["text"])
                     or (big.get("dropped") and not small.get("dropped"))  # 不把有用的并进杂讯里
                     or (big.get("unverified") and not small.get("unverified"))  # 不把已确认的并进未确认里
                     or inter < 0.5 * min(big["end"] - big["start"], small["end"] - small["start"])
@@ -1122,7 +1197,7 @@ def _refine_frames(llm, events, todo, cfg, workdir, video, size, unread=(), work
         todo = [e for e in todo if e["id"] in id_set]
         log(f"  重组被横切的双列竖排碎片：{n_2col} 块")
     width = cfg.ocr.refine_frame_width if cfg.ocr.refine_frame_width >= 1024 else 1920
-    vlm_box = bool(getattr(cfg.ocr, "refine_vlm_box", False))
+    vlm_box = bool(getattr(cfg.ocr, "refine_vlm_box", True))
     scroll_mode = getattr(cfg.ocr, "refine_scroll", "single")
     lock_local = bool(getattr(cfg.ocr, "refine_lock_local", False))
     skip_small_scene = bool(getattr(cfg.ocr, "refine_skip_small_scene", False))
@@ -1217,6 +1292,8 @@ def _plan_frame_groups(frame, key, groups, gone, aspect, n, recheck_jobs, frame_
             keep["text_local"] = local
         if len(evs) > 1:
             _merge_into(keep, evs[1:])
+            if keep.get("moving") and not any(e.get("scroll") for e in evs) and any(not e.get("moving") for e in evs):
+                keep.pop("moving", None)
             keep["text"] = local
             keep["lines"] = n_lines
             gone.update(e["id"] for e in evs[1:])
