@@ -2565,4 +2565,68 @@ def test_title_card_bg_moving_fragment_cannot_kill_full_boxes_and_logo_roman_rul
         assert "新日本風土記" not in org_sys
 
 
+def test_low_conf_text_unread_promotion_dropped_single_frame_bridge_and_empty_frame_reset():
+    """片头 03:41 超大单字『愛』（单字 0.52~0.89 夹首尾孤立 >=0.9 单帧）与低分书法片名（0.58~0.598）回归：
+    1. _detect 空帧（boxes is None）彻底清空 eng.raw / unread / unread_low / raw_rects，不跨帧残留；
+    2. 方案 1 分档门槛：有低分字迹（score>=0.45，>=2 帧）稳定 >=1.0s 即产出 unread 复核提示，纯 0 分无字框 1.1s（<1.5s）仍过滤；
+    3. 孤立 1 帧冲过 0.9 进入 dets 后被 _build_events 淘汰时，_fold_dropped_tracks_into_unread 将其并回桥接，不掐断连续时长。"""
+    from types import SimpleNamespace
+    import numpy as np
+    from nyasub.core.config import Config
+    from nyasub.sources import ocr
+
+    box = lambda x0, y0, x1, y1: np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], np.float32)
+    img = np.zeros((720, 1280, 3), np.uint8)
+
+    # 1) 空帧清空残留状态
+    state = {"empty": False}
+
+    class FakeEng:
+        def __init__(self):
+            self.raw = []
+
+        def __call__(self, _im):
+            if state["empty"]:
+                return SimpleNamespace(boxes=None, txts=None, scores=None)
+            b = box(580, 0, 1278, 718)
+            self.raw = [(b, "爱", 0.82)]
+            return SimpleNamespace(boxes=[b], txts=["爱"], scores=[0.82])
+
+    eng = FakeEng()
+    assert ocr._detect(eng, img, 0.6) == []
+    assert len(eng.unread) == 1 and len(eng.unread_low) == 1 and len(eng.raw_rects) == 1
+    state["empty"] = True
+    assert ocr._detect(eng, img, 0.6) == []
+    assert eng.raw == [] and eng.unread == [] and eng.unread_low == [] and eng.raw_rects == []
+
+    # 2) 纯 0 分框 1.1s（<1.5s）不进 hints；低分有字迹 1.1s（>=1.0s）进 hints
+    reg_zero, reg_low = [], []
+    r_big = (580.0, 0.0, 1278.0, 718.0)
+    for i in range(11):  # 10fps 下 11 帧 = 1.0s 跨度 + 0.1s 帧宽 = 1.1s
+        t = round(100.0 + i * 0.1, 3)
+        ocr._track_unread(reg_zero, [r_big], t, 0.35, low_rects=())
+        ocr._track_unread(reg_low, [r_big], t, 0.35, low_rects=[r_big])
+    assert ocr._unread_hints(reg_zero, [], 1280, 720, min_dur=1.5, low_min_dur=1.0, fps=10.0) == []
+    hints_low = ocr._unread_hints(reg_low, [], 1280, 720, min_dur=1.5, low_min_dur=1.0, fps=10.0)
+    assert len(hints_low) == 1 and hints_low[0]["start"] == 99.95 and hints_low[0]["end"] == 101.05
+
+    # 3) 中间一帧冲过 0.90 进入 dets 把 unread 切成前后各 0.4s 两半，单帧轨迹被淘汰后并回桥接为完整 1.1s
+    c = Config().ocr.model_dump()
+    regions_split, active, closed = [], [], []
+    nid = 1
+    for i in range(10):  # 221.0 .. 221.9（共 10 帧 = 1.0s 实际覆盖）
+        t = round(221.0 + i * 0.1, 3)
+        if i == 5:  # 221.5s 孤立 1 帧 score=0.92 进 dets（间隔 0.2s，若在 3fps 下间隔 0.67s 则直接断成两截 <1.0s）
+            nid = ocr._step(active, [{"rect": r_big, "text": "爱", "score": 0.92, "vertical": False}], t, nid, 2, lambda: "")
+        else:
+            ocr._track_unread(regions_split, [r_big], t, 0.15, low_rects=[r_big])
+    closed = ocr._rejoin(closed + active)
+    evs = ocr._build_events(closed, c, 10.0, 1280, 720, 3600.0, group_static=False)
+    assert evs == []  # 孤立 1 帧不足 2 帧被 _build_events 丢弃
+    assert len(regions_split) == 2  # 桥接前被切成了前后两段（各 0.4s，单段均不足 1.0s）
+    ocr._fold_dropped_tracks_into_unread(regions_split, closed, c, 10.0, 1280, 720, 0.35)
+    bridged = ocr._unread_hints(regions_split, evs, 1280, 720, min_dur=1.5, low_min_dur=1.0, fps=10.0)
+    assert len(bridged) == 1 and bridged[0]["start"] == 220.95 and bridged[0]["end"] == 221.95
+
+
 

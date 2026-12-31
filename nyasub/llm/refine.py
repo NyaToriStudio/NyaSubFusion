@@ -1619,6 +1619,9 @@ def _apply_frame_misses(frame, key, cands, events, gone, added, aspect, video, w
         if anchor is not None:
             start = round(max(start, min(t, anchor[0]) - 0.8), 3)
             end = round(min(end, max(t, anchor[1]) + 0.8), 3)
+            if end - start < 1.0 <= anchor[1] - anchor[0] <= 10.0:
+                start = round(min(start, anchor[0]), 3)
+                end = round(max(end, anchor[1]), 3)
         else:
             bh = max(1e-6, b[3] - b[1])
             moving_peers = sum(

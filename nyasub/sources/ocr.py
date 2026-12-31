@@ -242,7 +242,14 @@ def _init_scan_engines(c, ocr_lang, roi_w, roi_h):
     return c_eff, r, workers, intra, "CPU", engines
 
 
+LOW_TEXT_SCORE = 0.45  # 本地已认出字迹但分数未达直出线（单字 0.45~0.90、多字 0.45~min_score）的下限
+
+
 def _detect(eng, img, min_score):
+    eng.raw = []
+    eng.unread = []
+    eng.unread_low = []
+    eng.raw_rects = []
     r = eng(img)
     if r is None or r.boxes is None or r.txts is None:
         return []
@@ -263,7 +270,9 @@ def _detect(eng, img, min_score):
             continue
         out.append({"rect": rect, "text": txt, "score": score, "vertical": h > w * 1.5 and len(txt) > 1})
     raw = getattr(eng, "raw", [])
-    eng.unread = _unread(raw, out, img.shape[1], img.shape[0])
+    W, H = img.shape[1], img.shape[0]
+    eng.unread = _unread(raw, out, W, H)
+    eng.unread_low = _unread_low_text(raw, out, W, H)
     eng.raw_rects = _all_raw_rects(raw, out)
     return out
 
@@ -297,16 +306,75 @@ def _unread(raw, dets, W, H):
     return out
 
 
-def _track_unread(regions, rects, t, max_gap):
-    """把每帧认不出字的框按位置连起来（同一处、中间断开不超过 max_gap 秒算一处）。"""
+def _unread_low_text(raw, dets, W, H, min_low=LOW_TEXT_SCORE):
+    """_unread 中本地已实际认出字迹、只是置信度未过直出门槛（单字 0.45~0.90、多字 0.45~min_score）的候选框。"""
+    out = []
+    for box, txt, score in raw:
+        if not norm((txt or "").strip()) or float(score) < min_low:
+            continue
+        xs, ys = box[:, 0], box[:, 1]
+        rect = (float(xs.min()), float(ys.min()), float(xs.max()), float(ys.max()))
+        if any(max(abs(a - b) for a, b in zip(rect, d["rect"])) < 1.5 for d in dets):
+            continue
+        w, h = rect[2] - rect[0], rect[3] - rect[1]
+        if w < 8 or h < 8 or max(w / W, h / H) < UNREAD_MIN:
+            continue
+        out.append(rect)
+    return out
+
+
+def _track_unread(regions, rects, t, max_gap, low_rects=()):
+    """把每帧认不出字（或低分未直出）的框按位置连起来（同一处、中间断开不超过 max_gap 秒算一处）。"""
+    low_set = set(low_rects) if low_rects else ()
     for r in rects:
+        is_low = 1 if (low_set and r in low_set) else 0
         hit = next((g for g in regions if t - g["last"] <= max_gap and _overlap(g["rect"], r) >= 0.5), None)
         if hit is None:
-            regions.append({"rect": r, "start": t, "last": t, "best_t": t})
+            regions.append({"rect": r, "start": t, "last": t, "best_t": t, "low_n": is_low})
             continue
         hit["last"] = t
+        hit["low_n"] = hit.get("low_n", 0) + is_low
         if _area(r) > _area(hit["rect"]):  # 用框得最全的一帧（字逐渐浮现的标题，后面的帧框得大）
             hit["rect"], hit["best_t"] = r, t
+
+
+def _fold_dropped_tracks_into_unread(regions, tracks, c, fps, W, H, max_gap):
+    """把因单帧孤立（len<2）或不足最短时长被 _build_events 丢弃的 dets 轨迹帧并回 unread_regions 并桥接相邻段，
+    防止像片头『愛』那样偶尔 1 帧冲过 0.9 进入 dets 后又因单帧被删，把同一块字的连续时长从中间或首尾掐断。"""
+    half = 0.5 / fps if fps > 0 else 0.0
+    min_dur = float(c["min_duration"])
+    added = False
+    for tr in tracks:
+        start, end = tr.first - half, tr.last + half
+        if len(tr.obs) >= 2 and (end - start >= min_dur - 1e-6 or _clean_short(tr, fps)):
+            continue
+        for t, r, (txt, sc) in zip(tr.times, tr.rects, tr.obs):
+            w, h = r[2] - r[0], r[3] - r[1]
+            if w < 8 or h < 8 or max(w / W, h / H) < UNREAD_MIN:
+                continue
+            is_low = 1 if (norm(txt or "") and float(sc) >= LOW_TEXT_SCORE) else 0
+            regions.append({"rect": r, "start": t, "last": t, "best_t": t, "low_n": is_low})
+            added = True
+    if not added or len(regions) < 2:
+        return
+    regions.sort(key=lambda g: g["start"])
+    merged = []
+    for g in regions:
+        hit = next(
+            (m for m in reversed(merged)
+             if g["start"] <= m["last"] + max_gap and m["start"] <= g["last"] + max_gap
+             and _overlap(m["rect"], g["rect"]) >= 0.5),
+            None,
+        )
+        if hit is None:
+            merged.append(g)
+            continue
+        if _area(g["rect"]) > _area(hit["rect"]):
+            hit["rect"], hit["best_t"] = g["rect"], g["best_t"]
+        hit["start"] = min(hit["start"], g["start"])
+        hit["last"] = max(hit["last"], g["last"])
+        hit["low_n"] = hit.get("low_n", 0) + g.get("low_n", 0)
+    regions[:] = merged
 
 
 def _area(r):
@@ -320,17 +388,25 @@ def _overlap(a, b):
     return ix * iy / min(_area(a), _area(b))
 
 
-def _unread_hints(regions, events, W, H, min_dur):
-    """停留够久、本地也没有别的字盖住的“认不出字”的地方，交给视觉复核看那一帧。"""
+def _unread_hints(regions, events, W, H, min_dur, low_min_dur=None, fps=0.0):
+    """停留够久、本地也没有别的字盖住的“认不出字 / 低分未直出”的地方，交给视觉复核看那一帧。
+    方案 1：本地已认出低分字迹（>=2 帧 score>=0.45）的稳定区域满 low_min_dur（默认 1.0s）即交模型；
+    纯 0 分无字框维持 min_dur（1.5s）过滤树叶、衣服褶子与纹理。"""
+    half = (0.5 / fps) if fps > 0 else 0.0
     out = []
     for g in regions:
-        if g["last"] - g["start"] < min_dur:
+        has_low_text = low_min_dur is not None and g.get("low_n", 0) >= 2
+        span = (g["last"] - g["start"]) + (2 * half if has_low_text else 0.0)
+        need = low_min_dur if has_low_text else min_dur
+        if span < need - 1e-6:
             continue
         r = g["rect"]
         rect = [round(r[0] / W, 4), round(r[1] / H, 4), round(r[2] / W, 4), round(r[3] / H, 4)]
+        s0 = round(max(0.0, g["start"] - half), 3) if half else round(g["start"], 3)
+        e0 = round(g["last"] + half, 3) if half else round(g["last"], 3)
         covered = False
         for e in events:
-            if e["start"] > g["last"] or e["end"] < g["start"]:
+            if e["start"] > e0 or e["end"] < s0:
                 continue
             b = e.get("crop_rect") or e["rect"]
             ix = max(0.0, min(b[2], rect[2]) - max(b[0], rect[0]))
@@ -339,8 +415,7 @@ def _unread_hints(regions, events, W, H, min_dur):
                 covered = True
                 break
         if not covered:
-            out.append({"start": round(g["start"], 3), "end": round(g["last"], 3), "t": round(g["best_t"], 3),
-                        "rect": rect})
+            out.append({"start": s0, "end": e0, "t": round(g["best_t"], 3), "rect": rect})
     return out
 
 
@@ -778,7 +853,7 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
 
     active, closed = [], []
     next_id = 1
-    prev_thumb, prev_gray, prev_dets, prev_blank, prev_raw = None, None, [], [], []
+    prev_thumb, prev_gray, prev_dets, prev_blank, prev_low, prev_raw = None, None, [], [], [], []
     unread_regions = []
     n_frames = n_ocr = 0
     t0 = time.time()
@@ -808,6 +883,7 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
                 try:
                     dets = _detect(eng, img_buf, min_score)
                     blank = list(getattr(eng, "unread", []))
+                    low_blank = list(getattr(eng, "unread_low", []))
                     raw_rects = list(getattr(eng, "raw_rects", [])) or [d["rect"] for d in dets]
                     break
                 except Exception as e:
@@ -836,12 +912,14 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
                 rc = d["rect"]
                 d["rect"] = (rc[0] + roi[0], rc[1] + roi[1], rc[2] + roi[0], rc[3] + roi[1])
             blank = [(rc[0] + roi[0], rc[1] + roi[1], rc[2] + roi[0], rc[3] + roi[1]) for rc in blank]
+            low_blank = [(rc[0] + roi[0], rc[1] + roi[1], rc[2] + roi[0], rc[3] + roi[1]) for rc in low_blank]
             raw_rects = [(rc[0] + roi[0], rc[1] + roi[1], rc[2] + roi[0], rc[3] + roi[1]) for rc in raw_rects]
         if filter_regions:
             dets = [d for d in dets if _in_regions(d["rect"], W, H, include, exclude)]
             blank = [rc for rc in blank if _in_regions(rc, W, H, include, exclude)]
+            low_blank = [rc for rc in low_blank if _in_regions(rc, W, H, include, exclude)]
             raw_rects = [rc for rc in raw_rects if _in_regions(rc, W, H, include, exclude)]
-        return dets, blank, raw_rects
+        return dets, blank, low_blank, raw_rects
 
     def _track_expired(tr, t, thumb, raw_rects):
         dt = t - tr.last
@@ -861,12 +939,12 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
             return True
         return False
 
-    def _consume(idx, t, frame, gray, thumb, dets, blank, raw_rects, was_ocr):
-        nonlocal active, closed, next_id, prev_thumb, prev_gray, prev_dets, prev_blank, prev_raw, n_ocr, last_report
+    def _consume(idx, t, frame, gray, thumb, dets, blank, low_blank, raw_rects, was_ocr):
+        nonlocal active, closed, next_id, prev_thumb, prev_gray, prev_dets, prev_blank, prev_low, prev_raw, n_ocr, last_report
         if was_ocr:
-            prev_thumb, prev_gray, prev_dets, prev_blank, prev_raw = thumb, gray, dets, blank, raw_rects
+            prev_thumb, prev_gray, prev_dets, prev_blank, prev_low, prev_raw = thumb, gray, dets, blank, low_blank, raw_rects
             n_ocr += 1
-        _track_unread(unread_regions, blank, t, static_gap)
+        _track_unread(unread_regions, blank, t, static_gap, low_rects=low_blank)
 
         snap_path = None
 
@@ -900,10 +978,10 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
                 thumb = cv2.resize(gray, (192, 108), interpolation=cv2.INTER_AREA).astype(np.int16)
                 if (c["skip_static"] and prev_thumb is not None and np.percentile(np.abs(thumb - prev_thumb), 99.5) < 8
                         and not _boxes_changed(gray, prev_gray, prev_dets, roi)):
-                    _consume(n_frames, t, frame, gray, thumb, prev_dets, prev_blank, prev_raw, False)
+                    _consume(n_frames, t, frame, gray, thumb, prev_dets, prev_blank, prev_low, prev_raw, False)
                 else:
-                    dets, blank, raw_rects = _run_ocr(np.ascontiguousarray(img))
-                    _consume(n_frames, t, frame, gray, thumb, dets, blank, raw_rects, True)
+                    dets, blank, low_blank, raw_rects = _run_ocr(np.ascontiguousarray(img))
+                    _consume(n_frames, t, frame, gray, thumb, dets, blank, low_blank, raw_rects, True)
         else:
             max_inflight = workers * 2
             pending = deque()
@@ -914,13 +992,13 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
                 idx, t, frame, img, gray, thumb, fut = pending.popleft()
                 check_cancel()
                 if fut is not None:
-                    dets, blank, raw_rects = fut.result()
-                    _consume(idx, t, frame, gray, thumb, dets, blank, raw_rects, True)
+                    dets, blank, low_blank, raw_rects = fut.result()
+                    _consume(idx, t, frame, gray, thumb, dets, blank, low_blank, raw_rects, True)
                 elif prev_gray is not None and not _boxes_changed(gray, prev_gray, prev_dets, roi):
-                    _consume(idx, t, frame, gray, thumb, prev_dets, prev_blank, prev_raw, False)
+                    _consume(idx, t, frame, gray, thumb, prev_dets, prev_blank, prev_low, prev_raw, False)
                 else:
-                    dets, blank, raw_rects = _run_ocr(np.ascontiguousarray(img))
-                    _consume(idx, t, frame, gray, thumb, dets, blank, raw_rects, True)
+                    dets, blank, low_blank, raw_rects = _run_ocr(np.ascontiguousarray(img))
+                    _consume(idx, t, frame, gray, thumb, dets, blank, low_blank, raw_rects, True)
 
             try:
                 for t, frame in frame_iter:
@@ -973,7 +1051,13 @@ def scan(video, info, c, workdir, ocr_lang="japan", unread=None, group_static=Tr
         save_crop(_imread(snap), ev, path)
         ev["crop"] = os.path.relpath(path, workdir).replace("\\", "/")
     if unread is not None:
-        unread += _unread_hints(unread_regions, events, W, H, max(1.5, float(c["min_duration"])))  # 一秒上下的多是纹理、衣服褶子
+        _fold_dropped_tracks_into_unread(unread_regions, closed, c, fps, W, H, static_gap)
+        unread += _unread_hints(
+            unread_regions, events, W, H,
+            min_dur=max(1.5, float(c["min_duration"])),
+            low_min_dur=max(1.0, float(c["min_duration"])),
+            fps=fps,
+        )
     if not c.get("keep_frames"):
         shutil.rmtree(frames_dir, ignore_errors=True)
     return events
