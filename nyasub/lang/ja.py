@@ -138,6 +138,11 @@ class Japanese(LanguagePack):
             return super().phonetic_tokens(text)
         return list(res)
 
+    def content_key(self, text: str) -> str:
+        toks = [p for _, _, _, p, pos in self.phonetic_tokens(text)
+                if p and pos not in ("助詞", "助動詞", "補助記号", "記号", "感動詞", "空白")]
+        return "".join(toks) or self.phonetic_norm(text)
+
     def leftover(self, text: str, orig: str = "") -> bool:
         if super().leftover(text, orig):
             return True

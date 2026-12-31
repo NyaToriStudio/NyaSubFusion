@@ -349,3 +349,60 @@ def test_relisten_one_prefers_vocals_wav_with_loudnorm(tmp_path, monkeypatch):
     assert enc_calls and enc_calls[0][0] == str(vocals_wav)
     assert enc_calls[0][1] and "loudnorm" in enc_calls[0][1]
     assert "人声分离音轨" in seen_user[0]
+
+
+def test_multilingual_turn_containment_speaker_align_and_organize_repeat_boundary():
+    """议题 4 回归（日/英/中/韩多语言通用）：
+    1. 短回答字幕补充语法虚词（「大阪。」→「大阪から」、"Osaka."→"From Osaka"、「大阪。」→「从大阪」、"오사카."→"오사카에서"）且挂屏延续至下一轮说话时，
+       _match_asr 按双向实词对等度 + 话轮落入包裹度绑定原说话人 S16，绝不被停留尾段接话复述的记者 S11 抢走说话人；
+    2. 日语 fuse 实片场景（#375）：o990 绑定 S16 并一对一核销 a509（「大阪。」），记者接话 a510（「大阪から見に来る。」，S11）完整保留进 organize；
+    3. organize / chunk 提示词明确区分“同人同轮被浓缩覆盖/口头叠词 -> drop”与“换人接话复述 & 同人停顿后另起一遍 -> 保留”。"""
+    from nyasub.fusion.fuse import _match_asr, fuse
+    from nyasub.llm import prompts
+
+    # 1) 日/英/中/韩四语种统一通过 LanguagePack.content_key + 话轮包裹度命中首发回答者 S16
+    cases = [
+        ("ja", "大阪から", "大阪。", "大阪から見に来る。"),
+        ("en", "From Osaka", "Osaka.", "You came all the way from Osaka."),
+        ("zh-Hans", "从大阪", "大阪。", "从大阪专门过来看的。"),
+        ("ko", "오사카에서", "오사카.", "오사카에서 보러 온다."),
+    ]
+    for code, sub_txt, ans_txt, echo_txt in cases:
+        pk = lang.get(code)
+        assert pk.content_key(sub_txt) == pk.content_key(ans_txt), code
+        sub_it = {"id": "o1", "src": "ocr", "start": 10.25, "end": 11.75, "text": sub_txt}
+        asr_segs = [
+            {"id": "a1", "start": 10.32, "end": 10.74, "speaker": "S16", "text": ans_txt},
+            {"id": "a2", "start": 11.06, "end": 12.06, "speaker": "S11", "text": echo_txt},
+        ]
+        _, spk, _ = _match_asr(sub_it, asr_segs, slack=0.5, pack=pk)
+        assert spk == "S16", f"{code} misassigned speaker to {spk}"
+
+    # 2) 仙台 #375 完整 fuse 链路回放
+    cfg = config.Config()
+    ja = lang.get("ja")
+    ocr_evs = [
+        {"id": "o989", "start": 2140.548, "end": 2142.248, "text": "毎年見に来る", "text_local": "毎年見に来る",
+         "kind": "caption", "zone": "bottom", "rect": [0.4156, 0.8889, 0.5844, 0.9528], "score": 0.997},
+        {"id": "o990", "start": 2142.248, "end": 2143.748, "text": "大阪から", "text_local": "大阪から",
+         "kind": "caption", "zone": "bottom", "rect": [0.4414, 0.8889, 0.5578, 0.9542], "score": 1.0},
+    ]
+    asr_evs = [
+        {"id": "a507", "start": 2140.679, "end": 2141.579, "speaker": "S16", "text": "毎年見に来る。"},
+        {"id": "a508", "start": 2141.639, "end": 2142.179, "speaker": "S11", "text": "どちらから？"},
+        {"id": "a509", "start": 2142.319, "end": 2142.739, "speaker": "S16", "text": "大阪。"},
+        {"id": "a510", "start": 2143.059, "end": 2144.059, "speaker": "S11", "text": "大阪から見に来る。"},
+    ]
+    out = fuse([], ocr_evs, asr_evs, cfg.fusion.model_dump(), ja, 3600)
+    by_id = {it["id"]: it for it in out["items"]}
+    assert by_id["o990"]["speaker"] == "S16"
+    assert "a509" not in by_id  # 大姐原声「大阪。」已由同说话人补充画面字「大阪から」一对一核销
+    assert "a508" in by_id and by_id["a508"]["speaker"] == "S11"
+    assert "a510" in by_id and by_id["a510"]["speaker"] == "S11"  # 记者接话完整保留，且与 o990(S16) 说话人分明
+
+    # 3) organize 提示词同时护住跨人复述与同人另起一遍重复
+    org_sys = prompts.organize_system(ja, "")
+    assert "另一位说话人紧接前文做出的反问、确认或感叹复述" in org_sys
+    assert "同一说话人在前一句说完停顿后、时间错开另起一遍" in org_sys
+    assert "同一说话人在同一轮发言内已被同期字幕或画面字覆盖/浓缩" in org_sys
+

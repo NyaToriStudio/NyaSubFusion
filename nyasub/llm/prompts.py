@@ -156,6 +156,14 @@ def _sound_annotation_rule(num: int, with_tr: bool = False) -> str:
     )
 
 
+_ASR_REPEAT_RULE = (
+    "5. 语音识别条目：确实有意义、而且画面和字幕里都没有覆盖的台词、独白或歌词（歌曲标为 song），单独成一条 cue：\n"
+    "   - 必须保留的真实对话互动或重复：① 另一位说话人紧接前文做出的反问、确认或感叹复述（例如受访者说完一句画面字、该画面字仍在挂屏停留尾段时，采访者接话重复或延展其中词句），属于真实的对话轮次，必须保留为独立 cue；② 同一说话人在前一句说完停顿后、时间错开另起一遍的真实重复呼唤或强调（且无第二条字幕覆盖时），也保留为独立 cue。\n"
+    "   - 放进 drop 的情况：仅限同一说话人在同一轮发言内已被同期字幕或画面字覆盖/浓缩的原声（如同一句里的口头叠词、已被长句字幕概括的同句碎段）、无实质内容的单字附和（如「うん」「ええ」「はい」「ね」/"
+    '"yeah"/"uh-huh"）、听错乱码与背景噪音。'
+)
+
+
 def chunk_system(src, tgt, context: str, tgt_opts: dict, synopsis: str = "",
                  skip_sound_annotations: bool = False, asr_only: bool = False, content_kind: str = "auto") -> str:
     notes = src.prompt_source_notes()
@@ -173,8 +181,7 @@ def chunk_system(src, tgt, context: str, tgt_opts: dict, synopsis: str = "",
     rule5 = (
         "5. 语音识别条目是本集唯一主来源：正常台词、独白、外语短句和歌词都应保留成 cue；"
         "只把明显的纯噪音、无意义单字拟声、或确凿的识别幻觉放进 drop，不要因为语句略生硬或夹杂外语就轻易丢弃。"
-        if asr_only else
-        "5. 语音识别条目：确实有意义、而且画面和字幕里都没有的台词、独白或歌词（歌曲标为 song），单独成一条 cue；与前后字幕重复、听错、噪音、无意义的，放进 drop。"
+        if asr_only else _ASR_REPEAT_RULE
     )
     return f"""你是资深{src.name}→{tgt.name}影视字幕译者兼校对。背景资料：
 {_background(context, synopsis)}
@@ -366,8 +373,7 @@ def organize_system(src, context: str, synopsis: str = "",
     rule5 = (
         "5. 语音识别条目是本集唯一主来源：正常台词、独白、外语短句和歌词都应保留成 cue；"
         "只把明显的纯噪音、无意义单字拟声、或确凿的识别幻觉放进 drop，不要因为语句略生硬或夹杂外语就轻易丢弃。"
-        if asr_only else
-        "5. 语音识别条目：确实有意义、而且画面和字幕里都没有的台词、独白或歌词（歌曲标为 song），单独成一条 cue；与前后字幕重复、听错、噪音、无意义的，放进 drop。"
+        if asr_only else _ASR_REPEAT_RULE
     )
     same_src_rule = (
         "   画面字（o*）前后几条各自成一条 cue，不要把先后出现的画面字强行合并；\n"

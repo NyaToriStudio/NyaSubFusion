@@ -3,6 +3,14 @@ import re
 from .base import LINE_RULES, LanguagePack
 
 
+_EN_FUNC = frozenset({
+    "a", "an", "the", "from", "to", "in", "at", "of", "on", "for", "by", "with", "about", "into", "onto",
+    "is", "am", "are", "was", "were", "be", "been", "being", "do", "does", "did",
+    "and", "or", "but", "so", "oh", "ah", "um", "uh", "well", "yeah", "yes",
+})
+_KO_PARTICLES = ("에서", "부터", "까지", "에게", "한테", "으로", "이라", "라고", "은", "는", "이", "가", "을", "를", "도", "만", "에", "로", "와", "과", "요")
+
+
 class English(LanguagePack):
     code = "en"
     name = "英语"
@@ -14,6 +22,11 @@ class English(LanguagePack):
     hallucinations = ("Thanks for watching", "Please subscribe", "Subtitles by")
     meaningful = re.compile(r"[A-Za-z]{2,}")
     foreign = re.compile(r"[ぁ-ゖァ-ヺ㐀-鿿가-힣]")
+
+    def content_key(self, text: str) -> str:
+        all_w = [p for _, _, _, p, _ in self.phonetic_tokens(text) if p]
+        kept = [w for w in all_w if w not in _EN_FUNC]
+        return " ".join(kept or all_w)
 
     def prompt_lexicon_rules(self) -> str:
         return ("用词与专名规范：严格使用标准英语拼写、地道母语影视/纪录片词汇与国际通行官方英文译名/标准罗马字"
@@ -35,6 +48,23 @@ class Korean(LanguagePack):
     word_based = True
     meaningful = re.compile(r"[가-힣]")
     foreign = re.compile(r"[ぁ-ゖァ-ヺ㐀-鿿]")
+
+    def content_key(self, text: str) -> str:
+        from ..textutil import norm
+
+        words = [re.sub(r"[^\w가-힣]", "", w) for w in (text or "").split()]
+        stems = []
+        for w in words:
+            if not w:
+                continue
+            for sfx in _KO_PARTICLES:
+                if len(w) > len(sfx) and w.endswith(sfx):
+                    w = w[:-len(sfx)]
+                    break
+            nw = norm(w)
+            if nw:
+                stems.append(nw)
+        return "".join(stems) or self.phonetic_norm(text)
 
     def prompt_lexicon_rules(self) -> str:
         return ("用词与专名规范：严格遵循现代韩语标准正字法（한글 맞춤법）与韩国国立国语院外来语表记规范"

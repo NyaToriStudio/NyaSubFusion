@@ -34,6 +34,9 @@ def _words(text):
     return tuple(jieba.lcut(text, HMM=True))
 
 
+_ZH_FUNC = _ATTACHED | {"从", "在", "把", "被", "给", "往", "向", "于", "噢", "哦", "嗯", "啊", "呃", "唉", "呀"}
+
+
 class Chinese(LanguagePack):
     """简体中文。选项：comma_to_space（句中逗号句号换成空格，默认开）、line_chars。"""
     code = "zh-Hans"
@@ -90,6 +93,17 @@ class Chinese(LanguagePack):
 
     def normalize_orthography(self, text: str) -> str:
         return orthography.normalize_zh_hans(text)
+
+    def content_key(self, text: str) -> str:
+        from ..textutil import norm
+
+        ws = _words(text or "")
+        if ws:
+            kept = [norm(w) for w in ws if w not in _ZH_FUNC and norm(w)]
+            if kept:
+                return "".join(kept)
+        kept_ch = [norm(ch) for ch in (text or "") if ch not in _ZH_FUNC and norm(ch)]
+        return "".join(kept_ch) or self.phonetic_norm(text)
 
     def prompt_lexicon_rules(self) -> str:
         return ("用词与正字法规范："

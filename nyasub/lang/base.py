@@ -83,6 +83,11 @@ class LanguagePack:
 
         return "".join(p for _, _, _, p, _ in self.phonetic_tokens(text)) or norm(text)
 
+    def content_key(self, text: str) -> str:
+        """提取剥离语法虚词（助词/介词/冠词/语气词）后的核心实词归一化键，供多语言字幕补充虚词时的双向话轮对等匹配；
+        若整句全为虚词则自动回退为整句 phonetic_norm。"""
+        return self.phonetic_norm(text)
+
     # ---------- 给大模型的说明 ----------
     def prompt_source_notes(self, with_tr=True) -> str:
         """作为源语言时，给大模型的额外说明（字幕习惯、方言等）。"""

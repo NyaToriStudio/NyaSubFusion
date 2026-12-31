@@ -560,11 +560,13 @@ def _group_layout_cards(ocr_events):
     return out
 
 
-def _match_asr(item, asr, slack=0.5):
+def _match_asr(item, asr, slack=0.5, pack=None):
     """把一条字幕 / 画面字对齐到同期最匹配的语音段（ASR）。
     返回 (matched_asr_list, speaker_or_None, word_start_or_None)。
-    - speaker 直接复用 ASR 声纹/角色标注，避免用脆弱启发式猜说话人；
-    - word_start 优先定位该条目自身文字在 ASR 词级时间戳里的起点，防止后半句画面字被向前吸附到前半句字幕之前。"""
+    - 兼顾单向覆盖与剥离各语言语法虚词后的双向实词对等度（F1），正确识别节目组为短回答补充助词/介词（如「大阪。」→「大阪から」、
+      "Osaka." → "From Osaka"），避免被后半程包含该词组但多出完整谓语的另一句接话截胡；
+    - 结合语音自身落入字幕区间的包裹度（a_in_item）与话轮先后关系，区分真实说话期与短句字幕挂屏阅读停留尾段；
+    - speaker 直接复用 ASR 声纹/角色标注；word_start 优先定位条目文字在 ASR 词级时间戳里的起点。"""
     hits = [a for a in asr if overlap(a["start"] - slack, a["end"] + slack, item["start"], item["end"]) > 0]
     if not hits:
         return [], None, None
@@ -572,17 +574,31 @@ def _match_asr(item, asr, slack=0.5):
     nt = norm(txt)
     if not nt:
         return [], None, None
+    ck_item = pack.content_key(txt) if pack is not None else (norm(_content(txt)) or nt)
+    i_dur = max(0.1, item["end"] - item["start"])
     scored = []
     for a in hits:
         ov = overlap(a["start"], a["end"], item["start"], item["end"])
+        a_dur = max(0.1, a["end"] - a["start"])
+        a_in_item = ov / a_dur
         if len(nt) < 2:
             if ov > 0 and (full_sim(txt, a["text"]) >= 80 or nt in norm(a["text"])):
-                scored.append((80.0 + ov * 10, ov, a))
+                scored.append((80.0 + a_in_item * 15.0 + ov * 5.0, ov, a))
             continue
         s = sim(txt, a["text"])
         c_cov = covered(txt, a["text"])
-        if s >= 65 or c_cov >= 0.5:
-            scored.append((max(s, c_cov * 100.0) + ov * 10, ov, a))
+        f_sim = full_sim(txt, a["text"])
+        ck_a = pack.content_key(a["text"]) if pack is not None else (norm(_content(a["text"])) or norm(a["text"]))
+        cf1 = full_sim(ck_item, ck_a) if (ck_item and ck_a) else f_sim
+        if s >= 65 or c_cov >= 0.5 or cf1 >= 70:
+            lex = 0.55 * max(s, c_cov * 100.0) + 0.45 * max(cf1, f_sim)
+            has_prior_turn = any(
+                o_a is not a and o_a["end"] <= a["start"] + 0.05
+                and overlap(o_a["start"], o_a["end"], item["start"], item["end"]) >= 0.7 * max(0.1, o_a["end"] - o_a["start"])
+                for o_a in hits
+            )
+            tail_pen = 18.0 if (has_prior_turn and a["start"] >= item["start"] + 0.45 * i_dur and a["end"] > item["end"] + 0.15) else 0.0
+            scored.append((lex + 16.0 * a_in_item + 6.0 * ov - tail_pen, ov, a))
     if not scored:
         return [], None, None
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -1000,7 +1016,7 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
     # 放音乐时的歌声歌词或漏打的对话正常放行，交由 organize 结合上下文判断去留。
     n_music = len(subs) - len(sub_items)
     for c in sub_items:
-        m_asr, c_spk, _ = _match_asr(c, asr, slack=0.6)
+        m_asr, c_spk, _ = _match_asr(c, asr, slack=0.6, pack=pack)
         c["_asr_ids"] = {a["id"] for a in m_asr}
         if c_spk and not c.get("speaker"):
             c["speaker"] = c_spk
@@ -1010,7 +1026,7 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
     ocr_items = []
     for e in ocr_events:
         e.pop("dup_of", None)
-        m_asr, e_spk, w_start = _match_asr(e, asr, slack=0.5)
+        m_asr, e_spk, w_start = _match_asr(e, asr, slack=0.5, pack=pack)
         e_asr_ids = {a["id"] for a in m_asr}
         hit, _ = _concat(sub_items, e["start"], e["end"], slack=1.0)
         # 对得上的字幕得和画面字同时在屏幕上：前后差一点、只是靠时间余量带进来的（画面字消失后才说的
