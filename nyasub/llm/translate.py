@@ -48,18 +48,21 @@ def _timing(srcs, orig=""):
     """定时间用的来源：
     1) 没说话的字幕（♬〜、（笑い声））常常一挂十几秒，和别的来源并在一起时不算，免得把整条拉长；
     2) 说话台词硬字幕（ocr）或自带字幕（subs）与同句语音（asr）合并去重时，若非 asr 来源已完整覆盖该条原文（>=80%），
-       起止时间严格锚定画面硬字幕/自带字幕，避免语音前后气音把画面硬字幕的对齐时间拉歪；
-       若语音补齐了未打字幕的另半句（如未完句 subs + 续接尾句 asr），则保留语音一起计算完整起止时间。"""
+       且不存在补全缺字句尾的语音（completes_sub 或原文末尾含非 asr 未覆盖词），起止时间严格锚定画面硬字幕/自带字幕，
+       避免语音前后气音把画面硬字幕的对齐时间拉歪；
+       若语音补齐了未打字幕的句尾缺字或另半句（如缺字 subs + completes_sub 句尾 asr），则保留语音一起计算完整起止时间。"""
     from ..fusion.fuse import spoken
 
     said = [s for s in srcs if s["src"] not in SPEECH or spoken(s["text"])]
     base = said or srcs
     non_asr = [s for s in base if s["src"] != "asr"]
-    has_asr = any(s["src"] == "asr" for s in base)
-    if non_asr and has_asr and orig:
+    asr_srcs = [s for s in base if s["src"] == "asr"]
+    if non_asr and asr_srcs and orig and not any(s.get("completes_sub") for s in asr_srcs):
         clean_orig = orig.replace("｜", "").strip()
         non_asr_txt = "\n".join(s.get("text") or "" for s in non_asr)
-        if clean_orig and covered(clean_orig, non_asr_txt) >= 0.80:
+        c_norm, na_norm = norm(clean_orig), norm(non_asr_txt)
+        tail_completed = len(c_norm) >= len(na_norm) + 2 and bool(na_norm) and c_norm[-2:] not in na_norm[-4:]
+        if clean_orig and not tail_completed and covered(clean_orig, non_asr_txt) >= 0.80:
             return non_asr
     return base
 
@@ -264,6 +267,7 @@ def apply_result(chunk, result, tgt, src_lang, *, skip_sound_annotations=False, 
             continue
         orig = keep_subs_lines(srcs, keep_subs_wording(srcs, orig))
         tr = (c.get("tr") or c.get("zh") or "").strip()
+        orig, tr = _clean_completed_sub_seam(srcs, orig, tr, src_lang, tgt)
         srcs, orig, tr, split = split_unspoken(srcs, orig, tr)
         srcs, loose = split_orphans(srcs, orig)
         labels = None if has_visual else split_labels(srcs, c.get("type"))
@@ -278,6 +282,40 @@ def apply_result(chunk, result, tgt, src_lang, *, skip_sound_annotations=False, 
         if d in by_id:
             seen.add(d)
     return cues, [i for i in by_id if i not in seen]
+
+
+def _clean_completed_sub_seam(srcs, orig, tr, src_lang, tgt_code=""):
+    """当自带字幕（subs）与标有 completes_sub 的句尾缺字语音（asr）合并补全为同一句（不含画面硬字幕来源），
+    且合并后整句在一屏两行容量以内时，确定性清除模型可能残留在两来源衔接处的省字省略号与“｜”分屏符
+    （例如「地元で代々　酒屋を経営する…｜相馬康穣さん。」→「地元で代々　酒屋を経営する相馬康穣さん。」）。"""
+    if not orig or any(s["src"] in SCREEN for s in srcs):
+        return orig, tr
+    sub_ids = {s["id"] for s in srcs if s["src"] == "subs"}
+    comp_asrs = [s for s in srcs if s["src"] == "asr" and s.get("completes_sub") in sub_ids]
+    if not sub_ids or not comp_asrs:
+        return orig, tr
+    src_pack = lang.get(src_lang)
+    if len(norm(orig.replace("｜", ""))) > 2 * src_pack.line_chars + 6:
+        return orig, tr
+    # 1) 仅清除两段衔接分界“｜”紧邻的省字省略号与“｜”分屏符（保留句中原本就有的停顿省略号，如「派手… 派手というか」）
+    new_orig = orig
+    if "｜" in new_orig and len(new_orig.split("｜")) == 2:
+        p0, p1 = new_orig.split("｜")
+        if len(norm(p1)) <= max(14, max(len(norm(a["text"])) for a in comp_asrs) + 2):
+            p0_clean = re.sub(r"(?:[…‥⋯]+|\.{2,})\s*$", "", p0.rstrip())
+            new_orig = p0_clean + p1.lstrip()
+    # 2) 无“｜”但原 subs 末尾确有省字省略号、模型拼接时把「…」原样留在了补全词前面（如「…納めるのが…御用達。」）
+    for s in srcs:
+        if s["src"] == "subs" and re.search(r"(?:[…‥⋯]+|\.{2,})\s*$", s["text"]):
+            stem = re.sub(r"(?:[…‥⋯]+|\.{2,})\s*$", "", s["text"]).split("\n")[-1].strip()
+            if len(stem) >= 2:
+                new_orig = re.sub(re.escape(stem) + r"\s*(?:[…‥⋯]+|\.{2,})\s*(?=\S)", stem, new_orig)
+    if tr and "｜" in orig and "｜" not in new_orig and len(tr.split("｜")) == 2:
+        tp0, tp1 = tr.split("｜")
+        tp0 = re.sub(r"(?:[…‥⋯]+|\.{2,})\s*$", "", tp0.rstrip())
+        join = " " if (tgt_code and lang.get(tgt_code).word_based) else ""
+        tr = tp0 + join + tp1.lstrip()
+    return new_orig, tr
 
 
 def split_unspoken(srcs, orig, tr):

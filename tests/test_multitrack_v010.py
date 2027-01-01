@@ -470,3 +470,94 @@ def test_fuse_ocr_never_pre_deletes_asr_and_dialogue_merge_anchors_hardsub_timin
     assert (by_src[("c217", "a411")]["start"], by_src[("c217", "a411")]["end"]) == (1768.63, by_id["a411"]["end"])
     assert by_src[("o2381",)]["type"] == "info" and by_src[("a881",)]["type"] == "narration"
 
+
+def test_fuse_and_organize_complete_sub_missing_tail_without_punctuation_reliance():
+    """御用達と献上品集 #23 / #101 / #114 / #346 回归（广播字幕因画面已有字而缺字补全 + info 独立显示）：
+    1. 不依赖「…」等标点规矩：无论广播字幕末尾带「…」还是无任何标点，只要 subs 自身末尾读音已耗尽、
+       同句原声紧接着念出的未核销尾音被同期画面字（含单词卡、人名条、多行头衔名牌）读音印证，
+       fuse 均能切出 2~3 字短尾词并标注 completes_sub（豁免该条 subs 自身的拉长挂屏覆盖，同时仍拦住被下一条 subs 覆盖的片段）；
+    2. 真留白句（如「こちらは…。」原声自身停顿无连续尾词）不误触发；
+    3. organize + apply_result：
+       - 情况 A（subs 时间已覆盖整句音频，如 #23「御用達」）：补全为单屏完整句，info「御用達」独立共存；
+       - 情况 B（subs 提前结束未覆盖尾音，如 #101「小八豆」3 字仅占 14%）：_timing 不因 >=80% 阈值误裁尾音，
+         结束时间自然延续到尾词念完（588.22s，不被 info 挂屏拉到 590.25s），且自动清除模型残留的「…｜」断屏。"""
+    ja = lang.get("ja")
+    subs = [
+        # 情况 A：c17 挂屏至 122.87s 覆盖了整句音频，句尾 3 字「御用達」被省掉（哪怕不带「…」也同样能检出）
+        {"id": "c17", "start": 118.00, "end": 122.87, "text": "ちなみに\n金銭などと引き換えに納めるのが"},
+        # 真留白反例：c23 原声只念了「こちらは、」，停顿 4 秒后下一条 c24 才揭晓
+        {"id": "c23", "start": 166.27, "end": 168.73, "text": "こちらは…。"},
+        {"id": "c24", "start": 170.93, "end": 173.47, "text": "「御ちまき司」。"},
+        # 情况 B：c78 在念出 3 字「小八豆」前提前于 587.40s 结束
+        {"id": "c78", "start": 583.13, "end": 587.40, "text": "もやしの品種は　大鰐在来\n風味豊かな…"},
+        # 多行头衔名牌 + 逗号断段场景：c241 + a486a/a486b 紧接（间隔 0.34s），画面字为两行「初代藩主\n鍋島勝茂」
+        {"id": "c241", "start": 1946.13, "end": 1950.40, "text": "関ヶ原の戦いで　反徳川方についた"},
+    ]
+    ocr = [
+        _ocr("o110", 118.05, 124.15, "御用達", rect=(0.715, 0.818, 0.914, 0.933)),
+        _ocr("o617", 586.75, 590.25, "小八豆", rect=(0.442, 0.884, 0.557, 0.954)),
+        _ocr("o1304", 1945.95, 1953.85, "初代藩主\n鍋島勝茂", rect=(0.72, 0.78, 0.92, 0.93), lines=2),
+    ]
+    asr = [
+        {
+            "id": "a34", "start": 118.29, "end": 123.13, "speaker": "解说1",
+            "text": "ちなみに、金銭などと引き換えに納めるのが御用達。",
+            "words": [
+                {"w": "ちなみに、金銭などと引き換えに納めるのが", "s": 118.29, "e": 121.85},
+                {"w": "御用達。", "s": 122.21, "e": 123.13},
+            ],
+        },
+        {"id": "a41", "start": 166.46, "end": 167.16, "speaker": "解说1", "text": "こちらは、"},
+        {"id": "a42", "start": 171.18, "end": 172.52, "speaker": "解说1", "text": "御ちまき司。"},
+        {
+            "id": "a137", "start": 583.29, "end": 588.22, "speaker": "解说2",
+            "text": "もやしの品種は大鰐在来、風味豊かな小八豆。",
+            "words": [
+                {"w": "もやしの品種は大鰐在来、風味豊かな", "s": 583.29, "e": 587.38},
+                {"w": "小八豆。", "s": 587.54, "e": 588.22},
+            ],
+        },
+        {"id": "a486a", "start": 1946.22, "end": 1950.00, "speaker": "解说2", "text": "関ヶ原の戦いで反徳川方についた、"},
+        {"id": "a486b", "start": 1950.34, "end": 1951.36, "speaker": "解说2", "text": "鍋島勝茂。"},
+    ]
+
+    out = fuse(subs, ocr, asr, FUSION, ja, 3600.0)
+    by_id = {it["id"]: it for it in out["items"]}
+
+    # 1) 情况 A / 情况 B / 逗号断段多行名牌均精准切出缺字尾段并标 completes_sub；真留白句 a41/a42 完全核销不乱切
+    assert "a41" not in by_id and "a42" not in by_id and "a486a" not in by_id
+    assert by_id["a34"]["text"] == "御用達。" and by_id["a34"].get("completes_sub") == "c17"
+    assert "御用達" in (by_id["c17"].get("asr_hint") or "")
+    assert by_id["a137"]["text"] == "小八豆。" and by_id["a137"].get("completes_sub") == "c78"
+    assert by_id["a486b"]["text"] == "鍋島勝茂。" and by_id["a486b"].get("completes_sub") == "c241"
+    assert "接续前句缺字字幕 c17" in prompts.item_line(by_id["a34"])
+
+    # 2) apply_result 校验：info 独立保留；说话字幕去「…｜」成完整单屏句，且情况 B 时间延长到 588.22s（而非 587.40s 或 590.25s）
+    chunk = [by_id["c17"], by_id["o110"], by_id["a34"], by_id["c78"], by_id["o617"], by_id["a137"]]
+    res = {
+        "cues": [
+            {"src": ["c17", "a34"], "type": "narration", "orig": "ちなみに / 金銭などと引き換えに納めるのが御用達。"},
+            {"src": ["o110"], "type": "info", "orig": "御用達"},
+            # 模拟模型仍残留「…｜」分屏：确定性后处理应清理为完整单屏句，保留句内正常换行
+            {"src": ["c78", "a137"], "type": "narration", "orig": "もやしの品種は　大鰐在来 / 風味豊かな…｜小八豆。"},
+            {"src": ["o617"], "type": "info", "orig": "小八豆"},
+        ],
+        "drop": [],
+    }
+    cues, missing = translate.apply_result(chunk, res, "zh-Hans", "ja", has_visual=True)
+    assert not missing
+    by_src = {tuple(c["sources"]): c for c in cues}
+
+    q23 = by_src[("c17", "a34")]
+    assert q23["orig"]["text"] == "ちなみに\n金銭などと引き換えに納めるのが御用達。"
+    assert "｜" not in q23["orig"]["text"] and not q23["onscreen"]
+    assert (q23["start"], q23["end"]) == (118.00, 123.13)
+    assert by_src[("o110",)]["type"] == "info" and by_src[("o110",)]["orig"]["text"] == "御用達"
+
+    q101 = by_src[("c78", "a137")]
+    assert q101["orig"]["text"] == "もやしの品種は　大鰐在来\n風味豊かな小八豆。"
+    assert "｜" not in q101["orig"]["text"] and "…" not in q101["orig"]["text"]
+    assert (q101["start"], q101["end"]) == (583.13, 588.22)
+    assert by_src[("o617",)]["type"] == "info" and by_src[("o617",)]["end"] == 590.25
+
+
