@@ -95,9 +95,18 @@ def _rect_union(rects):
             max(r[2] for r in rects), max(r[3] for r in rects)]
 
 
+def _boxes_near(r, b):
+    """两块画面字框是否在空间上真正相邻（上下紧挨的多行、左右紧挨的同行两段或紧邻多列；隔着大半个屏幕的远框返回 False）。"""
+    gap = max(b[3] - b[1], r[3] - r[1], 0.02) * 1.5
+    same_row = min(r[3], b[3]) - max(r[1], b[1]) >= 0.5 * min(r[3] - r[1], b[3] - b[1])
+    same_row_close = same_row and r[0] < b[2] + 0.12 and b[0] < r[2] + 0.12
+    return same_row_close or (r[0] < b[2] + gap and b[0] < r[2] + gap and r[1] < b[3] + gap and b[1] < r[3] + gap)
+
+
 def _resolve_ocr_near(cue, ocr_rects, span=None):
     """为 onscreen=True 的台词/旁白自动解析要绑定的原画面硬字幕框。
-    span=(t0, t1) 时优先取与该段时间重叠的来源框；找不到再退回整条来源框并集。"""
+    span=(t0, t1) 时优先取与该段时间重叠的来源框；多来源框以（置信度 × 面积）最大的主框为锚，
+    仅并入空间真正紧邻的同块框（如逐行渐显的上下两行或同行左右两半），绝不把跨屏孤立小框并进来撑成通天大框。"""
     if not ocr_rects or not cue.get("onscreen"):
         return None
     if cue.get("near") is False or cue.get("near") == "bottom":
@@ -114,13 +123,20 @@ def _resolve_ocr_near(cue, ocr_rects, span=None):
         hit = [b for b in cands if min(b["end"], t1) - max(b["start"], t0) > 0.1]
         if hit:
             cands = hit
-    rects = [_rect_box(b["rect"]) for b in cands]
-    if len(rects) == 1:
-        return rects[0]
-    # 两个相邻来源框取并集；更多框时取最大主框避免跨屏拉扯
-    if len(rects) == 2:
-        return _rect_union(rects)
-    return max(rects, key=lambda r: (r[2] - r[0]) * (r[3] - r[1]))
+    scored = [(b, _rect_box(b["rect"])) for b in cands]
+    if len(scored) == 1:
+        return scored[0][1]
+    area = lambda r: max(1e-6, (r[2] - r[0]) * (r[3] - r[1]))
+    best_b, best_r = max(scored, key=lambda x: float(x[0].get("ocr_score", x[0].get("score", 1.0)) or 1.0) * area(x[1]))
+    group = [best_r]
+    rest = [r for b, r in scored if b is not best_b]
+    while True:
+        add = [r for r in rest if any(_boxes_near(r, g) for g in group)]
+        if not add:
+            break
+        group.extend(add)
+        rest = [r for r in rest if r not in add]
+    return _rect_union(group)
 
 
 _BOTTOM_SPEECH_BAND = [0.15, 0.72, 0.85, 0.98]

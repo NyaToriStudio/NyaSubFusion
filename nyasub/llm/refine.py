@@ -115,14 +115,14 @@ RECHECK_SYSTEM = """你是影视节目的画面文字校对员。给你视频画
 输出 JSON：{"text": "原文"}"""
 
 UNSEEN_RECHECK_SYSTEM = f"""你是影视节目的画面文字校对员。给你同一处文字的整帧定位图与高清放大特写：
-- 第一张是「整帧画面（红框标出目标位置）」，红框标出了需要判断的那一处文字在全屏中的位置；
+- 第一张是「整帧画面（红框标出目标位置）」，仅用于观察红框所在物体在全屏中的位置、载体与版面构图（画面别处已识别的其他文字区域可能已涂灰遮挡）；
 - 后面一到两张是「红框处的放大特写」（若给了前段、后段两个时刻，供你对照移动背景排除花纹/光斑干扰）。
 请结合整帧与特写完成两件事：
-1. text：看放大特写，严格逐字忠实转写红框中间那一块文字（一行或几行字幕、一列或几列竖排字、一个标题、招牌上的一组字），边上露出来的红框外别处文字不要写。
+1. text：必须且只能看「红框处的放大特写」，严格逐字忠实转写红框中间那一块文字（一行或几行字幕、一列或几列竖排字、一个标题、招牌上的一组字）；严禁抄录整帧参考图上红框以外任何其他位置的文字，特写边上露出来的无关残字也不要写。
    - 只看真实笔画结构（严禁看背景景物猜字）：严禁根据背景里的景物联想猜字；若红框内只是屋顶瓦片、窗格、格栅、栏杆、树枝等重复几何纹理而非真实文字，直接输出空字符串；
    - 逐字忠实印字（严禁语法脑补）：方言、口语省略助词（如不带「と」「は」「を」）、特殊词尾、异体字、浊点都必须 100% 照图上真实笔画原样转写，严禁按标准语语法自行补字或改写成常见词；
    - 同一块内的多行或多列文字（含错位排版）：按该语言与该版面自然的阅读顺序，先把当前行/列完整读完再接下一行/列，用 " / " 分隔，不要中途跨列跳读或漏掉列尾及两列间的连接小字；
-   - 振假名（标读音的小字）不要转写；看不清真实笔画就输出空字符串，绝不猜测。
+   - 振假名（标读音的小字）不要转写；若放大特写内字迹模糊看不清真实笔画，必须输出空字符串，绝不猜测或借用画面别处文字。
 2. kind：必须看「整帧画面」中红框所在的位置、载体与全屏版面构图来判断这处文字是哪一类（严禁仅凭局部特写猜测）——
 {_KINDS}
 输出 JSON：{{"text": "原文", "kind": "caption"}}"""
@@ -858,8 +858,10 @@ class _Frame:
         p = os.path.join(self.dir, f"{name}.jpg")
         return p if _imwrite(p, img) else None
 
-    def marked(self, r, name):
-        """带红框标注目标文字位置的整帧画面（供整帧漏检项结合全屏版面构图判断 kind，红框外扩不压笔画）。"""
+    def marked(self, r, name, hide=()):
+        """带红框标注目标文字位置的整帧画面（供整帧漏检项结合全屏版面构图判断 kind，红框外扩不压笔画）。
+        hide：同帧别处已被整帧识别出的文字框列表；将不与目标框 r 重叠的其他文字区域涂暗遮住，
+        既完整保留墙面、相框、卡片等全屏载体构图，又物理阻断模型在特写模糊时偷瞄串读底部亮白字幕。"""
         import cv2
 
         from ..sources.ocr import _imwrite
@@ -873,6 +875,16 @@ class _Frame:
         thick = max(2, round(mw * 0.002))
         x0, y0 = max(0, int(r[0] * mw) - pad), max(0, int(r[1] * mh) - pad)
         x1, y1 = min(mw - 1, int(r[2] * mw) + pad), min(mh - 1, int(r[3] * mh) + pad)
+        if hide and x1 > x0 and y1 > y0:
+            keep_patch = img[y0:y1 + 1, x0:x1 + 1].copy()
+            for hb in hide:
+                if not hb or overlap(r, hb) >= 0.05:
+                    continue
+                hx0, hy0 = max(0, int(hb[0] * mw)), max(0, int(hb[1] * mh))
+                hx1, hy1 = min(mw, int(round(hb[2] * mw))), min(mh, int(round(hb[3] * mh)))
+                if hx1 > hx0 and hy1 > hy0:
+                    img[hy0:hy1, hx0:hx1] = 36
+            img[y0:y1 + 1, x0:x1 + 1] = keep_patch
         cv2.rectangle(img, (x0, y0), (x1, y1), (48, 59, 255), thick)
         p = os.path.join(self.dir, f"{name}_ctx.jpg")
         return p if _imwrite(p, img) else None
@@ -1407,7 +1419,7 @@ def _plan_frame_groups(frame, key, groups, gone, aspect, n, recheck_jobs, frame_
     return entries
 
 
-def _plan_unseen_crops(entries, frame, key, boxes, recheck_jobs, frame_tag):
+def _plan_unseen_crops(entries, frame, key, boxes, recheck_jobs, frame_tag, hide_boxes=()):
     """为模型整帧没读到的本地字提前裁好带红框的整帧与放大特写，并排入本批共享的 recheck_jobs。"""
     if frame.img is None:
         return
@@ -1417,7 +1429,7 @@ def _plan_unseen_crops(entries, frame, key, boxes, recheck_jobs, frame_tag):
             r = _union([boxes[e["id"]] for e in evs])
             cname = f"{key}_{keep['id']}"
             p = frame.crop(r, cname)
-            ctx = frame.marked(r, cname) if p else None
+            ctx = frame.marked(r, cname, hide=hide_boxes) if p else None
             if p:
                 recheck_jobs.append(((frame_tag, "g", ei), p, [local], ctx))
 
@@ -1751,7 +1763,8 @@ def _frames_loop(llm, events, moments, times, chunk, video, W, H, aspect, width,
                                            skip_small_scene=skip_small_scene, frame_ok=frame_ok,
                                            visible=visible, boxes=boxes, t=t, all_events=events, vlm_box=vlm_box)
             if not batch_all_api_err:
-                _plan_unseen_crops(g_entries, frame, key, boxes, recheck_jobs, ti)
+                seen_boxes = [it["box"] for it in (items or ()) if it.get("box")]
+                _plan_unseen_crops(g_entries, frame, key, boxes, recheck_jobs, ti, hide_boxes=seen_boxes)
             m_cands = _plan_frame_misses(frame, key, misses, (hints or {}).get(t), events, gone, added, W, H, aspect, t,
                                          recheck_jobs, ti, skip_small_scene=skip_small_scene)
             plans.append((ti, t, frame, key, boxes, g_entries, m_cands))

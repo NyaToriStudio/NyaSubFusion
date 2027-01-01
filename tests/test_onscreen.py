@@ -2629,4 +2629,69 @@ def test_low_conf_text_unread_promotion_dropped_single_frame_bridge_and_empty_fr
     assert len(bridged) == 1 and bridged[0]["start"] == 220.95 and bridged[0]["end"] == 221.95
 
 
+def test_unseen_context_masks_other_detected_boxes_and_near_merges_only_adjacent_boxes(tmp_path):
+    """御用達集 #22（01:50.6）回归：
+    1. 第一步整帧识别图（_Frame.scaled）完全不遮挡；仅在单问 unseen 小框生成红框整帧参考图（_Frame.marked）时，
+       将同帧别处已检出且不与红框重叠的文字框（如底部亮白台词）涂暗遮挡，而红框目标自身像素与载体背景完全保留；
+    2. 排版层 _resolve_ocr_near 在多来源框时以（置信度×面积）最大主框为锚，仅并入空间真正紧邻的框：
+       - 逐行渐显的上下两行硬字幕照常合并为整体框（译文置顶于第 1 行上方，不压第 1 行日文）；
+       - 即使混入左上角跨屏小框 o107，也绝不拉成通天大框把台词踢到画面顶部（y=24）。"""
+    import cv2
+    import numpy as np
+    from nyasub.core.config import Config
+    from nyasub.llm import refine
+    from nyasub.render import ass, layout
+
+    # 1) 验证 _Frame.scaled 原样无遮挡 vs _Frame.marked 精准遮挡别处已检出框且保护红框目标
+    raw_img = np.full((1080, 1920, 3), 180, np.uint8)
+    raw_img[74:121, 122:226] = 210     # 左上角墙上小展签 o107 [0.0633, 0.0681, 0.1180, 0.1125]
+    raw_img[873:1038, 413:1516] = 255  # 底部亮白大台词 o104 [0.215, 0.808, 0.790, 0.962]
+    src_path = tmp_path / "src.jpg"
+    cv2.imwrite(str(src_path), raw_img)
+
+    fr = refine._Frame(str(src_path), str(tmp_path), 1920)
+    p_clean = fr.scaled("clean")
+    im_clean = cv2.imread(p_clean)
+    assert int(im_clean[950, 960].mean()) > 245  # 第一步整帧图底部亮白台词完全无遮挡
+
+    r_plaque = [0.0633, 0.0681, 0.1180, 0.1125]
+    r_bottom = [0.215, 0.808, 0.790, 0.962]
+    r_touching = [0.060, 0.065, 0.125, 0.120]  # 与目标重叠的框绝不遮挡
+    p_ctx = fr.marked(r_plaque, "o107", hide=[r_bottom, r_touching])
+    im_ctx = cv2.imread(p_ctx)
+    assert int(im_ctx[950, 960].mean()) == 36    # 底部已检出亮白台词在 unseen 参考图中被涂暗遮住
+    assert int(im_ctx[96, 170].mean()) > 200     # 左上角红框目标内部像素完全保留未受遮挡
+    assert int(im_ctx[500, 960].mean()) > 170    # 墙面整体环境完全保留
+
+    # 2) 验证 _resolve_ocr_near：跨屏左上角 o107 不并入底部主框 o104，字幕正常贴在底部硬字幕上方而非踢到顶部
+    ocr_rects = {
+        "o104": {"rect": [0.215, 0.808, 0.790, 0.962], "start": 110.553, "end": 117.353, "ocr_score": 0.999},
+        "o107": {"rect": [0.0633, 0.0681, 0.1180, 0.1125], "start": 112.153, "end": 113.353, "ocr_score": 0.654},
+    }
+    cue_q22 = {
+        "id": "q22", "start": 110.553, "end": 117.353, "type": "dialogue",
+        "sources": ["o104", "o107", "a32", "a33"], "onscreen": True,
+        "orig": {"lang": "ja", "text": "宮内省に認められたっていうのはすごく大きなことだったみたいですね"},
+        "tr": {"zh-Hans": {"text": "能得到宫内省的认可\n似乎是件非常了不起的事"}},
+    }
+    assert layout._resolve_ocr_near(cue_q22, ocr_rects) == [0.215, 0.808, 0.790, 0.962]
+
+    cfg = Config()
+    prof = cfg.render.profiles[0]
+    built = layout.build([cue_q22], prof, cfg, "ja", ocr_rects=ocr_rects)
+    _, _, _, placed = ass.place(built, prof, cfg.render.styles, 16 / 9, [
+        {"id": "o104", "start": 110.553, "end": 117.353, "rect": [0.215, 0.808, 0.790, 0.962]},
+        {"id": "o107", "start": 112.153, "end": 113.353, "rect": [0.0633, 0.0681, 0.1180, 0.1125]},
+    ])
+    assert len(placed) == 1 and placed[0]["y"] > 700  # 稳稳贴在底部 o104 正上方（~862px），绝不飞到顶部 y=24
+
+    # 3) 验证真正紧邻的上下两行硬字幕仍正常合并为整体外接框，不压第 1 行原文
+    adj_rects = {
+        "o_l1": {"rect": [0.211, 0.806, 0.731, 0.890], "start": 110.5, "end": 117.3, "ocr_score": 0.99},
+        "o_l2": {"rect": [0.213, 0.881, 0.787, 0.958], "start": 111.0, "end": 117.3, "ocr_score": 0.99},
+    }
+    cue_2line = dict(cue_q22, sources=["o_l1", "o_l2"])
+    assert layout._resolve_ocr_near(cue_2line, adj_rects) == [0.211, 0.806, 0.787, 0.958]
+
+
 

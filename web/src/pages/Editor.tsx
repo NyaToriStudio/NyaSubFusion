@@ -1357,18 +1357,32 @@ function Inspector({ cue, index, onStep, time, onJump, indexMap, panels, onToggl
   const isDockLayout = effLayoutCfg?.placement === "dock" && !Array.isArray(cue.near) && !cue.pos;
   const autoNearRect = useMemo(() => {
     if (isInfo || isDockLayout || !cue.onscreen || cue.near === "bottom" || Array.isArray(cue.near) || cue.pos || cue.align != null) return null;
-    const rects = cue.sources
-      .map((id) => items[id]?.rect)
-      .filter((r): r is [number, number, number, number] => Array.isArray(r) && r.length === 4 && r[0] < r[2] && r[1] < r[3]);
-    if (!rects.length) return null;
-    if (rects.length === 1) return rects[0];
-    if (rects.length === 2) {
-      return [
-        Math.min(rects[0][0], rects[1][0]), Math.min(rects[0][1], rects[1][1]),
-        Math.max(rects[0][2], rects[1][2]), Math.max(rects[0][3], rects[1][3]),
-      ] as [number, number, number, number];
+    const cands = cue.sources
+      .map((id) => items[id])
+      .filter((it): it is NonNullable<typeof it> & { rect: [number, number, number, number] } =>
+        !!it && Array.isArray(it.rect) && it.rect.length === 4 && it.rect[0] < it.rect[2] && it.rect[1] < it.rect[3]);
+    if (!cands.length) return null;
+    if (cands.length === 1) return cands[0].rect;
+    const area = (r: [number, number, number, number]) => Math.max(1e-6, (r[2] - r[0]) * (r[3] - r[1]));
+    const boxesNear = (r: [number, number, number, number], b: [number, number, number, number]) => {
+      const gap = Math.max(b[3] - b[1], r[3] - r[1], 0.02) * 1.5;
+      const sameRow = Math.min(r[3], b[3]) - Math.max(r[1], b[1]) >= 0.5 * Math.min(r[3] - r[1], b[3] - b[1]);
+      if (sameRow && r[0] < b[2] + 0.12 && b[0] < r[2] + 0.12) return true;
+      return r[0] < b[2] + gap && b[0] < r[2] + gap && r[1] < b[3] + gap && b[1] < r[3] + gap;
+    };
+    const best = cands.reduce((a, b) => ((b.ocr_score ?? 1) * area(b.rect) > (a.ocr_score ?? 1) * area(a.rect) ? b : a));
+    const group: [number, number, number, number][] = [best.rect];
+    let rest = cands.filter((x) => x !== best).map((x) => x.rect);
+    while (rest.length) {
+      const add = rest.filter((r) => group.some((g) => boxesNear(r, g)));
+      if (!add.length) break;
+      group.push(...add);
+      rest = rest.filter((r) => !add.includes(r));
     }
-    return rects.reduce((a, b) => ((b[2] - b[0]) * (b[3] - b[1]) > (a[2] - a[0]) * (a[3] - a[1]) ? b : a));
+    return [
+      Math.min(...group.map((r) => r[0])), Math.min(...group.map((r) => r[1])),
+      Math.max(...group.map((r) => r[2])), Math.max(...group.map((r) => r[3])),
+    ] as [number, number, number, number];
   }, [isInfo, isDockLayout, cue.onscreen, cue.near, cue.pos, cue.align, cue.sources, items]);
   const refRect = isInfo ? cue.rect : (Array.isArray(cue.near) ? cue.near : autoNearRect);
   const autoV = !!refRect && (refRect[3] - refRect[1]) > (refRect[2] - refRect[0]) * (d.aspect || 16 / 9) * 1.5;
