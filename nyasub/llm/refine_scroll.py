@@ -215,23 +215,44 @@ def estimate_velocity(frames, axis):
     return step, direction, rel_std, len(inliers)
 
 
-def _ink_profile(pano, axis):
+def _stroke_mask(bgr):
+    """提取 2D 文字笔画掩码：同时要求局部亮/暗对比度（Top-hat / Black-hat）与二维正交边缘梯度，
+    滤除 Slit-scan 拼接常见的纯竖向采样锯齿（∂I/∂y≈0）与静止背景拖出的纯横向长条纹（∂I/∂x≈0）。"""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    k21 = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
+    k5 = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    th = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, k21)
+    gx = cv2.dilate((np.abs(cv2.Sobel(gray, cv2.CV_16S, 1, 0, ksize=3)) >= 48).astype(np.uint8), k5)
+    gy = cv2.dilate((np.abs(cv2.Sobel(gray, cv2.CV_16S, 0, 1, ksize=3)) >= 48).astype(np.uint8), k5)
+    edge2d = (gx > 0) & (gy > 0)
+    bright = (th >= 42) & (gray >= 185) & edge2d
+    if int(bright.sum()) >= 80:
+        return bright
+    bh = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, k21)
+    dark = (bh >= 42) & edge2d
+    if int(dark.sum()) >= 80:
+        return dark
+    # 极简合成测试图或细笔画回退纯形态学对比度
+    _, bw = cv2.threshold(th, 40, 255, cv2.THRESH_BINARY)
+    if int((bw > 0).sum()) < 80:
+        bh2 = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, k21)
+        _, bw = cv2.threshold(bh2, 40, 255, cv2.THRESH_BINARY)
+    return bw > 0
+
+
+def _ink_profile(pano, axis, stroke_mask=None):
     """提取全景图沿滚动轴的文字笔画投影密度，用于在空白间隙处无损切分。"""
-    gray = cv2.cvtColor(pano, cv2.COLOR_BGR2GRAY)
-    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (25, 25))
-    tophat = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel)
-    _, bw = cv2.threshold(tophat, 40, 255, cv2.THRESH_BINARY)
-    if (bw > 0).sum() < 200:
-        blackhat = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel)
-        _, bw = cv2.threshold(blackhat, 40, 255, cv2.THRESH_BINARY)
+    bw = stroke_mask if stroke_mask is not None else _stroke_mask(pano)
     if axis == "x":
-        my = min(12, pano.shape[0] // 8)
-        return (bw[my:pano.shape[0] - my, :] > 0).sum(axis=0)
-    mx = min(20, pano.shape[1] // 10)
-    return (bw[:, mx:pano.shape[1] - mx] > 0).sum(axis=1)
+        my = min(10, pano.shape[0] // 10)
+        return bw[my:pano.shape[0] - my, :].sum(axis=0)
+    mx = min(18, pano.shape[1] // 12)
+    return bw[:, mx:pano.shape[1] - mx].sum(axis=1)
 
 
-def _smart_cuts(ink, total_len, max_seg=2400, min_seg=950):
+def _smart_cuts(ink, total_len, max_seg=2500, min_seg=520, min_gap=110):
+    """在真正相邻两组署名之间的宽空白间隙（>= min_gap）处切分全景长条，
+    避免把同一组内「职务　姓名/机构名」（如「資料提供　秩父宮妃…」约 35~75px 列间距）从中间劈成上下两条 Band。"""
     nz = np.where(ink >= 3)[0]
     if len(nz) == 0:
         return [0, total_len]
@@ -240,21 +261,29 @@ def _smart_cuts(ink, total_len, max_seg=2400, min_seg=950):
     cuts = [first]
     cur = first
     while cur + max_seg < last:
-        best_pos, best_run, run_end = None, 0, None
         hi = min(last - 1, cur + max_seg)
         lo = min(hi - 1, cur + min_seg)
-        for pos in range(hi, lo, -1):
-            if ink[pos] == 0:
-                if run_end is None:
-                    run_end = pos
-                rl = run_end - pos + 1
-                if rl > best_run:
-                    best_run, best_pos = rl, (pos + run_end) // 2
-                if rl >= 90:
-                    break
-            else:
-                run_end = None
-        nxt = best_pos if (best_pos is not None and best_run >= 20) else (cur + max_seg)
+        gaps = []
+        g_end = None
+        for pos in range(hi, lo - 1, -1):
+            if ink[pos] <= 1:
+                if g_end is None:
+                    g_end = pos
+            elif g_end is not None:
+                gaps.append((pos + 1, g_end))
+                g_end = None
+        if g_end is not None:
+            gaps.append((lo, g_end))
+        wide = [(g0, g1) for g0, g1 in gaps if (g1 - g0 + 1) >= min_gap]
+        if wide:
+            # 存在真正的组间宽空白：取靠右的一处使每条 Band 容量饱满且绝不切破组内列间距
+            g0, g1 = max(wide, key=lambda g: (g[0] + g[1]))
+            nxt = (g0 + g1) // 2
+        elif gaps:
+            g0, g1 = max(gaps, key=lambda g: (g[1] - g[0] + 1, g[0] + g[1]))
+            nxt = (g0 + g1) // 2 if (g1 - g0 + 1) >= 24 else (cur + max_seg)
+        else:
+            nxt = cur + max_seg
         cuts.append(nxt)
         cur = nxt
     cuts.append(last)
@@ -310,22 +339,158 @@ def _pano_span_to_times(p0, p1, viewport_span, nf, step, direction, t0, fps_eff)
     return t_in, t_out
 
 
+def _tighten_band_from_mask(mask, cy0, sh, fallback_band):
+    """由整段滚动条带的 2D 文字笔画水平投影收紧垂直外框，剔除解码预留的 ±0.025 空白边。"""
+    if mask is None or mask.size == 0:
+        return list(fallback_band)
+    proj = mask.sum(axis=1)
+    peak = int(proj.max()) if proj.size else 0
+    if peak < 8:
+        return list(fallback_band)
+    rows = np.where(proj >= max(8, int(peak * 0.04)))[0]
+    if len(rows) == 0:
+        return list(fallback_band)
+    y0 = round(max(fallback_band[0], (cy0 + max(0, int(rows[0]) - 2)) / max(1, sh)), 4)
+    y1 = round(min(fallback_band[1], (cy0 + min(mask.shape[0], int(rows[-1]) + 3)) / max(1, sh)), 4)
+    return [y0, y1] if (y1 - y0) >= 0.03 else list(fallback_band)
+
+
+def _measure_item_band(stroke_mask, px0, px1, ly0, ly1, cy0, sh, tight_band):
+    """测量单条横向滚动字幕在全景图切片 [px0, px1] 内的真实文字笔画上下边界 [ry0, ry1]。"""
+    ch, total_w = stroke_mask.shape[:2]
+    ix0 = max(0, min(total_w - 1, int(round(px0))))
+    ix1 = max(ix0 + 1, min(total_w, int(round(px1))))
+    sy0 = max(0, min(ch - 1, int(np.floor(ly0 - 22))))
+    sy1 = max(sy0 + 1, min(ch, int(np.ceil(ly1 + 22))))
+    sub = stroke_mask[sy0:sy1, ix0:ix1]
+    proj = sub.sum(axis=1) if sub.size else np.zeros((0,), dtype=np.int64)
+    peak = int(proj.max()) if proj.size else 0
+    if peak >= 4:
+        rows = np.where(proj >= max(4, int(peak * 0.08)))[0]
+        iy0, iy1 = sy0 + int(rows[0]), sy0 + int(rows[-1]) + 1
+    else:
+        iy0 = max(0, min(ch - 4, int(round(ly0))))
+        iy1 = max(iy0 + 4, min(ch, int(round(ly1))))
+    ry0 = round(max(tight_band[0], min(tight_band[1] - 0.03, (cy0 + max(0, iy0 - 2)) / max(1, sh))), 4)
+    ry1 = round(min(tight_band[1], max(ry0 + 0.03, (cy0 + min(ch, iy1 + 2)) / max(1, sh))), 4)
+    return [ry0, ry1]
+
+
+def _resolve_slit_x_span(bx0, by0, bx1, by1, segs, SW, SH, ch, banner_h, stroke_mask, claimed):
+    """将 VLM 在多行折行拼图上的归一化 bbox [bx0, by0, bx1, by1] 精确还原为全景图连续坐标 (px0, px1, ly0, ly1, claimed_add)：
+    1) 扣除每条 Band 顶部 32px 标尺横幅，按各候选 Band 有效图像区内「未占用真实笔画像素量 × 垂直重叠高度」锁定归属 Band，
+       彻底消除框上沿蹭到上一条 Band 时被 `ymid // band_total_h` 错分到上一条 Band 的时间提前 bug；
+    2) 若某超宽署名块恰好跨越切缝（Band k 右端未占用笔画紧贴切缝 + Band k+1 左端笔画从切缝接续），自动跨缝无缝缝合真实起止坐标。"""
+    band_total_h = banner_h + ch
+    sx0, sx1 = (bx0 / 1000.0) * SW, (bx1 / 1000.0) * SW
+    sy0, sy1 = (by0 / 1000.0) * SH, (by1 / 1000.0) * SH
+    if len(segs) == 1:
+        seg_a, seg_b = segs[0]
+        px0 = max(float(seg_a), min(float(seg_b), seg_a + sx0))
+        px1 = max(px0 + 8.0, min(float(seg_b), seg_a + sx1))
+        ly0 = max(0.0, min(float(ch - 4), sy0 - banner_h))
+        ly1 = max(ly0 + 4.0, min(float(ch), sy1 - banner_h))
+        return px0, px1, ly0, ly1, [(0, px0, px1, ly0, ly1)]
+
+    cands = []
+    for k, (seg_a, seg_b) in enumerate(segs):
+        top_k = k * band_total_h + banner_h
+        ly0_k = max(0.0, sy0 - top_k)
+        ly1_k = min(float(ch), sy1 - top_k)
+        vh = ly1_k - ly0_k
+        if vh < 6.0:
+            continue
+        seg_w = float(seg_b - seg_a)
+        lx0 = max(0.0, min(seg_w, sx0))
+        lx1 = max(lx0, min(seg_w, sx1))
+        iy0 = max(0, min(ch - 1, int(np.floor(max(0.0, ly0_k - 12)))))
+        iy1 = max(iy0 + 1, min(ch, int(np.ceil(min(float(ch), ly1_k + 12)))))
+        ix0 = max(seg_a, min(seg_b, int(np.floor(seg_a + lx0))))
+        ix1 = max(ix0, min(seg_b, int(np.ceil(seg_a + lx1))))
+        if ix1 > ix0 and iy1 > iy0:
+            sub = stroke_mask[iy0:iy1, ix0:ix1].copy()
+            for cb_i, c_px0, c_px1, c_ly0, c_ly1 in claimed:
+                if cb_i != k:
+                    continue
+                v_ov = min(ly1_k, c_ly1) - max(ly0_k, c_ly0)
+                if v_ov >= 0.45 * min(max(8.0, vh), max(8.0, c_ly1 - c_ly0)):
+                    za = max(0, int(np.floor(c_px0)) - ix0)
+                    zb = min(sub.shape[1], int(np.ceil(c_px1)) - ix0)
+                    if zb > za:
+                        sub[:, za:zb] = False
+            col_ink = sub.sum(axis=0)
+            ink_cnt = int(col_ink.sum())
+            nz = np.where(col_ink >= 2)[0]
+            first_x = (ix0 + int(nz[0])) if len(nz) else None
+            last_x = (ix0 + int(nz[-1]) + 1) if len(nz) else None
+        else:
+            ink_cnt, first_x, last_x = 0, None, None
+        cands.append({
+            "k": k, "seg_a": seg_a, "seg_b": seg_b,
+            "ly0": ly0_k, "ly1": ly1_k, "vh": vh,
+            "lx0": lx0, "lx1": lx1, "ink": ink_cnt,
+            "first_x": first_x, "last_x": last_x,
+        })
+
+    if not cands:
+        ymid = 0.5 * (sy0 + sy1)
+        bi = max(0, min(len(segs) - 1, int(ymid // band_total_h)))
+        seg_a, seg_b = segs[bi]
+        px0 = max(float(seg_a), min(float(seg_b), seg_a + sx0))
+        px1 = max(px0 + 8.0, min(float(seg_b), seg_a + sx1))
+        ly0 = max(0.0, min(float(ch - 4), (ymid % band_total_h) - banner_h - 0.25 * ch))
+        ly1 = min(float(ch), ly0 + 0.5 * ch)
+        return px0, px1, ly0, ly1, [(bi, px0, px1, ly0, ly1)]
+
+    # 检查跨切缝连续折行（Band k 右端未占用字块紧挨切缝 seam == segs[k][1] == segs[k+1][0]，且 Band k+1 左端紧接切缝起笔）
+    by_k = {c["k"]: c for c in cands}
+    for k in sorted(by_k):
+        c0, c1 = by_k[k], by_k.get(k + 1)
+        if not c1 or c0["seg_b"] != c1["seg_a"]:
+            continue
+        seam = c0["seg_b"]
+        if (
+            c0["ink"] >= 35 and c1["ink"] >= 35
+            and c0["last_x"] is not None and c0["last_x"] >= seam - 120
+            and c1["first_x"] is not None and c1["first_x"] <= seam + 160
+        ):
+            px0 = float(max(c0["seg_a"], c0["first_x"] - 6))
+            px1 = float(min(c1["seg_b"], max(px0 + 16.0, c1["last_x"] + 6)))
+            return px0, px1, 0.0, float(ch), [
+                (k, px0, float(seam), 0.0, float(ch)),
+                (k + 1, float(seam), px1, 0.0, float(ch)),
+            ]
+
+    best = max(cands, key=lambda c: (c["ink"] >= 25, c["ink"] * (0.5 + c["vh"] / max(1.0, float(ch))), c["vh"]))
+    seg_a, seg_b = best["seg_a"], best["seg_b"]
+    px0 = max(float(seg_a), min(float(seg_b), seg_a + best["lx0"]))
+    px1 = max(px0 + 8.0, min(float(seg_b), seg_a + best["lx1"]))
+    return px0, px1, best["ly0"], best["ly1"], [(best["k"], px0, px1, best["ly0"], best["ly1"])]
+
+
 def _run_slit_cluster(llm, frames, fps_eff, t0, axis, band, step, direction, out_dir, tag, workdir, base_id,
                       sw, sh, crop_xywh):
     from ..sources.ocr import _imwrite, _zone
 
     nf, ch, cw, _ = frames.shape
     pano = _stitch_slit_panorama(frames, axis, step, direction)
-    ink = _ink_profile(pano, axis)
+    stroke_mask = _stroke_mask(pano)
+    ink = _ink_profile(pano, axis, stroke_mask=stroke_mask)
     total_len = pano.shape[1] if axis == "x" else pano.shape[0]
-    cuts = _smart_cuts(ink, total_len, max_seg=(2400 if axis == "x" else 1800), min_seg=(950 if axis == "x" else 750))
-    segs = [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if (ink[cuts[i]:cuts[i + 1]] > 0).sum() >= 35]
+    cuts = _smart_cuts(
+        ink, total_len,
+        max_seg=(2500 if axis == "x" else 1800),
+        min_seg=(520 if axis == "x" else 650),
+        min_gap=(110 if axis == "x" else 65),
+    )
+    segs = [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if (ink[cuts[i]:cuts[i + 1]] > 0).sum() >= 25]
     if not segs:
         return None
 
     events_out = []
     cx0, cy0, _, _ = crop_xywh
     if axis == "x":
+        tight_band = _tighten_band_from_mask(stroke_mask, cy0, sh, band)
         sheet_w = max(b - a for a, b in segs)
         banner_h = 32
         rows = []
@@ -341,10 +506,10 @@ def _run_slit_cluster(llm, frames, fps_eff, t0, axis, band, step, direction, out
         if not _imwrite(sheet_path, sheet):
             return None
         SH, SW = sheet.shape[:2]
-        band_total_h = banner_h + ch
         res = llm.chat_json(SLIT_X_SYSTEM, "请逐组转写这张横向滚动字幕全景图。",
                             images=[{"path": sheet_path, "label": "滚动字幕全景拼图", "detail": "high"}])
         raw_items = res.get("items") or []
+        claimed = []
         for it in raw_items:
             if not isinstance(it, dict) or it.get("kind") == "scene":
                 continue
@@ -355,19 +520,17 @@ def _run_slit_cluster(llm, frames, fps_eff, t0, axis, band, step, direction, out
             bx0, by0, bx1, by1 = (max(0.0, min(1000.0, float(v))) for v in bb)
             if bx1 - bx0 < 3:
                 continue
-            ymid = ((by0 + by1) / 2.0 / 1000.0) * SH
-            bi = max(0, min(len(segs) - 1, int(ymid // band_total_h)))
-            seg_a, seg_b = segs[bi]
-            px0 = max(seg_a, min(seg_b, seg_a + (bx0 / 1000.0) * SW))
-            px1 = max(px0 + 8.0, min(seg_b, seg_a + (bx1 / 1000.0) * SW))
+            px0, px1, ly0, ly1, claimed_add = _resolve_slit_x_span(
+                bx0, by0, bx1, by1, segs, SW, SH, ch, banner_h, stroke_mask, claimed,
+            )
+            claimed.extend(claimed_add)
             t_in, t_out = _pano_span_to_times(px0, px1, cw, nf, step, direction, t0, fps_eff)
-            # 在该组滚到画面正中时的归一化快照框，同时保存精确滚动元数据供 ASS \move 使用
+            # 在该组滚到画面正中时的归一化快照框，同时保存精确滚动元数据（含单条真实笔画上下沿 item_band）供 ASS \move 使用
             w_norm = round(min(0.96, max(0.06, (px1 - px0) / max(1, sw))), 4)
-            ry0 = round(max(0.0, (cy0 + max(0.0, (ymid % band_total_h) - banner_h - ch * 0.35)) / max(1, sh)), 4)
-            ry1 = round(min(1.0, max(ry0 + 0.04, band[1])), 4)
+            item_band = _measure_item_band(stroke_mask, px0, px1, ly0, ly1, cy0, sh, tight_band)
             rx0 = round(max(0.02, 0.5 - w_norm / 2), 4)
             rx1 = round(min(0.98, 0.5 + w_norm / 2), 4)
-            rect = [rx0, band[0], rx1, band[1]]
+            rect = [rx0, item_band[0], rx1, item_band[1]]
             eid = f"{base_id}_s{len(events_out) + 1}"
             thumb = pano[:, max(0, int(px0) - 20):min(pano.shape[1], int(px1) + 20)]
             crop_rel = None
@@ -381,7 +544,11 @@ def _run_slit_cluster(llm, frames, fps_eff, t0, axis, band, step, direction, out
                 "vertical": False, "lines": len([ln for ln in txt.split("\n") if ln.strip()]) or 1,
                 "zone": _zone(rect, False), "score": 1.0, "kind": "caption", "moving": True,
                 "pieces": [[*rect, txt]],
-                "scroll": {"axis": "x", "dir": direction, "band": list(band), "w_norm": w_norm},
+                "scroll": {
+                    "axis": "x", "dir": direction,
+                    "band": list(tight_band), "item_band": list(item_band),
+                    "w_norm": w_norm,
+                },
                 **({"crop": crop_rel} if crop_rel else {}),
             })
         return events_out or None
@@ -439,7 +606,7 @@ def _run_slit_cluster(llm, frames, fps_eff, t0, axis, band, step, direction, out
 
 
 def _run_filmstrip_cluster(llm, frames, fps_eff, t0, axis, band, step, direction, out_dir, tag, workdir, base_id,
-                           cluster_evs):
+                           cluster_evs, sh=0, crop_xywh=(0, 0, 0, 0)):
     """方式 2B：连续抽帧时间序列复核（原生帧无拼接，适应变速滚动）。"""
     from ..sources.ocr import _imwrite, _zone
     from ..textutil import sim
@@ -511,6 +678,11 @@ def _run_filmstrip_cluster(llm, frames, fps_eff, t0, axis, band, step, direction
             deduped.append((txt, f0, f1))
 
     cross_dur = round(viewport_span / max(60.0, v_px_s), 2)
+    tight_band = list(band)
+    if axis == "x" and sh > 0 and len(idxs) > 0:
+        sample_masks = [_stroke_mask(frames[fi]) for fi in idxs[::max(1, len(idxs) // 6)]]
+        union_mask = np.logical_or.reduce(sample_masks) if sample_masks else None
+        tight_band = _tighten_band_from_mask(union_mask, crop_xywh[1], sh, band)
     events_out = []
     for txt, f0, f1 in deduped:
         t_s = t0 + idxs[f0 - 1] / fps_eff
@@ -526,16 +698,20 @@ def _run_filmstrip_cluster(llm, frames, fps_eff, t0, axis, band, step, direction
         else:
             t_in = round(max(0.0, t_s - 0.35 * step_s), 3)
             t_out = round(max(t_in + cross_dur, t_e + 0.35 * step_s), 3)
-        rect = [0.20, band[0], 0.80, band[1]] if axis == "x" else [band[0], 0.35, band[1], 0.65]
-        eid = f"{base_id}_s{len(events_out) + 1}"
         mid_fi = idxs[(f0 - 1 + f1 - 1) // 2]
+        item_band = (
+            _tighten_band_from_mask(_stroke_mask(frames[mid_fi]), crop_xywh[1], sh, tight_band)
+            if (axis == "x" and sh > 0) else list(tight_band)
+        )
+        rect = [0.20, item_band[0], 0.80, item_band[1]] if axis == "x" else [band[0], 0.35, band[1], 0.65]
+        eid = f"{base_id}_s{len(events_out) + 1}"
         crop_rel = None
         if workdir:
             dst = os.path.join(workdir, "crops", f"{eid}.jpg")
             if _imwrite(dst, frames[mid_fi]):
                 crop_rel = os.path.relpath(dst, workdir).replace("\\", "/")
         scroll_meta = (
-            {"axis": "x", "dir": direction, "band": list(band), "w_norm": 0.28}
+            {"axis": "x", "dir": direction, "band": list(tight_band), "item_band": list(item_band), "w_norm": 0.28}
             if axis == "x"
             else {"axis": "y", "dir": direction, "band": list(band), "h_norm": 0.12}
         )
@@ -598,6 +774,7 @@ def refine_scrolling_clusters(llm, events, todo, cfg, workdir, video, size, read
             got = _run_filmstrip_cluster(
                 llm, frames, fps_eff, t0, axis, band, step, direction,
                 read_dir, f"c{ci}", workdir, grp[0]["id"], grp,
+                sh=sh, crop_xywh=crop_xywh,
             )
 
         if got:

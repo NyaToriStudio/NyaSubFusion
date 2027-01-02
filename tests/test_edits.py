@@ -277,3 +277,76 @@ def test_avoid_zones_store_undo_and_hardsub_boxes(tmp_path):
     assert restored is not None and len(restored["avoid_zones"]) == 1
     ch_undo = edits.describe_change(ed3, restored, undone=True)
     assert "z1" in ch_undo["what"] and ch_undo["at"] == 252.0
+
+
+def test_cue_from_source_uses_pipeline_context_while_retranslate_keeps_3_candidates(tmp_path, monkeypatch):
+    """议题 6：
+    1) 新建/补漏字幕（translate_one_cue + _source_hint）走与整集流水线对齐的连贯单条翻译：携带本集概要与体裁语体、
+       带时间戳/类型/说话人的前后文、全集译文记忆与画面截图，底部台词硬字幕不再误传“没有人念出来”，要求紧邻同词呼应统一；
+    2) 手动点【重译】（retranslate）仍保留返回 3 个不同候选的机制，并同样享受到带时间戳/说话人/概要的富上下文。"""
+    from nyasub.core import config
+    from nyasub.llm import client as llm_client, translate
+
+    img_file = tmp_path / "frame.jpg"
+    img_file.write_bytes(b"fake-jpg")
+    cfg = config.Config.model_validate({
+        "project": {"source": "ja", "targets": ["zh-Hans"], "content_kind": "documentary"},
+        "llm": {"mode": "api", "model": "fake-m", "api_key": "k", "base_url": "https://fake.test/v1"},
+    })
+    cue_new = {
+        "id": "__pending__", "start": 1281.553, "end": 1283.453, "type": "dialogue",
+        "sources": ["o905"], "speaker": "S23", "orig": {"lang": "ja", "text": "絶品"}, "tr": {},
+    }
+    ctx_cues = [
+        {"id": "q_prev", "start": 1277.0, "end": 1280.5, "type": "dialogue", "speaker": "S22",
+         "orig": {"lang": "ja", "text": "どうぞ召し上がってください。"}, "tr": {"zh-Hans": {"text": "请慢用"}}},
+        cue_new,
+        {"id": "q219", "start": 1281.867, "end": 1283.867, "type": "dialogue",
+         "orig": {"lang": "ja", "text": "（取材者）絶品。"}, "tr": {"zh-Hans": {"text": "（采访者）太绝了！"}}},
+    ]
+    all_cues = [
+        {"id": "q_early", "start": 120.0, "end": 122.0, "type": "dialogue",
+         "orig": {"lang": "ja", "text": "絶品"}, "tr": {"zh-Hans": {"text": "太绝了！"}}},
+        *ctx_cues,
+    ]
+    captured = {}
+
+    def fake_one(self, system, user, images=None, audio=None):
+        captured["system"] = system
+        captured["user"] = user
+        captured["images"] = images
+        return {"orig": "絶品", "tr": "太绝了！"}
+
+    monkeypatch.setattr(llm_client.LLM, "_call", fake_one)
+    got = translate.translate_one_cue(
+        cfg, None, cue_new, ctx_cues, "ja", "zh-Hans", [{"src": "献上品", "tr": "贡品"}],
+        instruction="这是画面上打出的说话台词硬字幕：结合画面、说话人与前后紧邻对话语境译成自然连贯的台词",
+        sources=[{"id": "o905", "src": "ocr", "start": 1281.553, "end": 1283.453, "text": "絶品", "speaker": "S23"}],
+        summary="各地の御用達と献上品を巡る紀行", style_profile="人文历史纪实，穿插日常口语访谈",
+        all_cues=all_cues, image_path=img_file,
+    )
+    assert got == {"orig": "絶品", "tr": "太绝了！"}
+    assert "3 个不同的" not in captured["system"]
+    assert "同词附和" in captured["system"] and "各地の御用達と献上品を巡る紀行" in captured["system"]
+    assert "21:21.87-21:23.87 | 对话" in captured["user"] and "（采访者）太绝了！" in captured["user"]
+    assert "说话人:S23" in captured["user"] and "译文记忆" in captured["user"]
+    assert captured["images"] and len(captured["images"]) == 1
+
+    # 点【重译】按钮（retranslate）：仍保持给出 3 个不同候选，同时上下文包含时间戳、说话人与本集概要
+    captured_re = {}
+
+    def fake_re(self, system, user, images=None, audio=None):
+        captured_re["system"] = system
+        captured_re["user"] = user
+        return {"alts": [{"orig": "絶品", "tr": "太绝了！"}, {"orig": "絶品", "tr": "绝品美味！"}, {"orig": "絶品", "tr": "真乃绝品！"}]}
+
+    monkeypatch.setattr(llm_client.LLM, "_call", fake_re)
+    cue_existing = {**cue_new, "id": "u1", "tr": {"zh-Hans": {"text": "太绝了！"}}}
+    alts = translate.retranslate(
+        cfg, None, cue_existing, [ctx_cues[0], cue_existing, ctx_cues[2]], "ja", "zh-Hans", [],
+        summary="各地の御用達と献上品を巡る紀行", style_profile="人文历史纪实", image_path=img_file,
+    )
+    assert [a["tr"] for a in alts] == ["太绝了！", "绝品美味！", "真乃绝品！"]
+    assert "3 个不同的" in captured_re["system"] and "各地の御用達と献上品を巡る紀行" in captured_re["system"]
+    assert "21:21.87-21:23.87 | 对话" in captured_re["user"]
+

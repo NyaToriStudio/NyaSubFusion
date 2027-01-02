@@ -103,7 +103,8 @@ export interface Cue {
   auto_edits?: AutoEdit[];
   parts?: [number, number][];  // 用“｜”分段时每段的时间（输出时每段单独一屏）
   parts_onscreen?: boolean[];
-  pos?: [number, number] | null;   // 手动拖过的位置：字幕块底边中点（相对画面 0~1）  // 每段的原文是不是画面上已经有了（有就不再显示原文）
+  pos?: [number, number] | null;   // 手动拖过的位置：字幕块底边中点（相对画面 0~1）
+  move_offset?: [number, number] | null;  // 移动字幕手动微调的 2D 相对位移 [dx, dy]（同时作用于轨迹起止点）
   show_orig?: "on" | "off" | null;  // 手动指定原文显示 / 不显示（null = 自动）
   near?: [number, number, number, number] | "bottom" | null;  // 台词 / 旁白跟着画面上哪块字显示；null=自动（有硬字幕时跟随），"bottom"=强制底部
   vertical?: boolean | null;                       // 手动指定竖排 / 横排（null = 自动）
@@ -173,6 +174,7 @@ export interface PreviewItem {
   margin_v?: number; rows?: PreviewRow[]; type?: string;
   style?: string; lines?: string[]; top?: boolean; an?: number; x?: number | null; y?: number | null;
   move?: [number, number, number, number];   // ASS \move(x1, y1, x2, y2) 同步滚动轨迹
+  move_offset?: [number, number] | null;     // 当前已叠加在 move 上的 2D 相对偏移 [dx, dy]
   cue?: string; moved?: boolean; align?: number | null;   // 属于哪条字幕；是不是手动拖过位置；手动指定的对齐锚点
   vbox?: [number, number, number, number];   // 竖排：整块的左、上、宽、高
   vchars?: [number, number, string][];       // 竖排：每个字的中心和字

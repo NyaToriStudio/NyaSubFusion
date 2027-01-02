@@ -1488,7 +1488,157 @@ def add_quality_flags(cues):
     return cues
 
 
-def retranslate(cfg, cache_dir, cue, context, src_code, tgt_code, terms, instruction="", sources=(), orig_edited=False):
+def _format_context_cue_line(c: dict, target_id: str, tgt_code: str) -> str:
+    """格式化单条前后文字幕，附带精确时间窗、字幕类型、说话人与听音语气，便于模型识别紧邻接话/同词附和与场景语境。"""
+    is_me = c.get("id") == target_id
+    mark = "→ 【本条】" if is_me else "　 "
+    span = f"{fmt_time(c.get('start', 0.0))}-{fmt_time(c.get('end', 0.0))}"
+    typ_lbl = prompts.KIND.get(c.get("type", ""), c.get("type") or "对话")
+    meta = [span, typ_lbl]
+    if c.get("speaker"):
+        meta.append(f"说话人:{c['speaker']}")
+    lsn = c.get("listen") if isinstance(c.get("listen"), dict) else None
+    if lsn:
+        lt = "·".join(x for x in (lsn.get("kind"), lsn.get("tone")) if x)
+        if lt:
+            meta.append(f"语气:{lt}")
+    orig_flat = (c.get("orig", {}).get("text") or "").replace("\n", " / ")
+    tr_txt = (c.get("tr", {}).get(tgt_code, {}).get("text") or "").replace("\n", " / ")
+    tr_part = f"　〔当前译文：{tr_txt}〕" if (tr_txt or is_me) else "　〔未译〕"
+    return f"{mark} [{ ' | '.join(meta) }] {orig_flat}{tr_part}"
+
+
+def _chat_json_optional_image(llm, system: str, user: str, image_path=None, image_label: str = "本条时刻画面"):
+    """单条翻译/重译可选附带当前时刻画面截图；若用户配的是不支持看图的纯文本翻译模型，自动降级纯文本完成请求。"""
+    from pathlib import Path
+
+    from .client import FatalLLMError, is_vision_unsupported_error
+
+    if image_path and Path(image_path).is_file():
+        try:
+            return llm.chat_json(
+                system,
+                user + "\n\n（附图为本条字幕对应时刻的画面，供判断说话场景、人物神态或画面说明文字所指对象，不要把画面里无关的字译进本条。）",
+                images=[{"path": str(image_path), "label": image_label, "detail": "low"}],
+            )
+        except FatalLLMError as e:
+            if not is_vision_unsupported_error(e):
+                raise
+            log(f"  单条翻译接口不接受图片（{str(e)[:120]}），改为纯文本完成")
+    return llm.chat_json(system, user)
+
+
+def _normalize_single_cue_alt(item, cur_orig: str, src_code: str, tgt):
+    from ..core import segments
+
+    if isinstance(item, str):
+        item = {"tr": item}
+    if not isinstance(item, dict) or not (item.get("tr") or "").strip():
+        return None
+    o = (item.get("orig") or cur_orig).strip()
+    t = tgt.normalize_orthography(item["tr"].strip())
+    if norm(o.replace("｜", "")) != norm(cur_orig.replace("｜", "")):
+        o = cur_orig
+    if len(segments.pieces(o)) != len(segments.pieces(t)):
+        if len(segments.pieces(t)) == len(segments.pieces(cur_orig)):
+            o = cur_orig
+        else:
+            o, t = segments.unbar(o, src_code), segments.unbar(t, tgt.code)
+    return {"orig": o, "tr": t}
+
+
+def translate_one_cue(cfg, cache_dir, cue, context, src_code, tgt_code, terms,
+                      instruction="", sources=(), orig_edited=False,
+                      summary="", style_profile="", all_cues=(), image_path=None):
+    """新建 / 恢复来源 / 补关联改原文时的单条连贯翻译（对齐整集流水线上下文规格）：
+    携带节目宏观信息（本集概要与体裁语体）、术语表、全集译文记忆、带时间戳/类型/说话人的前后已译字幕及当处画面截图，
+    直接产出与前后紧邻对话（含同词复述/附和/问答呼应）完全衔接统一的 1 条最佳译文 {"orig", "tr"}。"""
+    from ..core import segments
+    from ..env import op_stage
+    from .client import LLM
+
+    llm = LLM(cfg, cache_dir=cache_dir)
+    op_stage(f"请 {getattr(llm, 'model', '大模型')} 结合上下文翻译…")
+    src, tgt = lang.get(src_code), lang.get(tgt_code)
+    cur_orig = cue["orig"]["text"]
+    macro_ctx = _translation_context(cfg.project.context, summary, style_profile, cfg.project.content_kind)
+    bg = prompts._background(macro_ctx, cfg.project.synopsis)
+    is_info = cue.get("type") in ("info", "name", "title")
+    system = (
+        f"你是资深{src.name}→{tgt.name}影视字幕译者。{bg}\n"
+        f"给你一条待翻译的字幕（类型：{prompts.KIND.get(cue.get('type', ''), '对话')}）、它的来源条目（带精确时间）以及前后已翻译好的相邻字幕，"
+        f"请像整集连贯翻译一样，给出最准确、最贴合当前场景的 1 条{tgt.name}译文（不是换花样改写）。\n"
+        "- 前后文连贯与呼应统一（核心要求）：\n"
+        "  仔细对照前后紧邻字幕的时间间隔、说话人、类型与已定译文；\n"
+        "  - 若本条是说话内容（对话/独白/旁白），且紧邻前后句存在同词附和、复述、一唱一和或问答呼应"
+        "（例如前一人感叹某词，零点几秒后另一人或采访者紧接着复述/附和同一词），本条必须采用与紧邻呼应句一致的译法、句式与情感语气，"
+        "严禁前句译成孤立生硬的名词词牌、后句却是口语感叹导致前后割裂；\n"
+        + ("  - 本条类型为画面说明/标题（info）：结合画面与上下文译为简洁自然的说明字幕，不要添加原文没有的信息。\n" if is_info else "")
+        + f"{prompts.scene_term_rules(src, tgt)}\n"
+        "分段：一条字幕可以用“｜”分成几屏依次显示。一屏放得下（不超过 2 行）又没有明显换屏停顿的保持单屏不要分；"
+        "确需分屏时原文和译文必须分成同样多段、一一对应，原文只能调整“｜”的位置，文字一个字都不能改。\n"
+        f"{prompts.SUBTITLE_FLOW_RULES}\n"
+        + ("这条字幕的原文是用户手动改过的：严格按“本条待译原文”翻译；来源仅作时间和语境参考，原文里删掉的内容不要从来源里加回来。\n"
+           if orig_edited else "")
+        + f"{tgt.prompt_target_rules(cfg.render.lang_options.get(tgt_code, {}))}\n"
+        '只输出 JSON：{"orig": "原文（必要时含｜分段）", "tr": "译文（与原文同样多段）"}'
+    )
+    parts = cue.get("parts") or [[cue["start"], cue["end"]]]
+    o_ps = segments.pieces(cur_orig) if len(parts) > 1 else [cur_orig]
+    seg_lines = [
+        f"第{i + 1}段 {fmt_time(a)}-{fmt_time(b)}（{prompts.KIND.get(cue.get('type', ''), '对话')}"
+        + (f"，说话人:{cue['speaker']}" if cue.get("speaker") else "")
+        + f"）：{o_ps[i] if i < len(o_ps) else ''}"
+        for i, (a, b) in enumerate(parts)
+    ]
+    src_lines = [
+        f"[{prompts.SRC_LABEL.get(s['src'], s['src'])} {fmt_time(s['start'])}-{fmt_time(s['end'])}"
+        + (f" 说话人:{s['speaker']}" if s.get("speaker") else "")
+        + f"] {prompts.lines_text(s)}"
+        for s in sorted(sources, key=lambda s: s["start"])
+    ]
+    ctx_ids = {c.get("id") for c in context}
+    far_done = [
+        c for c in (all_cues or ())
+        if c.get("id") not in ctx_ids and (c.get("tr", {}).get(tgt_code, {}).get("text") or "").strip()
+    ]
+    mem = recall([{"id": cue["id"], "text": cur_orig}], far_done, tgt_code) if far_done else []
+    mem_block = ""
+    if mem:
+        flat = lambda t: (t or "").replace("\n", " / ")
+        mem_block = (
+            "\n\n## 本集其他位置出现过的相同 / 相近原文（译文记忆，供统一参考）\n"
+            + "\n".join(
+                f"位置 {fmt_time(t)}：{flat(o)} → {tr}　〔前一句：{flat(p) or '（无）'}　后一句：{flat(n) or '（无）'}〕"
+                for _, t, o, tr, p, n in mem
+            )
+        )
+    ctx_lines = [_format_context_cue_line(c, cue["id"], tgt_code) for c in context]
+    user = (
+        f"## 术语表\n{prompts.glossary_text(terms)}"
+        + "\n\n## 本条待译原文\n" + "\n".join(seg_lines)
+        + ((("\n\n## 本条改之前的来源（只看时间和语境，内容以原文为准）\n" if orig_edited else "\n\n## 本条的来源\n")
+            + "\n".join(src_lines)) if src_lines else "")
+        + mem_block
+        + "\n\n## 前后文（按时间顺序排列，含时间、类型、说话人与已定译文）\n" + "\n".join(ctx_lines)
+    )
+    if instruction:
+        user += f"\n\n## 补充说明\n{instruction}"
+    use_img = image_path if cfg.llm.frames else None
+    res = _chat_json_optional_image(llm, system, user, image_path=use_img)
+    if isinstance(res, dict) and (res.get("tr") or "").strip():
+        got = _normalize_single_cue_alt(res, cur_orig, src_code, tgt)
+        if got:
+            return got
+    for a in (res.get("alts") or []) if isinstance(res, dict) else []:
+        got = _normalize_single_cue_alt(a, cur_orig, src_code, tgt)
+        if got:
+            return got
+    return None
+
+
+def retranslate(cfg, cache_dir, cue, context, src_code, tgt_code, terms, instruction="", sources=(), orig_edited=False,
+                summary="", style_profile="", image_path=None):
     """整句重译：给出 3 个候选 [{"orig": 分好段的原文, "tr": 分好段的译文}]。
     分段可以保持，也可以按来源字幕的时间、停顿和每屏长度重新分（原文文字不变，只动“｜”的位置）。
     context 是前后几条字幕（含当前条）；sources 是这条字幕的来源条目（带时间）。
@@ -1502,11 +1652,18 @@ def retranslate(cfg, cache_dir, cue, context, src_code, tgt_code, terms, instruc
     src, tgt = lang.get(src_code), lang.get(tgt_code)
     cur_orig = cue["orig"]["text"]
     cur_tr = cue.get("tr", {}).get(tgt_code, {}).get("text", "")
-    bg = prompts._background(cfg.project.context, cfg.project.synopsis)
+    macro_ctx = _translation_context(cfg.project.context, summary, style_profile, cfg.project.content_kind)
+    bg = prompts._background(macro_ctx, cfg.project.synopsis)
+    first_time_note = (
+        "当前这条字幕尚未有译文（新建或补漏条目）：第 1 个推荐候选必须优先保证与前后紧邻已译字幕的语境、语气和呼应关系一致"
+        "（若紧邻句存在同词附和、复述或问答呼应，第 1 候选须沿用一致译法），第 2、3 候选再提供自然的替代表达。\n"
+        if not cur_tr.strip() else ""
+    )
     system = (f"你是资深{src.name}→{tgt.name}影视字幕译者兼校对。{bg}\n"
               f"给你一条字幕的原文、当前分段和译文、它的来源（原来的字幕 / 画面字 / 语音，带时间）和前后文，"
               f"请给出 3 个不同的{tgt.name}译文候选，按推荐程度排序。\n"
-              "分段：一条字幕可以用“｜”分成几屏依次显示。当前分段合理就保持；不合理就重新分。"
+              + first_time_note
+              + "分段：一条字幕可以用“｜”分成几屏依次显示。当前分段合理就保持；不合理就重新分。"
               "分段要对应来源里原来的换屏和说话的停顿（看来源的时间），每屏一眼读得完、不超过 2 行；"
               "一屏放得下又没有明显停顿的不要分。原文和译文必须分成同样多段、一一对应，"
               "原文只能调整“｜”的位置，文字一个字都不能改。不同候选的分段可以不同。\n"
@@ -1523,32 +1680,20 @@ def retranslate(cfg, cache_dir, cue, context, src_code, tgt_code, terms, instruc
                  for i, (a, b) in enumerate(parts)]
     src_lines = [f"[{prompts.SRC_LABEL.get(s['src'], s['src'])} {fmt_time(s['start'])}-{fmt_time(s['end'])}] "
                  f"{prompts.lines_text(s)}" for s in sorted(sources, key=lambda s: s["start"])]
-    ctx = []
-    for c in context:
-        mark = "→ 本条" if c["id"] == cue["id"] else "　 "
-        ctx.append(f"{mark} {c['orig']['text'].replace(chr(10), ' / ')}　〔当前译文：{c.get('tr', {}).get(tgt_code, {}).get('text', '')}〕")
+    ctx = [_format_context_cue_line(c, cue["id"], tgt_code) for c in context]
     user = (f"## 术语表\n{prompts.glossary_text(terms)}\n\n## 本条当前分段\n" + "\n".join(seg_lines)
             + ((("\n\n## 本条改之前的来源（只看时间和语境，内容以原文为准）\n" if orig_edited else "\n\n## 本条的来源\n")
                 + "\n".join(src_lines)) if src_lines else "")
             + "\n\n## 前后文\n" + "\n".join(ctx))
     if instruction:
         user += f"\n\n## 额外要求\n{instruction}"
-    res = llm.chat_json(system, user)
+    use_img = image_path if cfg.llm.frames else None
+    res = _chat_json_optional_image(llm, system, user, image_path=use_img)
     out = []
     for a in res.get("alts", []) or []:
-        if isinstance(a, str):
-            a = {"tr": a}
-        if not isinstance(a, dict) or not (a.get("tr") or "").strip():
-            continue
-        o, t = (a.get("orig") or "").strip(), tgt.normalize_orthography(a["tr"].strip())
-        if norm(o.replace("｜", "")) != norm(cur_orig.replace("｜", "")):
-            o = cur_orig  # 原文的字被改了：不采用它的原文，保持当前原文
-        if len(segments.pieces(o)) != len(segments.pieces(t)):
-            if len(segments.pieces(t)) == len(segments.pieces(cur_orig)):
-                o = cur_orig
-            else:  # 段数怎么也对不上：都不分段
-                o, t = segments.unbar(o, src_code), segments.unbar(t, tgt_code)
-        out.append({"orig": o, "tr": t})
+        got = _normalize_single_cue_alt(a, cur_orig, src_code, tgt)
+        if got:
+            out.append(got)
     return out[:3]
 
 

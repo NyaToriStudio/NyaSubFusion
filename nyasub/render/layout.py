@@ -210,9 +210,9 @@ def _fixed_track_region(it):
 
 def _trim_sequential_fixed(fixed):
     """修剪固定层顺序流（如连续歌词 dock align=7、同侧竖排/绑定画面字序列）首尾 <=0.8s 的淡出尾影重叠。
-    只作用于 kind != 'info'（不碰说明牌/人名条），且仅当两条属于同一停靠位或同一画面重叠区域、
+    只作用于 kind != 'info'（不碰说明牌/人名条）且非同步滚动字幕，仅当两条属于同一停靠位或同一画面重叠区域、
     后句起止明显晚于前句、前句非 manual_end 时修剪，不误伤真正长时间并发的双轨歌词或双人对话。"""
-    seq = [it for it in fixed if it.get("kind") != "info"]
+    seq = [it for it in fixed if it.get("kind") != "info" and not isinstance(it.get("scroll"), dict)]
     seq.sort(key=lambda x: (x["start"], x["end"]))
     for i, a in enumerate(seq):
         if a.get("manual_end"):
@@ -244,13 +244,15 @@ def build(cues, profile, cfg, src_code, tokens=None, ocr_rects=None):
     all_items = []
     for cue in sorted(cues, key=lambda c: c["start"]):
         all_items += _expand(cue, profile, cfg, src_code, targets, (tokens or {}).get(cue.get("id"), {}), seen, ocr_rects=ocr_rects)
-    # 双轨模型：画面附着层（贴原文旁 / 绑定硬字幕的 telop / 停靠 / 手动拖过位置 / 竖排）不进纯声道流的 _resolve_overlaps
+    # 双轨模型：画面附着层（贴原文旁 / 绑定硬字幕的 telop / 停靠 / 手动拖过位置 / 竖排 / 同步滚动）不进纯声道流的 _resolve_overlaps
+    use_scroll_move = bool(getattr(profile, "scroll_move", False))
     is_fixed = lambda m: bool(
         m.get("placement") != "bottom"
         or m.get("pos")
         or m.get("near")
         or m.get("vertical") is True
         or m.get("align") is not None
+        or (use_scroll_move and isinstance(m.get("scroll"), dict))
     )
     fixed = [m for m in all_items if is_fixed(m)]
     bottom = _resolve_overlaps([m for m in all_items if not is_fixed(m)], merge=profile.simultaneous == "merge")
@@ -269,6 +271,14 @@ def _pos(cue):
     p = cue.get("pos")
     if isinstance(p, (list, tuple)) and len(p) == 2 and all(isinstance(v, (int, float)) for v in p):
         return [min(max(float(p[0]), 0.0), 1.0), min(max(float(p[1]), 0.0), 1.0)]
+    return None
+
+
+def _move_offset(cue):
+    """移动字幕手动拖动/方向键微调的 2D 相对位移 [dx, dy]（相对画面宽高 -1~1，同时叠加到轨迹起止点）；没有返回 None。"""
+    p = cue.get("move_offset")
+    if isinstance(p, (list, tuple)) and len(p) == 2 and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in p):
+        return [min(max(float(p[0]), -1.0), 1.0), min(max(float(p[1]), -1.0), 1.0)]
     return None
 
 
@@ -448,8 +458,14 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
     cue_pos = _pos(cue)
     explicit_near = _near(cue)
     cue_align = _align_opt(cue)
+    is_scroll_move = bool(
+        getattr(profile, "scroll_move", False)
+        and isinstance(cue.get("scroll"), dict)
+        and not cue_pos
+        and cue_align is None
+    )
     eff_align = cue_align if cue_align is not None else (
-        lcfg.align if placement == "dock" and not explicit_near and not cue_pos else None
+        lcfg.align if placement == "dock" and not explicit_near and not cue_pos and not is_scroll_move else None
     )
     cue_ta = _text_align_opt(cue)
     eff_ta = cue_ta or (lcfg.text_align if lcfg.text_align != "auto" else None)
@@ -463,7 +479,7 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
     else:
         eff_v = None
     auto_telop_near = None
-    if placement != "near" and not explicit_near and not cue_pos and eff_align is None:
+    if placement != "near" and not is_scroll_move and not explicit_near and not cue_pos and eff_align is None:
         auto_telop_near = _resolve_ocr_near(cue, ocr_rects)
     eff_near = explicit_near or (_rect(cue) if placement == "near" else auto_telop_near)
     telop_bound = bool(placement != "near" and (explicit_near or auto_telop_near))
@@ -474,8 +490,8 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
     cue_me = bool(cue["manual_end"]) if "manual_end" in cue else bool(cue.get("manual_time"))
     cue_mt = bool(cue.get("manual_time") or cue_ms or cue_me)
     style_ov = cue.get("style_override") if isinstance(cue.get("style_override"), dict) else None
-    # placement == "near"：整块贴在画面字旁，不按 max_lines 切分成多屏（与旧说明文字行为一致）
-    if placement == "near":
+    # placement == "near" 或启用 scroll_move 的滚动字幕：整块一体排版/同步滚动，不按 max_lines 拆成多屏二次加速滚过
+    if placement == "near" or is_scroll_move:
         lys, lidxs = [], []
         first_shown = ""
         for orig_idx, ly, code, t, key in texts:
@@ -501,7 +517,8 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
             "vertical": eff_v, "align": eff_align, "text_align": eff_ta, "style_override": style_ov,
             "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
             "text": first_shown,  # 没折行的（竖排时按换行分列，同行空格留为列内间距）
-            **({"scroll": cue["scroll"]} if isinstance(cue.get("scroll"), dict) and not _pos(cue) else {}),
+            **({"scroll": cue["scroll"]} if isinstance(cue.get("scroll"), dict) else {}),
+            **({"move_offset": mv_off} if (mv_off := _move_offset(cue)) is not None else {}),
             "sources": cue.get("sources", []), "onscreen": cue.get("onscreen", False),
             "manual_time": cue_mt, "manual_start": cue_ms, "manual_end": cue_me,
         }]
@@ -582,7 +599,8 @@ def _expand_with_layout(cue, layout_name, profile, cfg, src_code, targets, tok, 
                 "vertical": eff_v, "align": eff_align, "text_align": eff_ta, "style_override": style_ov,
                 "layers": lys, "layer_indices": lidxs, "ass_layer": ass_layer,
                 **({"text": raw_vtext} if raw_vtext else {}),
-                **({"scroll": cue["scroll"]} if isinstance(cue.get("scroll"), dict) and not _pos(cue) else {}),
+                **({"scroll": cue["scroll"]} if isinstance(cue.get("scroll"), dict) else {}),
+                **({"move_offset": mv_off} if (mv_off := _move_offset(cue)) is not None else {}),
                 "sources": cue.get("sources", []), "onscreen": seg_on,
                 "manual_time": cue_mt, "manual_start": False, "manual_end": False,
             })

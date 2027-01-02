@@ -709,7 +709,13 @@ export function EditorPage() {
         if (ae && ae !== document.body) ae.blur?.();
       }}>
         <Player ref={player} preview={shownPreview} boxes={showBoxes ? d.ocr : undefined} onTime={onTime} rate={rate} onPlaying={setPlaying}
-                onMoveSub={(cid, pos) => { setSel(cid); edit(() => api.editCue(s.pid!, cid, { pos }), "位置已保存（右栏可以恢复自动）"); }}
+                onMoveSub={(cid, pos, isMoveOffset) => {
+                  setSel(cid);
+                  edit(
+                    () => api.editCue(s.pid!, cid, isMoveOffset ? { move_offset: pos, pos: null } : { pos, move_offset: null }),
+                    isMoveOffset ? "移动轨迹相对位置已保存（右栏可以恢复自动）" : "位置已保存（右栏可以恢复自动）",
+                  );
+                }}
                 onPickSub={setSel} onOcrAvoid={setOcrAvoid}
                 avoidZones={avoidZones} drawingZone={drawZone} onDrawZone={addAvoidZone}
                 onCancelDrawZone={() => setDrawZone(false)} onUpdateZone={updateAvoidZone} onDeleteZone={deleteAvoidZone}
@@ -1743,16 +1749,16 @@ function Inspector({ cue, index, onStep, time, onJump, indexMap, panels, onToggl
             <div className="dock-left">
               <div className="minidock" title="画面九宫格停靠（也可直接在视频画面上拖动字幕定位）">
                 {MINI_DOCK.map(([an, icon, tip]) => (
-                  <button type="button" key={an} className={!cue.pos && cue.align === an ? "on" : ""} title={tip}
-                          onClick={(e) => { e.currentTarget.blur(); patch({ align: an, pos: null }, `已放到${tip}`); }}>{icon}</button>
+                  <button type="button" key={an} className={!cue.pos && !cue.move_offset && cue.align === an ? "on" : ""} title={tip}
+                          onClick={(e) => { e.currentTarget.blur(); patch({ align: an, pos: null, move_offset: null }, `已放到${tip}`); }}>{icon}</button>
                 ))}
               </div>
-              {cue.pos ? (
+              {cue.pos || cue.move_offset ? (
                 <button type="button" className="dock-rst active" title="已在画面手动拖动定位，点击恢复自动位置"
-                        onClick={(e) => { e.currentTarget.blur(); patch({ pos: null, align: null }, "已恢复自动位置"); }}>手拖 · ↺自动</button>
+                        onClick={(e) => { e.currentTarget.blur(); patch({ pos: null, move_offset: null, align: null }, "已恢复自动位置"); }}>手拖 · ↺自动</button>
               ) : cue.align ? (
                 <button type="button" className="dock-rst active" title="点击恢复自动位置"
-                        onClick={(e) => { e.currentTarget.blur(); patch({ align: null, pos: null }, "已恢复自动位置"); }}>↺ 恢复自动</button>
+                        onClick={(e) => { e.currentTarget.blur(); patch({ align: null, pos: null, move_offset: null }, "已恢复自动位置"); }}>↺ 恢复自动</button>
               ) : (
                 <span className="dock-rst dim">自动位置</span>
               )}

@@ -1767,7 +1767,8 @@ def create_app(token: str | None = None) -> FastAPI:
             it = p["item"]
             base = {"kind": p["kind"], "placement": p.get("placement", "bottom"), "layout": it.get("layout"),
                     "start": it["start"], "end": it["end"], "sources": it.get("sources", []),
-                    "cue": it.get("cue"), "moved": bool(it.get("pos")), "align": it.get("align")}
+                    "cue": it.get("cue"), "moved": bool(it.get("pos") or it.get("move_offset")), "align": it.get("align"),
+                    **({"move_offset": it["move_offset"]} if it.get("move_offset") else {})}
             if p.get("vchars"):
                 base.update(style=p.get("style") or it["layers"][0][0].style, type=it.get("type"),
                             x=p.get("x"), y=p.get("y"), vbox=p["vbox"], vchars=p["vchars"])
@@ -1880,7 +1881,7 @@ def create_app(token: str | None = None) -> FastAPI:
         """批量修改多条字幕的排版/属性（位置对齐、排布方向、类型、说话人等）或批量删除，算一步撤销。"""
         ids = list(body.get("ids") or [])
         raw = body.get("fields") or {}
-        allowed = {k: v for k, v in raw.items() if k in ("align", "text_align", "pos", "vertical", "type", "show_orig", "review", "speaker", "delete")}
+        allowed = {k: v for k, v in raw.items() if k in ("align", "text_align", "pos", "move_offset", "vertical", "type", "show_orig", "review", "speaker", "delete")}
         if not ids or not allowed:
             raise HTTPException(400, "要给 ids 和 fields")
         _, proj = project_paths(pid)
@@ -2218,18 +2219,60 @@ def create_app(token: str | None = None) -> FastAPI:
                         "rect": e["rect"], "event": e}
         for s in (run._asr_fixed(run.results.get("asr")) or {}).get("segments", []):
             if s["id"] == sid:
-                return {"id": sid, "src": "asr", "start": s["start"], "end": s["end"], "text": s["text"]}
+                return {"id": sid, "src": "asr", "start": s["start"], "end": s["end"], "text": s["text"],
+                        **({"speaker": s["speaker"]} if s.get("speaker") else {})}
         for it in (run.results.get("fuse") or {}).get("items", []):
             if it["id"] == sid and it["src"] == "asr":
-                return {"id": sid, "src": "asr", "start": it["start"], "end": it["end"], "text": it["text"]}
+                return {"id": sid, "src": "asr", "start": it["start"], "end": it["end"], "text": it["text"],
+                        **({"speaker": it["speaker"]} if it.get("speaker") else {})}
         return None
 
-    # 新建 / 并入时给大模型的提示：来源是什么
-    _SOURCE_HINT = {
-        "ocr": "这是画面上打出来的字（标题、说明等），没有人念出来：译成简短的字幕，不要加原文里没有的内容",
-        "asr": "原文来自语音识别，可能有听错的字：结合前后文理解，译成自然的字幕",
-        "subs": "",
-    }
+    def _source_hint(src_kind: str, cue_type: str = "dialogue") -> str:
+        """新建 / 并入来源时给大模型的客观来源说明（区分画面说明牌 info 与画面说话台词硬字幕 dialogue）。"""
+        if src_kind == "ocr":
+            if cue_type in ("info", "name", "title"):
+                return "这是画面上的说明/标题类文字：结合画面与前后文译成简洁准确的说明字幕，不要加原文里没有的内容"
+            return "这是画面上打出的说话台词硬字幕：结合画面、说话人与前后紧邻对话语境译成自然连贯的台词（紧邻句若有同词附和或呼应须保持译法统一）"
+        if src_kind == "asr":
+            return "原文来自语音识别，可能有听错的字：结合前后文与画面理解，译成自然的台词字幕"
+        return ""
+
+    def _merged_glossary_meta(run):
+        """读取最新术语表（作品表 + 单集人工表 + 翻译阶段沉淀表）以及本集概要与语体基调，供单条新建翻译/重译对齐整集上下文。"""
+        from ..core import glossary as gl_mod
+
+        sp = run.series_glossary_path()
+        series_terms = gl_mod.load_series_terms(sp) if sp else []
+        ep_terms = gl_mod.load_episode_terms(run.episode_glossary_path())
+        saved = gl_mod.merge_terms(series_terms, ep_terms)
+        tr_gl = (run.results.get("translate") or {}).get("glossary") or {}
+        org_gl = (run.results.get("organize") or {}).get("glossary") or {}
+        terms = gl_mod.merge_terms(saved, [dict(t, **{"from": run.proj.stem}) for t in tr_gl.get("terms", [])])
+        summary = (tr_gl.get("summary") or org_gl.get("summary") or "").strip()
+        style_profile = (tr_gl.get("style_profile") or org_gl.get("style_profile") or "").strip()
+        return terms, summary, style_profile
+
+    def _single_cue_image(run, cue, sources=()):
+        """获取单条字幕所在时刻的参考画面截图（优先取原视频中间帧并缓存于 media/frames，无视频时回退来源特写）。"""
+        if not run.cfg.llm.frames:
+            return None
+        has_vid = bool((run.results.get("probe") or {}).get("video") and run.proj.video and Path(run.proj.video).is_file())
+        if has_vid:
+            from ..sources import media
+
+            mid_t = (float(cue.get("start", 0.0)) + float(cue.get("end", 0.0))) * 0.5
+            try:
+                got = media.grab_frames(str(run.proj.video), [mid_t], run.proj.media("frames"))
+                p = got.get(round(mid_t * 2) / 2) or (next(iter(got.values())) if got else None)
+                if p and Path(p).is_file():
+                    return p
+            except Exception:
+                pass
+        for s in sources or ():
+            cp = s.get("crop")
+            if cp and (run.proj / cp).is_file():
+                return run.proj / cp
+        return None
 
     def _source_text(run, src):
         """来源的文字当字幕原文：画面字的几行接成一句（画面上的换行只是排版），字幕 / 语音保留原来的换行。"""
@@ -2239,27 +2282,34 @@ def create_app(token: str | None = None) -> FastAPI:
         return (segments.joiner(run.src) if src["src"] == "ocr" else "\n").join(lines)
 
     def _source_for_llm(src, typ):
-        """给大模型看的来源条目（带时间）。"""
+        """给大模型看的来源条目（带时间与可选声纹说话人）。"""
         if src["src"] == "ocr":
             return dict(src["event"], src="ocr")
-        return {k: src[k] for k in ("id", "src", "start", "end", "text")}
+        out = {k: src[k] for k in ("id", "src", "start", "end", "text")}
+        if src.get("speaker"):
+            out["speaker"] = src["speaker"]
+        return out
 
     def _translate_one(run, cues, cue, hint, sources, edited=False):
-        """新建 / 改了原文的一条字幕，配了大模型就翻译。返回 ({语言: 推荐的候选 {"orig", "tr"}（带“｜”分段）}, 提示)。"""
-        from ..llm.translate import retranslate as do
+        """新建 / 改了原文的一条字幕，配了大模型就按整集流水线上下文规格连贯翻译。返回 ({语言: {"orig", "tr"}}, 提示)。"""
+        from ..llm.translate import translate_one_cue
 
         if run.cfg.llm_mode() != "api":
             return {}, "没有配置大模型接口，译文要自己填"
-        ctx = sorted([c for c in cues if c["id"] != cue["id"]] + [cue], key=lambda c: c["start"])
+        ctx = sorted([c for c in cues if c["id"] != cue["id"]] + [cue], key=lambda c: (c["start"], c["end"]))
         i = ctx.index(cue)
-        terms = ((run.results.get("translate") or {}).get("glossary") or {}).get("terms", [])
+        terms, summary, style_profile = _merged_glossary_meta(run)
+        img_path = _single_cue_image(run, cue, sources)
         out, note = {}, None
         for tgt in (lang.canonical(t) for t in run.cfg.project.targets):
             try:
-                alts = do(run.cfg, run.proj / "llm_cache", cue, ctx[max(0, i - 5): i + 5], run.src, tgt, terms, hint,
-                          sources, orig_edited=edited)
-                if alts and alts[0].get("tr"):
-                    out[tgt] = alts[0]
+                got = translate_one_cue(
+                    run.cfg, run.proj / "llm_cache", cue, ctx[max(0, i - 6): i + 7],
+                    run.src, tgt, terms, hint, sources, orig_edited=edited,
+                    summary=summary, style_profile=style_profile, all_cues=cues, image_path=img_path,
+                )
+                if got and got.get("tr"):
+                    out[tgt] = got
             except env.Cancelled:
                 raise
             except Exception as e:  # 翻译失败也照样保存，译文自己填
@@ -2304,9 +2354,15 @@ def create_app(token: str | None = None) -> FastAPI:
             op.update(rect=src["rect"], onscreen=True)
         if users:  # 来源已经用在别的字幕里，用户特意另建一条：重新翻译后也照样保留
             op["keep"] = True
+        # 若由融合层或同期语音对齐了说话人，一并继承到新建字幕上，方便单条上下文翻译识别对话轮次
+        fused_spk = next((it.get("speaker") for it in (run.results.get("fuse") or {}).get("items", [])
+                          if it.get("id") == sid and it.get("speaker")), None) or src.get("speaker")
+        if fused_spk:
+            op["speaker"] = fused_spk
         cue = {"id": "__pending__", "start": s_ins, "end": e_ins, "type": typ, "sources": [sid],
-               "orig": {"lang": run.src, "text": orig}, "tr": {}}
-        alts, note = _translate_one(run, cues, cue, _SOURCE_HINT[src["src"]], [_source_for_llm(src, typ)])
+               "orig": {"lang": run.src, "text": orig}, "tr": {},
+               **({"speaker": fused_spk} if fused_spk else {})}
+        alts, note = _translate_one(run, cues, cue, _source_hint(src["src"], typ), [_source_for_llm(src, typ)])
         op["tr"] = {k: segments.unbar(a["tr"], k) for k, a in alts.items()}
         nid = store.add_insert_op(op)
         if users:
@@ -2433,7 +2489,7 @@ def create_app(token: str | None = None) -> FastAPI:
             items = run._items(cues)
             new = {k: v for k, v in cue.items() if k != "parts"}
             new.update(orig={**cue["orig"], "text": orig}, start=start, end=end, sources=body["sources"])
-            alts, note = _translate_one(run, cues, new, _SOURCE_HINT[src["src"]],
+            alts, note = _translate_one(run, cues, new, _source_hint(src["src"], cue.get("type", "dialogue")),
                                         [items[x] for x in cue.get("sources", []) if x in items and x != sid]
                                         + [_source_for_llm(src, cue.get("type"))], edited=True)
             tr = {}
@@ -2605,15 +2661,17 @@ def create_app(token: str | None = None) -> FastAPI:
         if i is None:
             raise HTTPException(404, "没有这条字幕")
         tgt = lang.canonical(body.get("lang") or run.cfg.project.targets[0])
-        terms = ((run.results.get("translate") or {}).get("glossary") or {}).get("terms", [])
+        terms, summary, style_profile = _merged_glossary_meta(run)
         items = run._items(cues)
         # 用户手动改过原文（这一条，或者拆分前的那一条）：重译以改后的原文为准，来源只看时间和语境
         fields = EditStore(run.proj).load()["cues"]
         base = rebase.split_id(cid)[0]
         edited = "orig" in fields.get(cid, {}) or (base is not None and "orig" in fields.get(base, {}))
-        alts = do(run.cfg, run.proj / "llm_cache", cues[i], cues[max(0, i - 3): i + 4], run.src, tgt, terms,
-                  body.get("instruction", ""), [items[x] for x in cues[i].get("sources", []) if x in items],
-                  orig_edited=edited)
+        cue_srcs = [items[x] for x in cues[i].get("sources", []) if x in items]
+        img_path = _single_cue_image(run, cues[i], cue_srcs)
+        alts = do(run.cfg, run.proj / "llm_cache", cues[i], cues[max(0, i - 4): i + 5], run.src, tgt, terms,
+                  body.get("instruction", ""), cue_srcs, orig_edited=edited,
+                  summary=summary, style_profile=style_profile, image_path=img_path)
         return {"alts": alts, "lang": tgt}
 
     @app.post("/api/projects/{pid}/cues/{cid}/relisten")

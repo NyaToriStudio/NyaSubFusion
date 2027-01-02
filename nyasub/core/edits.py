@@ -99,7 +99,7 @@ def _fields(cues, fields):
             continue
         c = dict(c, tr={k: dict(v) for k, v in c.get("tr", {}).items()}, orig=dict(c["orig"]))
         old_s, old_e, old_p = float(c["start"]), float(c["end"]), c.get("parts")
-        for k in ("start", "end", "type", "review", "parts", "rect", "show_orig", "pos", "near", "vertical", "align", "text_align", "layout", "sources", "style_override", "auto_edits", "song_ref", "song_locked") + tuple(SEG_KEYS):
+        for k in ("start", "end", "type", "review", "parts", "rect", "show_orig", "pos", "move_offset", "near", "vertical", "align", "text_align", "layout", "sources", "style_override", "auto_edits", "song_ref", "song_locked") + tuple(SEG_KEYS):
             if k in e:
                 c[k] = e[k]
         if "speaker" in e:
@@ -228,6 +228,7 @@ def _merge(cues, op):
         head["rect"] = [round(min(r[0] for r in rects), 4), round(min(r[1] for r in rects), 4),
                         round(max(r[2] for r in rects), 4), round(max(r[3] for r in rects), 4)]
         head.pop("pos", None)
+        head.pop("move_offset", None)
         head.pop("near", None)
     elif len(rects) == 1 and "rect" not in head:
         head["rect"] = list(rects[0])
@@ -427,7 +428,7 @@ def piece_isolate_ops(cue, seg):
 
 FIELD_LBL = {"orig": "原文", "tr": "译文", "start": "时间", "end": "时间", "parts": "分段时间", "type": "类型",
              "review": "审校状态", "delete": "删除", "rect": "位置", "near": "位置", "show_orig": "原文显示", "vertical": "排布方向",
-             "align": "画面位置", "text_align": "文字对齐", "pos": "位置", "layout": "版式", "style_override": "单条样式",
+             "align": "画面位置", "text_align": "文字对齐", "pos": "位置", "move_offset": "移动轨迹位置", "layout": "版式", "style_override": "单条样式",
              "speaker": "说话人", "song_ref": "关联歌曲",
              "parts_type": "分段类型", "parts_show": "分段原文显示", "parts_layout": "分段版式", "sources": "关联的来源"}
 OP_LBL = {"split": "拆分", "merge": "合并", "insert": "插入"}
@@ -729,7 +730,7 @@ class Store:
             e = self.load()
             e["ops"].append({"op": "merge", "ids": sorted_ids})
             cur = dict(e["cues"].get(head["id"]) or {})
-            for k in ("parts", "pos", "near", *SEG_KEYS):
+            for k in ("parts", "pos", "move_offset", "near", *SEG_KEYS):
                 cur.pop(k, None)
             if "orig" in cur:
                 cur["orig"] = head["orig"]["text"]

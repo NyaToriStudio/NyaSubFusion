@@ -2694,4 +2694,176 @@ def test_unseen_context_masks_other_detected_boxes_and_near_merges_only_adjacent
     assert layout._resolve_ocr_near(cue_2line, adj_rects) == [0.211, 0.806, 0.787, 0.958]
 
 
+def test_scroll_move_relative_offset_lane_splitting_and_bottom_avoidance():
+    """议题 7 回归：
+    1) 移动字幕支持 2D 相对位移 move_offset=[dx, dy]，同时平移 \\move 起止点且保持滚动速度/方向不变（不退化为静态 \\pos）；
+    2) 前后顺序入画且空间不追尾的横向滚动字幕保持同轨平稳滚动；同时入画上下并列的双行滚动署名（如「編集」与「音響効果」）自动分道错开且保持上下相对顺序；
+    3) 移动字幕扫过的条带写入 boxes，普通底部旁白/台词自动上抬避让移动字幕，绝不重叠撞车。"""
+    from nyasub.core.config import Config, ProfileCfg
+    from nyasub.render import ass, layout
+
+    cfg = Config()
+    prof = ProfileCfg(name="mv", default_layout="bilingual", type_layouts={"info": "translation"}, scroll_move=True, avoid_hardsub=True)
+
+    cues = [
+        # 顺序入画不追尾的两条滚动署名：应保持同一基准 Y 轨道
+        {
+            "id": "q_s1", "start": 10.0, "end": 15.6, "type": "info", "onscreen": True, "sources": ["os1"],
+            "rect": [0.40, 0.83, 0.60, 0.95],
+            "scroll": {"axis": "x", "dir": -1, "band": [0.83, 0.95], "w_norm": 0.18},
+            "orig": {"lang": "ja", "text": "声 松たか子"}, "tr": {"zh-Hans": {"text": "朗读 松隆子"}},
+        },
+        {
+            "id": "q_s2", "start": 12.2, "end": 17.8, "type": "info", "onscreen": True, "sources": ["os2"],
+            "rect": [0.40, 0.83, 0.60, 0.95],
+            "scroll": {"axis": "x", "dir": -1, "band": [0.83, 0.95], "w_norm": 0.18},
+            "orig": {"lang": "ja", "text": "撮影 金沢裕司"}, "tr": {"zh-Hans": {"text": "摄影 金泽裕司"}},
+        },
+        # 同时段同水平位置上下双行滚动署名（上行「編集」y=0.83..0.89，下行「音響効果」y=0.89..0.95）：必须自动分道且上行在上轨
+        {
+            "id": "q_top_row", "start": 20.1, "end": 26.2, "type": "info", "onscreen": True, "sources": ["os_top"],
+            "rect": [0.37, 0.83, 0.63, 0.89],
+            "scroll": {"axis": "x", "dir": -1, "band": [0.83, 0.95], "w_norm": 0.26},
+            "orig": {"lang": "ja", "text": "編集 行徳美津子"}, "tr": {"zh-Hans": {"text": "剪辑 行德美津子"}},
+        },
+        {
+            "id": "q_bot_row", "start": 19.9, "end": 26.2, "type": "info", "onscreen": True, "sources": ["os_bot"],
+            "rect": [0.35, 0.89, 0.65, 0.95],
+            "scroll": {"axis": "x", "dir": -1, "band": [0.83, 0.95], "w_norm": 0.30},
+            "orig": {"lang": "ja", "text": "音響効果 河原久美子"}, "tr": {"zh-Hans": {"text": "音响效果 河原久美子"}},
+        },
+        # 同时段普通底部旁白：必须避开原画面硬字幕（0.83..0.95）以及分道后的两轨滚动译文
+        {
+            "id": "q_nar", "start": 19.5, "end": 25.5, "type": "narration", "onscreen": False, "sources": ["c_nar"],
+            "orig": {"lang": "ja", "text": "今に受け継がれた手仕事の数々。"},
+            "tr": {"zh-Hans": {"text": "诸多手工技艺才得以传承至今"}},
+        },
+    ]
+    hardsubs = [
+        {"id": "os_band", "start": 10.0, "end": 27.0, "rect": [0.0, 0.83, 1.0, 0.95], "vertical": False},
+    ]
+    items = layout.build(cues, prof, cfg, "ja")
+    px, py, _, placed = ass.place(items, prof, cfg.render.styles, 16 / 9, hardsubs)
+    by_cue = {p["item"]["cue"]: p for p in placed}
+
+    # 1) 顺序不追尾保持同轨
+    assert by_cue["q_s1"]["move"][1] == by_cue["q_s2"]["move"][1]
+
+    # 2) 并排上下双行自动分道，且上行「剪辑」Y 坐标严格高于（小于）下行「音响效果」顶边
+    y_bot_lane = by_cue["q_bot_row"]["move"][1]
+    h_bot_lane = sum(r["height"] for r in by_cue["q_bot_row"]["rows"])
+    y_top_lane = by_cue["q_top_row"]["move"][1]
+    h_top_lane = sum(r["height"] for r in by_cue["q_top_row"]["rows"])
+    assert y_top_lane <= y_bot_lane - h_bot_lane - 6
+
+    # 3) 普通底部旁白底边严格避开上轨滚动译文顶边（或停靠顶部安全区），绝不重叠
+    scroll_top_edge = y_top_lane - h_top_lane
+    nar_bot = py - by_cue["q_nar"]["margin_v"]
+    nar_top = nar_bot - sum(r["height"] for r in by_cue["q_nar"]["rows"])
+    assert nar_bot <= scroll_top_edge - 6 or nar_top >= 40 and nar_bot < 250
+
+    # 4) 手动 2D 相对偏移 move_offset=[+0.05, -0.10]：同时平移起止点 (x1+dx, y1+dy, x2+dx, y2+dy)，仍保持 \move 滚动
+    cue_shifted = dict(cues[0], move_offset=[0.05, -0.10])
+    items_sh = layout.build([cue_shifted], prof, cfg, "ja")
+    _, _, _, placed_sh = ass.place(items_sh, prof, cfg.render.styles, 16 / 9, [])
+    mv0 = by_cue["q_s1"]["move"]
+    mv1 = placed_sh[0]["move"]
+    dx_exp, dy_exp = round(0.05 * px), round(-0.10 * py)
+    assert mv1 == [mv0[0] + dx_exp, mv0[1] + dy_exp, mv0[2] + dx_exp, mv0[3] + dy_exp]
+    assert (mv1[2] - mv1[0], mv1[3] - mv1[1]) == (mv0[2] - mv0[0], mv0[3] - mv0[1])
+
+
+def test_slit_band_assignment_cross_seam_item_band_and_multiline_scroll():
+    """议题 8 回归（「資料提供 / 秩父宮妃勢津子殿下顕彰委員会 / 歌志内市郷土館 札幌テレビ放送」）：
+    1) _smart_cuts 优先在真正的组间宽空白（>=110px）处切分，绝不把「职务　姓名/机构」（40px 组内列间距）劈成上下两条 Band；
+    2) _resolve_slit_x_span：
+       - 单条框上沿蹭到上一条 Band 时按真实笔画像素加权锁定归属 Band，不因 ymid // band_total_h 错分到上一条 Band；
+       - 若超宽块跨越切缝（Band k 右端未占用字块紧贴切缝 + Band k+1 左端紧接切缝起笔，如缓存中的 bbox=[7,347,475,506]），
+         精准还原跨缝连续起止坐标，不再错抢前一条「映像技術」的起点；
+    3) 实测单条真实笔画上下沿 item_band 紧贴原字上沿排布（消除解码 ±0.025 外扩带来的悬空顶脸），
+       且 3 行移动字幕在 bottom/dock 版式下启用 scroll_move 时保持单块完整匀速滚过，绝不被 max_lines=2 劈成两段倍速重滚。"""
+    import numpy as np
+    from nyasub.core.config import Config, ProfileCfg
+    from nyasub.llm import refine_scroll
+    from nyasub.render import ass, layout
+
+    # 1) _smart_cuts：x=700..870 是 170px 组间大空白，x=1115..1155 是 40px 组内列间距（「資料提供　秩父宮妃…」）
+    ink = np.zeros((3200,), dtype=np.int64)
+    ink[40:700] = 28      # 前一组：「映像技術 正岡卓哉」
+    ink[870:1115] = 26    # 后一组左列：「資料提供」
+    ink[1155:2450] = 32   # 后一组右列：「秩父宮妃勢津子殿下顕彰委員会 / 歌志内市郷土館…」
+    ink[2700:3120] = 25   # 下一组
+    cuts = refine_scroll._smart_cuts(ink, 3200, max_seg=2500, min_seg=520, min_gap=110)
+    # 第一刀必须落在 700..870 的组间宽空白或 2450..2700 的组间宽空白，绝不落在 1115..1155 组内列间距
+    assert all(not (1110 <= c <= 1160) for c in cuts)
+    assert any(700 <= c <= 870 or 2450 <= c <= 2700 for c in cuts)
+
+    # 2) _resolve_slit_x_span：复现缓存中的跨缝 bbox=[7, 347, 475, 506]（9 条 Band，ch=276，banner_h=32 -> SH=2772, SW=2400）
+    ch, banner_h, SW = 276, 32, 2400
+    segs = [
+        (0, 1800), (1800, 3600), (3600, 5400),
+        (5400, 6540),   # Band 4 (k=3)：宽仅 1140px，左端 5440..6105 是「映像技術」，右端 6270..6525 是「資料提供」
+        (6540, 8940),   # Band 5 (k=4)：左端 6558..7680 紧接切缝 6540 是「秩父宮妃… / 歌志内市…」
+        (8940, 10800), (10800, 12600), (12600, 14400), (14400, 16000),
+    ]
+    SH = len(segs) * (banner_h + ch)
+    stroke_mask = np.zeros((ch, 16000), dtype=bool)
+    stroke_mask[56:122, 5440:6105] = True   # Band 4 左端：「映像技術 正岡卓哉」
+    stroke_mask[56:124, 6270:6525] = True   # Band 4 右端紧挨切缝 6540：「資料提供」
+    stroke_mask[55:218, 6558:7680] = True   # Band 5 左端紧接切缝 6540：「秩父宮妃… / 歌志内市…」
+    stroke_mask[54:120, 7990:8620] = True   # Band 5 右侧上行：「編集」
+    stroke_mask[150:218, 7860:8608] = True  # Band 5 右侧下行：「音響効果」
+
+    claimed = []
+    # 先解析「映像技術」（bbox=[17, 347, 295, 372]）
+    px0_a, px1_a, ly0_a, ly1_a, cl_a = refine_scroll._resolve_slit_x_span(
+        17, 347, 295, 372, segs, SW, SH, ch, banner_h, stroke_mask, claimed,
+    )
+    claimed.extend(cl_a)
+    assert 5430 <= px0_a <= 5455 and 6095 <= px1_a <= 6120
+
+    # 再解析跨缝「資料提供…」（bbox=[7, 347, 475, 506]）：起点必须锚定 Band 4 右端 6264（绝不抢 5416），终点延伸到 Band 5 的 7686
+    px0_b, px1_b, ly0_b, ly1_b, cl_b = refine_scroll._resolve_slit_x_span(
+        7, 347, 475, 506, segs, SW, SH, ch, banner_h, stroke_mask, claimed,
+    )
+    claimed.extend(cl_b)
+    assert 6255 <= px0_b <= 6280 and 7670 <= px1_b <= 7700
+
+    # 单条框上沿微蹭上一条 Band 空白但笔画全在 Band 5（如「編集」by0=440 落入 Band 4 底部空白）：仍精准归属 Band 5
+    px0_c, px1_c, ly0_c, ly1_c, _ = refine_scroll._resolve_slit_x_span(
+        606, 440, 868, 478, segs, SW, SH, ch, banner_h, stroke_mask, claimed,
+    )
+    assert 7980 <= px0_c <= 8010 and 8610 <= px1_c <= 8640
+
+    # 3) 实测紧致 item_band 与 3 行移动字幕完整单块滚动定位
+    cy0, sh = 1038, 1350
+    tight_band = refine_scroll._tighten_band_from_mask(stroke_mask, cy0, sh, [0.7694, 0.9728])
+    assert 0.805 <= tight_band[0] <= 0.815  # 剥离 ±0.025 外扩空白（0.7694 -> ~0.809，对应 1080p ~874px）
+    ib_b = refine_scroll._measure_item_band(stroke_mask, px0_b, px1_b, ly0_b, ly1_b, cy0, sh, tight_band)
+    assert 0.805 <= ib_b[0] <= 0.815 and 0.925 <= ib_b[1] <= 0.940
+
+    cfg = Config()
+    # 即使版式映射为 bottom（max_lines=2）或 dock（info_top），开启 scroll_move 后 3 行滚动署名也绝不被拆成两屏倍速重滚
+    for t_lay in ("info", "translation", "info_top"):
+        prof = ProfileCfg(name=f"mv_{t_lay}", default_layout="bilingual", type_layouts={"info": t_lay}, scroll_move=True)
+        cue_3line = {
+            "id": "q627", "start": 3516.75, "end": 3524.15, "type": "info", "onscreen": True, "sources": ["o2025_s7"],
+            "rect": [0.21, ib_b[0], 0.79, ib_b[1]],
+            "scroll": {"axis": "x", "dir": -1, "band": tight_band, "item_band": ib_b, "w_norm": 0.58},
+            "orig": {"lang": "ja", "text": "資料提供\n秩父宮妃勢津子殿下顕彰委員会\n歌志内市郷土館 札幌テレビ放送"},
+            "tr": {"zh-Hans": {"text": "资料提供\n秩父宫妃势津子殿下显彰委员会\n歌志内市乡土馆 札幌电视台"}},
+        }
+        built = layout.build([cue_3line], prof, cfg, "ja")
+        assert len(built) == 1, f"{t_lay} must keep 3-line scrolling credit as 1 intact block"
+        _, _, _, placed = ass.place(built, prof, cfg.render.styles, 16 / 9, [
+            {"id": "o2025_s7", "start": 3516.75, "end": 3524.15, "rect": [0.21, ib_b[0], 0.79, ib_b[1]]},
+        ])
+        assert len(placed) == 1 and placed[0].get("move")
+        assert len(placed[0]["rows"]) == 3
+        # Y 锚点紧贴真实原字顶边（~874 - 6 = 868px），显著低于旧版粗框顶 823px
+        assert 858 <= placed[0]["move"][1] <= 875
+
+
+
+
 

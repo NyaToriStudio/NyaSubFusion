@@ -812,6 +812,9 @@ def _slot_bottom(it, w, h, px, py, boxes, base=46, rows=None, allow_shift_x=True
                                  cost=20 + _side_cost(dx, cx_cand, hs, mv_try, lift=lift, mid_pen=mid_pen),
                                  explicit_x=True)
 
+    # E. 顶部安全边兜底（仅当底部障碍 + 多轨滚动字幕堆得过高，迫使居中上抬侵入中屏人脸带 by0 < 0.45*py 时胜出）
+    try_slot(bx0_def, float(base), cost=465.0, explicit_x=False)
+
     if cands:
         cands.sort(key=lambda c: c[0])
         _, an, x, y, mv, bx0, by0 = cands[0]
@@ -888,11 +891,23 @@ def _place_bottom_queue(queue, px, py, boxes, margin_v, placed):
             _emit(e, res)
             continue
 
-        # 独立求解该顺序链，检查是否出现“忽侧忽上”或“左右来回跳”
+        # 独立求解该顺序链，检查是否出现“忽侧忽上”、“左右来回跳”或“同句跨屏忽顶忽底”
         indep = [_slot_bottom(e[0], e[6], e[7], px, py, boxes, base=margin_v, rows=e[4]) for e in chain]
-        modes = [0 if r[1] is None else (-1 if r[1] < px / 2 else 1) for r in indep]
+        h_modes = [0 if r[1] is None else (-1 if r[1] < px / 2 else 1) for r in indep]
+        v_modes = [1 if r[5] < py * 0.25 else 0 for r in indep]
         chosen = indep
-        if len(set(modes)) > 1:
+        if len(set(v_modes)) > 1:
+            # 同一顺序链中部分屏因底部高障碍跳到了顶部安全边、另一部分留在中下部：优先整链统一停靠顶部安全边保持视线稳定
+            top_chain = []
+            for e in chain:
+                it_c, _, _, _, rows_c, _, w_c, h_c = e
+                bx_t, by_t = px / 2 - w_c / 2, float(margin_v)
+                col_a = _col_align(2, it_c.get("text_align"))
+                if not _hits_rows(boxes, it_c, rows_c, bx_t, by_t, w_c, h_c, col_align=col_a, pad_x=16, pad_y=0):
+                    top_chain.append((2, None, None, int(round(py - (by_t + h_c))), bx_t, by_t, False))
+            if len(top_chain) == len(chain):
+                chosen = top_chain
+        elif len(set(h_modes)) > 1:
             # 1) 优先尝试整链统一居中上抬（每条均无回退碰撞且不侵入中屏人脸带 by0 >= 0.45*py）
             centered = [_slot_bottom(e[0], e[6], e[7], px, py, boxes, base=margin_v, rows=e[4], allow_shift_x=False)
                         for e in chain]
@@ -905,7 +920,7 @@ def _place_bottom_queue(queue, px, py, boxes, margin_v, placed):
                     cand = [_slot_bottom(e[0], e[6], e[7], px, py, boxes, base=margin_v, rows=e[4], prefer_side=side)
                             for e in chain]
                     c_modes = [0 if r[1] is None else (-1 if r[1] < px / 2 else 1) for r in cand]
-                    if all(not r[6] for r in cand) and len(set(c_modes)) < len(set(modes)):
+                    if all(not r[6]) and len(set(c_modes)) < len(set(h_modes)):
                         side_opts.append((len(set(c_modes)), sum(abs((r[1] or px / 2) - px / 2) for r in cand), cand))
                 if side_opts:
                     side_opts.sort(key=lambda x: (x[0], x[1]))
@@ -963,19 +978,51 @@ def _derive_item_styles(items, styles: dict, used: dict, fallback: str):
     return out
 
 
-def _scroll_move_spec(it, w, h, px, py):
-    """按原片滚动几何元数据计算 ASS \\move(x1, y1, x2, y2) 起止锚点坐标（默认 \\an2 底中或 \\an8 顶中）。"""
+def _scroll_move_spec(it, w, h, px, py, hardsub_boxes=(), avoid_hardsub=True):
+    """按原片滚动几何元数据计算 ASS \\move(x1, y1, x2, y2) 起止锚点坐标（默认 \\an2 底中或 \\an8 顶中）。
+    优先贴合单条真实笔画边界 item_band（旧缓存无 item_band 时自动剥离解码预留的 0.025 外扩空白），
+    并联动同期同带原画面硬字幕顶/底沿避免上下双行滚动署名中下行译文压住上行原文。"""
     sc = it["scroll"]
     axis = sc.get("axis", "x")
     direction = -1 if sc.get("dir", -1) < 0 else 1
-    b0, b1 = sc.get("band") or ([0.82, 0.96] if axis == "x" else [0.25, 0.75])
+    cb0, cb1 = sc.get("band") or ([0.82, 0.96] if axis == "x" else [0.25, 0.75])
+    ib = sc.get("item_band")
+    if isinstance(ib, (list, tuple)) and len(ib) == 2 and ib[0] < ib[1]:
+        b0, b1 = float(ib[0]), float(ib[1])
+    elif axis == "x" and (cb1 - cb0) >= 0.16:
+        b0 = min(cb1 - 0.04, cb0 + 0.025)
+        b1 = max(b0 + 0.04, cb1 - 0.025)
+    else:
+        b0, b1 = float(cb0), float(cb1)
     if axis == "x":
-        if (b0 + b1) / 2 >= 0.45:
+        t0, t1 = float(it["start"]), float(it["end"])
+        dur = max(0.01, t1 - t0)
+        if (cb0 + cb1) / 2 >= 0.45:
             an = 2
-            y = max(int(round(h + 10)), int(round(b0 * py - 8)))
+            top_y = b0 * py
+            if avoid_hardsub:
+                band_lo = max(0.45 * py, (cb0 - 0.04) * py)
+                band_hi = min(float(py), (cb1 + 0.04) * py)
+                for hb in hardsub_boxes:
+                    if hb.get("zone") or hb.get("sub_track"):
+                        continue
+                    if min(t1, hb["end"]) - max(t0, hb["start"]) >= min(0.35, 0.25 * dur):
+                        if hb["top"] >= band_lo and hb["bottom"] <= band_hi + 6:
+                            top_y = min(top_y, float(hb["top"]))
+            y = max(int(round(h + 10)), int(round(top_y - 6)))
         else:
             an = 8
-            y = min(int(round(py - h - 10)), int(round(b1 * py + 8)))
+            bot_y = b1 * py
+            if avoid_hardsub:
+                band_lo = max(0.0, (cb0 - 0.04) * py)
+                band_hi = min(0.55 * py, (cb1 + 0.04) * py)
+                for hb in hardsub_boxes:
+                    if hb.get("zone") or hb.get("sub_track"):
+                        continue
+                    if min(t1, hb["end"]) - max(t0, hb["start"]) >= min(0.35, 0.25 * dur):
+                        if hb["top"] >= band_lo - 6 and hb["bottom"] <= band_hi:
+                            bot_y = max(bot_y, float(hb["bottom"]))
+            y = min(int(round(py - h - 10)), int(round(bot_y + 6)))
         span_w = max(w, round(float(sc.get("w_norm") or 0.22) * px))
         x_right = int(round(px + span_w / 2))
         x_left = int(round(-span_w / 2))
@@ -994,6 +1041,122 @@ def _scroll_move_spec(it, w, h, px, py):
         y_bot, y_top = int(round(py + span_h + h + 8)), int(round(h + 8))
     y1, y2 = (y_bot, y_top) if direction < 0 else (y_top, y_bot)
     return an, [x, y1, x, y2]
+
+
+def _move_track_entry(t0, t1, an, mv, w, h):
+    """将 \\move(x1, y1, x2, y2) 轨迹转换为随时间 t 线性变化的包围盒参数，支持横/竖/斜向任意匀速运动碰撞求解。"""
+    x1, y1, x2, y2 = (float(v) for v in mv)
+    dur = max(0.01, float(t1 - t0))
+    vx, vy = (x2 - x1) / dur, (y2 - y1) / dur
+    ox = 0.0 if an % 3 == 1 else (-w / 2.0 if an % 3 == 2 else -float(w))
+    oy = 0.0 if an >= 7 else (-h / 2.0 if an >= 4 else -float(h))
+    return {
+        "t0": float(t0), "t1": float(t1), "an": an, "mv": list(mv), "w": float(w), "h": float(h),
+        "lx0": x1 + ox - vx * t0, "vx": vx,
+        "ty0": y1 + oy - vy * t0, "vy": vy,
+    }
+
+
+def _clip_pos_linear(c0: float, c1: float, lo: float, hi: float):
+    """求解线性不等式 c0 + c1 * t > 0 在区间 [lo, hi] 内的交集。"""
+    if lo >= hi:
+        return 1.0, 0.0
+    if abs(c1) < 1e-9:
+        return (lo, hi) if c0 > 0 else (1.0, 0.0)
+    root = -c0 / c1
+    return (max(lo, root), hi) if c1 > 0 else (lo, min(hi, root))
+
+
+def _scroll_tracks_collide(a: dict, b: dict, pad_x: float = 18.0, pad_y: float = 6.0) -> bool:
+    """精确解析求解两条 2D 匀速运动字幕在重叠时段 [max(t0), min(t1)] 内是否存在实时包围盒碰撞（重叠 > 50ms）。"""
+    lo, hi = max(a["t0"], b["t0"]), min(a["t1"], b["t1"])
+    if hi - lo <= 0.05:
+        return False
+    lo, hi = _clip_pos_linear((a["lx0"] + a["w"] + pad_x) - b["lx0"], a["vx"] - b["vx"], lo, hi)
+    lo, hi = _clip_pos_linear((b["lx0"] + b["w"] + pad_x) - a["lx0"], b["vx"] - a["vx"], lo, hi)
+    lo, hi = _clip_pos_linear((a["ty0"] + a["h"] + pad_y) - b["ty0"], a["vy"] - b["vy"], lo, hi)
+    lo, hi = _clip_pos_linear((b["ty0"] + b["h"] + pad_y) - a["ty0"], b["vy"] - a["vy"], lo, hi)
+    return (hi - lo) > 0.05
+
+
+def _resolve_scroll_lane(it, an_m: int, base_mv: list[int], w: float, h: float, px: int, py: int, scroll_tracks: list[dict]) -> list[int]:
+    """为未手调偏移的移动字幕做时空轨迹避让：前后紧随但空间不追尾的保持同轨平稳滚动；并排/追尾碰撞时自动向正交安全车道分道。"""
+    t0, t1 = float(it["start"]), float(it["end"])
+    base_tr = _move_track_entry(t0, t1, an_m, base_mv, w, h)
+    conc = [tr for tr in scroll_tracks if min(t1, tr["t1"]) - max(t0, tr["t0"]) > 0.05]
+    if not any(_scroll_tracks_collide(base_tr, tr) for tr in conc):
+        return base_mv
+
+    x1, y1, x2, y2 = base_mv
+    mx, my = x2 - x1, y2 - y1
+    oy = 0.0 if an_m >= 7 else (-h / 2.0 if an_m >= 4 else -float(h))
+    ox = 0.0 if an_m % 3 == 1 else (-w / 2.0 if an_m % 3 == 2 else -float(w))
+
+    if abs(mx) >= abs(my):
+        prefer_up = 0.5 * (y1 + y2) >= 0.45 * py
+        step = max(16, int(round(h + 8)))
+        dy_cands = set()
+        for k in range(1, 7):
+            dy_cands.add(-k * step if prefer_up else k * step)
+            dy_cands.add(k * step if prefer_up else -k * step)
+        for tr in conc:
+            if abs(tr["vy"]) < 1e-3:
+                tr_top = tr["ty0"]
+                tr_bot = tr_top + tr["h"]
+                cur_top = y1 + oy
+                dy_cands.add(int(round((tr_top - 8.0 - h) - cur_top)))
+                dy_cands.add(int(round((tr_bot + 8.0) - cur_top)))
+        ordered = sorted(
+            dy_cands,
+            key=lambda dy: (0 if (dy < 0) == prefer_up else 1, abs(dy)),
+        )
+        for dy in ordered:
+            ny1, ny2 = y1 + dy, y2 + dy
+            if min(ny1, ny2) + oy < 14 or max(ny1, ny2) + oy + h > py - 14:
+                continue
+            cand_mv = [x1, ny1, x2, ny2]
+            cand_tr = _move_track_entry(t0, t1, an_m, cand_mv, w, h)
+            if not any(_scroll_tracks_collide(cand_tr, tr) for tr in conc):
+                return cand_mv
+        return base_mv
+
+    step_x = max(24, int(round(w + 24)))
+    dx_cands = set()
+    for k in range(1, 6):
+        dx_cands.add(-k * step_x)
+        dx_cands.add(k * step_x)
+    for tr in conc:
+        if abs(tr["vx"]) < 1e-3:
+            tr_lx = tr["lx0"]
+            tr_rx = tr_lx + tr["w"]
+            cur_lx = x1 + ox
+            dx_cands.add(int(round((tr_lx - 24.0 - w) - cur_lx)))
+            dx_cands.add(int(round((tr_rx + 24.0) - cur_lx)))
+    for dx in sorted(dx_cands, key=abs):
+        nx1, nx2 = x1 + dx, x2 + dx
+        if min(nx1, nx2) + ox < 14 or max(nx1, nx2) + ox + w > px - 14:
+            continue
+        cand_mv = [nx1, y1, nx2, y2]
+        cand_tr = _move_track_entry(t0, t1, an_m, cand_mv, w, h)
+        if not any(_scroll_tracks_collide(cand_tr, tr) for tr in conc):
+            return cand_mv
+    return base_mv
+
+
+def _register_scroll_swept_box(boxes: list, it: dict, an_m: int, mv_coords: list[int], w: float, h: float, px: int, py: int):
+    """将已排定的移动字幕在 [start, end] 期间扫过的占用带写入 boxes，使普通台词/旁白自动避让移动字幕。"""
+    x1, y1, x2, y2 = (float(v) for v in mv_coords)
+    ox = 0.0 if an_m % 3 == 1 else (-w / 2.0 if an_m % 3 == 2 else -float(w))
+    oy = 0.0 if an_m >= 7 else (-h / 2.0 if an_m >= 4 else -float(h))
+    sx0 = max(0.0, min(x1 + ox, x2 + ox))
+    sx1 = min(float(px), max(x1 + ox + w, x2 + ox + w))
+    sy0 = max(0.0, min(y1 + oy, y2 + oy))
+    sy1 = min(float(py), max(y1 + oy + h, y2 + oy + h))
+    if (sx1 - sx0) > 4.0 and (sy1 - sy0) > 4.0:
+        is_tall = (sy1 - sy0) > py * 0.45 and (sx1 - sx0) < px * 0.45
+        b = _box(it["start"], it["end"], sx0, sx1, sy0, sy1, tall=is_tall, min_ov=_SUB_OVERLAP_TH)
+        b["sub_track"] = True
+        boxes.append(b)
 
 
 def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fallback="main"):
@@ -1030,19 +1193,31 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
 
     def _order_key(it):
         pl = it.get("placement") or ("near" if it.get("kind") == "info" else "bottom")
-        if it.get("pos"):
-            rank = 0
-        elif it.get("telop_bound"):
-            rank = 1
-        elif pl == "near" or it.get("near"):
+        is_scroll = getattr(profile, "scroll_move", False) and isinstance(it.get("scroll"), dict) and not it.get("pos") and not it.get("align")
+        if it.get("pos") or (is_scroll and it.get("move_offset")):
+            return (0, it["start"], 0.0)
+        if is_scroll:
+            sc = it["scroll"]
+            ib = sc.get("item_band") or it.get("rect")
+            y_mid = 0.5 * (ib[1] + ib[3]) if (isinstance(ib, (list, tuple)) and len(ib) == 4) else (
+                0.5 * (ib[0] + ib[1]) if (isinstance(ib, (list, tuple)) and len(ib) == 2) else 0.9
+            )
+            cb = sc.get("band") or [0.82, 0.96]
+            # 同时入画的上下双行署名（如上行「編集」、下行「音響効果」）：贴近滚轴带的下行先占下轨，上行顺势分到上轨，保持画面上下相对顺序
+            y_tie = -y_mid if (0.5 * (cb[0] + cb[1]) >= 0.45) else y_mid
+            return (1, round(float(it["start"]) * 2.0) / 2.0, y_tie)
+        if it.get("telop_bound"):
             rank = 2
-        elif pl == "dock" or it.get("align"):
+        elif pl == "near" or it.get("near"):
             rank = 3
-        else:
+        elif pl == "dock" or it.get("align"):
             rank = 4
-        return (rank, it["start"])
+        else:
+            rank = 5
+        return (rank, it["start"], 0.0)
 
     placed = []
+    scroll_tracks = []
     bottom_queue = []
     for it in sorted(items, key=_order_key):
         placement = it.get("placement") or ("near" if it.get("kind") == "info" else "bottom")
@@ -1092,7 +1267,17 @@ def place(items, profile, styles: dict, aspect, hardsub_boxes, margin_v=46, fall
         h = sum(r["height"] for r in rows)
 
         if getattr(profile, "scroll_move", False) and isinstance(it.get("scroll"), dict) and not it.get("pos") and not it.get("align"):
-            an_m, mv_coords = _scroll_move_spec(it, w, h, px, py)
+            an_m, base_mv = _scroll_move_spec(it, w, h, px, py, hardsub_boxes=boxes, avoid_hardsub=profile.avoid_hardsub)
+            mv_off = it.get("move_offset")
+            if isinstance(mv_off, (list, tuple)) and len(mv_off) == 2:
+                dx_px = int(round(float(mv_off[0]) * px))
+                dy_px = int(round(float(mv_off[1]) * py))
+                mv_coords = [base_mv[0] + dx_px, base_mv[1] + dy_px, base_mv[2] + dx_px, base_mv[3] + dy_px]
+            else:
+                mv_coords = _resolve_scroll_lane(it, an_m, base_mv, w, h, px, py, scroll_tracks)
+            scroll_tracks.append(_move_track_entry(it["start"], it["end"], an_m, mv_coords, w, h))
+            if profile.avoid_hardsub or placement != "near":
+                _register_scroll_swept_box(boxes, it, an_m, mv_coords, w, h, px, py)
             placed.append({
                 "kind": kind, "placement": placement, "ass_layer": ass_layer, "item": it,
                 "margin_v": 0, "rows": rows, "ruby": ruby, "an": an_m,

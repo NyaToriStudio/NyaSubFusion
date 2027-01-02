@@ -19,7 +19,7 @@ export function useSize<T extends HTMLElement>() {
 
 const active = <T extends { start: number; end: number }>(xs: T[], t: number) => xs.filter((x) => t >= x.start && t < x.end);
 
-export type OnMoveSub = (cueId: string, pos: [number, number]) => void;
+export type OnMoveSub = (cueId: string, pos: [number, number], isMoveOffset?: boolean) => void;
 
 type Guides = { x: number[]; y: number[] };  // 吸附到的参考线（相对画面的像素）
 /** 拖动 / 微调要用的：保存、选中、画参考线。没传 onMove（只看不改的地方）就没有。 */
@@ -329,7 +329,7 @@ function useDrag(it: PreviewItem, ctl?: Ctl) {
   const savedAt = useRef(0);
   // 位置从服务端回来了：刚保存过的，保持在画面上现在的位置（回来的可能是更早一次保存的结果，之后又拖过 / 微调过）；
   // 不是自己刚保存的（恢复自动、撤销），去掉临时偏移
-  const base = `${it.x},${it.y},${it.margin_v},${it.an},${it.top}`;
+  const base = `${it.x},${it.y},${it.margin_v},${it.an},${it.top},${it.move?.join(",") ?? ""}`;
   const seen = useRef<{ base: string; at: { c: number; b: number } | null }>({ base, at: null });
   useLayoutEffect(() => {
     const node = el.current, sub = node?.closest(".subs") as HTMLElement | null;
@@ -352,13 +352,23 @@ function useDrag(it: PreviewItem, ctl?: Ctl) {
     const node = el.current, sub = node?.closest(".subs") as HTMLElement | null;
     if (!node || !sub || !ctlRef.current) return;
     const b = bounds(node, sub);
+    if (!b.W || !b.H) return;
+    if (it.move) {
+      const o = offRef.current;
+      if (!o || (Math.abs(o[0]) < 0.5 && Math.abs(o[1]) < 0.5)) return;
+      const prev = it.move_offset ?? [0, 0];
+      const roundRel = (v: number) => Math.max(-1, Math.min(1, Math.round(v * 10000) / 10000));
+      savedAt.current = Date.now();
+      ctlRef.current.onMove(it.cue!, [roundRel(prev[0] + o[0] / b.W), roundRel(prev[1] + o[1] / b.H)], true);
+      return;
+    }
     const clamp = (v: number) => Math.min(1, Math.max(0, Math.round(v * 1000) / 1000));
     // 后端还原 pos 时按 cue.align ?? 2（而非自动避让 / 竖排渲染用的 it.an），保存锚点必须与后端一致
     const an = it.align ?? 2;
     const ax = an % 3 === 1 ? b.l : an % 3 === 0 ? b.r : (b.l + b.r) / 2;
     const ay = an >= 7 ? b.t : an >= 4 ? (b.t + b.b) / 2 : b.b;
     savedAt.current = Date.now();
-    ctlRef.current.onMove(it.cue!, [clamp(ax / b.W), clamp(ay / b.H)]);
+    ctlRef.current.onMove(it.cue!, [clamp(ax / b.W), clamp(ay / b.H)], false);
   };
   const picked = !!ctl && !!it.cue && ctl.picked === it.cue;
   useEffect(() => {
