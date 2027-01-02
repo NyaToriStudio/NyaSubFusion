@@ -511,3 +511,60 @@ def test_vlm_verified_hardsub_typo_correction_flags_ocr_fixed_without_forcing_sh
     ], {"cues": [{"src": ["o4", "a4"], "type": "dialogue", "orig": "立坑ですね"}], "drop": []}, "zh-Hans", "ja", has_visual=True)
     assert "ocr_fixed" not in cues_local[0]["flags"] and not cues_local[0].get("auto_edits")
 
+
+def test_merged_card_pieces_tighten_rect_on_downstream_trim_and_keep_same_block_deco(sample, tmp_path):
+    """#606：_group_layout_cards 合并同生同灭相邻块时完整传递全量子块 card_pieces：
+    1) 若下游删掉了混入的背景杂行（如 #606 笔记本字 o1814..o1820），_text_rects 能凭 card_pieces 精确收紧回底部字幕行；
+    2) 若下游省掉的是紧贴主标题且水平包络在内的同块装饰小字（任意语种），tight_rect._same_block 按纯几何关系自动保留完整外框。"""
+    from nyasub import lang
+    from nyasub.core import config, pipeline
+    from nyasub.fusion.fuse import fuse
+
+    ja = lang.get("ja")
+    raw_events = [
+        # 实片 #606 真实坐标：笔记本手写字 o1814/o1815/o1819 与底部两行大字幕 o1821/o1822 在 4.2s 固定镜头内同生同灭粘连
+        {"id": "o1814", "start": 3414.853, "end": 3419.053, "text": "本体引返し", "rect": [0.4992, 0.6694, 0.6094, 0.7181],
+         "zone": "bottom", "lines": 1, "score": 0.90, "vertical": False,
+         "pieces": [[0.4992, 0.6694, 0.6094, 0.7181, "本体引返し"]]},
+        {"id": "o1815", "start": 3414.853, "end": 3419.053, "text": "バーカ-24×/900", "rect": [0.493, 0.7007, 0.632, 0.7576],
+         "zone": "bottom", "lines": 1, "score": 0.90, "vertical": False,
+         "pieces": [[0.493, 0.7007, 0.632, 0.7576, "バーカ-24×/900"]]},
+        {"id": "o1819", "start": 3414.853, "end": 3419.053, "text": "本体引返しユビヌキの数", "rect": [0.4758, 0.7646, 0.6402, 0.8292],
+         "zone": "bottom", "lines": 1, "score": 0.90, "vertical": False,
+         "pieces": [[0.4758, 0.7646, 0.6402, 0.8292, "本体引返しユビヌキの数"]]},
+        {"id": "o1821", "start": 3414.853, "end": 3419.053, "text": "それで全部型起こしてから", "rect": [0.2953, 0.8014, 0.7418, 0.8882],
+         "zone": "bottom", "lines": 1, "score": 0.99, "vertical": False,
+         "pieces": [[0.2953, 0.8014, 0.7418, 0.8882, "それで全部型起こしてから"]]},
+        {"id": "o1822", "start": 3414.853, "end": 3419.053, "text": "作業したって感じですね", "rect": [0.2945, 0.875, 0.677, 0.9597],
+         "zone": "bottom", "lines": 1, "score": 0.99, "vertical": False,
+         "pieces": [[0.2945, 0.875, 0.677, 0.9597, "作業したって感じですね"]]},
+        # 同块标题 + 紧贴主标题水平范围内的附属装饰小字（不限语种，纯几何 _same_block 保护）
+        {"id": "o_logo1", "start": 10.0, "end": 15.0, "text": "ワイルドライフ", "rect": [0.18, 0.30, 0.42, 0.40],
+         "zone": "middle", "lines": 1, "score": 0.99, "vertical": False},
+        {"id": "o_logo2", "start": 10.0, "end": 15.0, "text": "自然紀行シリーズ", "rect": [0.22, 0.41, 0.38, 0.45],
+         "zone": "middle", "lines": 1, "score": 0.99, "vertical": False},
+    ]
+    ev_copy = [dict(e) for e in raw_events]
+    fused = fuse([], ev_copy, [], config.FusionCfg().model_dump(), ja, 3600.0)
+    fused["ocr_marks"] = {
+        e["id"]: {k: e[k] for k in ("dropped", "dup_of", "caption", "merged_into", "card_rect", "card_span", "card_text", "card_pieces") if e.get(k)}
+        for e in ev_copy
+    }
+    assert len(fused["ocr_marks"]["o1814"]["card_pieces"]) == 5
+
+    r = pipeline.Run(sample, config.Config(), pipeline.Options())
+    r.src = "ja"
+    r.results["probe"] = {"video": False, "duration": 3600.0}
+    r.results["ocr_refine"] = raw_events
+    r.results["fuse"] = fused
+    cues = [
+        {"id": "q606", "start": 3414.853, "end": 3419.053, "type": "dialogue", "sources": ["o1814"], "onscreen": True,
+         "orig": {"lang": "ja", "text": "それで全部型起こしてから\n作業したって感じですね"}, "tr": {}},
+        {"id": "q_logo", "start": 10.0, "end": 15.0, "type": "info", "sources": ["o_logo1"], "onscreen": True,
+         "orig": {"lang": "ja", "text": "ワイルドライフ"}, "tr": {}},
+    ]
+    rects = r._text_rects(cues)
+    assert rects["o1814"] == [0.2945, 0.8014, 0.7418, 0.9597]
+    assert "o_logo1" not in rects  # 紧贴主标题内的同块装饰副标（不论何种文字）按纯几何 _same_block 保留完整外框
+
+

@@ -1699,6 +1699,7 @@ def create_app(token: str | None = None) -> FastAPI:
         """拼装前端展示用的画面字列表（附带丢弃/重复/避让覆写标记）。"""
         fused = res.get("fuse") or {}
         marks = fused.get("ocr_marks", {})
+        ann_rects = (res.get("annotate") or {}).get("rects") or {}
         used = {s for c in cues for s in c.get("sources", [])}  # 手动恢复了的不再标成丢弃
         avoid_ov = (edits or {}).get("ocr_avoid") or {}
         avoiding = {b["id"] for b in boxes if b.get("id")}
@@ -1717,8 +1718,9 @@ def create_app(token: str | None = None) -> FastAPI:
                 avoiding=oid in avoiding,
                 **({"avoid_override": avoid_ov[oid]} if oid in avoid_ov else {}),
             )
-            if mk.get("card_rect"):
-                item["rect"] = mk["card_rect"]
+            eff_rect = (mk.get("caption") or {}).get("rect") or ann_rects.get(oid) or mk.get("card_rect")
+            if eff_rect:
+                item["rect"] = eff_rect
             if mk.get("card_span"):
                 item["start"], item["end"] = mk["card_span"][0], mk["card_span"][1]
             ocr.append(item)

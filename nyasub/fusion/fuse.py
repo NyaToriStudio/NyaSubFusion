@@ -636,6 +636,13 @@ def _group_layout_cards(ocr_events):
         head["lines"] = sum(e.get("lines") or 1 for e in members)
         head["score"] = round(sum(e.get("score", 1.0) for e in members) / len(members), 3)
         head["merged"] = [*(head.get("merged") or []), *[e["id"] for e in members[1:]]]
+        merged_pieces = [
+            list(p[:5]) for m_ev in members
+            for p in (m_ev.get("pieces") or [[*m_ev["rect"], m_ev.get("text") or ""]])
+            if isinstance(p, (list, tuple)) and len(p) >= 5
+        ]
+        if merged_pieces:
+            head["pieces"] = merged_pieces
         if not all(("text_local" in m_ev or m_ev.get("found_by") == "vlm") for m_ev in members):
             head.pop("text_local", None)
         if any(e.get("ocr_check") for e in members):
@@ -655,13 +662,16 @@ def _group_layout_cards(ocr_events):
                 "alt": alt_joined if norm(alt_joined) != norm(head["text"]) else "",
                 "reason": "；".join(reasons),
             }
-        # 回写到原事件字典上，供 pipeline._fuse 写入 ocr_marks，闭合 _hardsub_boxes 与审校页画框的卡片几何/时间契约
+        # 回写到原事件字典上，供 pipeline._fuse 写入 ocr_marks，闭合 _hardsub_boxes、_text_rects 与审校页画框的卡片几何/时间契约
         members[0]["card_rect"] = list(head["rect"])
         members[0]["card_span"] = [head["start"], head["end"]]
+        members[0]["card_text"] = head["text"]
+        if merged_pieces:
+            members[0]["card_pieces"] = merged_pieces
         for m in members[1:]:
             m["merged_into"] = head["id"]
-            m.pop("card_rect", None)
-            m.pop("card_span", None)
+            for k_drop in ("card_rect", "card_span", "card_text", "card_pieces"):
+                m.pop(k_drop, None)
         out.append(head)
     out.sort(key=lambda e: (e["start"], e["rect"][1]))
     return out

@@ -66,7 +66,7 @@ DEFS = {
     "ocr_refine": StageDef(["ocr"], ["ocr.refine", "llm.vision_model", "llm.model"], version=12),  # v12：unseen 漏检重问生成红框整帧参考图时自动涂暗遮挡同帧已检出的其他非重叠文字框（不影响第一步正常整帧识别），防止特写模糊时模型偷瞄串读底部亮白字幕；v11：漏检/unread 补出项在风雪等动态背景上合并 _dbnet_span_anchor 实测笔画在屏下界，防止 track_region 过早截断 <1.0s；v10：refine_vlm_box 默认开启（走整帧大模型默认直接采用大模型分块与位置框），match_moment 源头隔离动静轨迹与角落无关背景框防止混组或冒领静止标题，_merge_into 同步合并 text_local，静态 caption 标题块不因混入单个无 scroll 的移动背景碎片锁死 fold_dups 去重；v9：强化只看真实笔画、禁止按背景景物联想猜字与排除瓦片/格栅等几何纹理提示词，对整帧已确认为 kind=caption 但模型自身两次复核字迹不一致或特写模糊未看清的画面字记录 ocr_check 待人工确认；v8：静态画面字整帧采样改取避开首尾淡入与叠化交叠的稳定中段时刻、长停留静态字支持前后双时刻特写对比抗动态背景干扰、新增 refine_vlm_box 开关支持采用大模型分块与位置框（移动字幕保持单帧锁定不变）；v7：kind（caption / scene）严格由整帧画面权威判定——整帧已检出项的特写复核仅核对文字笔画、绝不改写 kind，整帧未检出项（unseen）同步附带红框标注整帧与放大特写联合判定，VLM 确认为 caption 的常驻短词同步清除预筛 junk 残留；v6：整帧复核默认宽度升至 1920（不超原片分辨率），默认采用整帧+4K特写确认的模型结果（可选 refine_lock_local 开关退回锁本地），特写取并集框并附同框全部可见子框候选，提示词规范同屏独立分块、块内自然读序及逐字忠实印字防脑补；v5：移动的字框里不算已经移出画面的块（框不再撑到画面边上）；模型的框扁得装不下那几个字（只框了「回せ回せ回せ」下面一条）时用本地的框；模型读出的字大半落在排除区（外扩一圈）里也排除、特写里把排除区涂黑（台标「新日本風土記 私の居場所」读偏了一点、或被截进大框的特写，混进了别的框）；v3：按整帧画面让模型自己读，再和本地对上；v4：也看本地找到位置但认不出字的地方（本地截图方式见 llm/refine_crop）
     # v2：截图里字没出全（渐入动画）时换一帧重新截图复核，不再把画面字截成半句
     "align": StageDef(["subs", "asr"], ["fusion.auto_sync"], version=4),  # v4：多人同屏字幕拆分（split_speakers）升级为多信号综合置信度 + 全局单调联合配对（结合词匹配度、前后停顿/标点子句边界、说话人切换、相邻字幕归属与软时间窗，杜绝短问句错抢前句句中重词）；v3：有逐字时间的语音段收到第一个 / 最后一个字上（段从块开头算起、拉长十几秒）；v2：语音段先修时间（asr.repair）
-    "fuse": StageDef(["align", "ocr_refine", "asr"], ["fusion"], version=18),  # v18：_join_split 增加双发声字音流判据（p 与 e 各自时段内先后完整念出两遍主干字音）与居中对称外扩重排几何判据（稳定停留 >=1.0s 后左右同步外扩换卡），防止接话/复述屏幕字（如「寒なった」→「寒なったね」）被当成打字机逐字渐显或断轨残片误吞；v17：将 ASR 连续字音流一对一单调额度核销统一前置贯穿至画面字与广播字幕的 dup_of 去重（并补齐跨段首/尾单音素交界衔接，兼容字幕 abc,def 对声音 abcd,ef 或 ab,cd,ef），严禁 1 条广播字幕既核销一次语音又跨发声删掉对应另一次未核销发声的画面字，并对另一次独立发声标记 distinct_from_subs 防 organize 误并；v16：在 ASR 读音词素轴上客观检测广播字幕（subs）因同期画面已有字而省掉句尾词的“缺字”场景（不依赖「…」等标点规矩：subs 自身末尾读音耗尽 + 同句连续未核销尾音被同期 ocr 读音印证），豁免该条 subs 自身的挂屏覆盖与 4 字切片门槛，标注 completes_sub 并挂载完整原声 asr_hint；v15：彻底取消规则层凭画面字（ocr）预先核销删除语音（asr），仅由官方广播字幕（subs）在 ASR 轴上做一对一核销与未覆盖半句切片，画面字与语音的共存（info）或合并去重（dialogue）统一交由带画面的 organize 裁决，物理根绝说明字误吞旁白/对话；v14：先执行同位同文接力/重叠缝合（_join_split）再运行 _drop_misread，并为 _drop_misread 增加面积与时长单向约束，彻底杜绝短小残框反向双杀完整片名主框；v13：_match_asr 引入多语言实词双向对等度（LanguagePack.content_key）与话轮落入包裹度，正确识别短答补充虚词（「大阪。」→「大阪から」、"Osaka."→"From Osaka"）并区分字幕挂屏阅读停留尾段，防止后半程接话人抢走说话人标签；v12：经整帧确认为 kind=caption 且整帧与特写均读出字迹但有出入的存疑画面字（ocr_check）不再静默丢弃，透传至整理与审校页提示确认；v11：经整帧确认为 kind=caption 的外文/数字叠加字幕（如过场英文标题、时刻表、角标）不再按 <=8 非本语字符误判为 junk 杂讯；v10：在 ASR 读音词素时间轴上对广播字幕与说话画面字做一对一单调额度核销（杜绝 1 条字幕抵消两句复述问候、已核销字幕不再吞相邻短句、半截覆盖自动按词素切出未覆盖半句）；v9：废除规则层 telop/info 预分类及画面字按时间占框吞语音，画面字统一为 src=ocr；v8：字幕/画面字统一向 ASR 对齐说话人与语音段归属，零歧义 dup_of、词级安全吸附、真实覆盖率判定与互补语音语序参考；v7：只有音乐记号的广播字幕（♬〜）只过滤广播字幕自身，不再屏蔽同时间段的 ASR（背景歌词或漏打对话正常放行）；v6：复核没作证 / 没复核过、本地也没把握、语音对不上的画面字不要；人名条和字幕连成一框的拆开；逐字出现的字幕前半截并进完整的那条；本地只认出乱码、模型读成旁边那条的按重复去掉；和招牌连成一框的两行字幕左对齐时，不居中的那行也救回来；底部居中的一整句采访字幕比语音短时照旧用字幕（v5 把它当成摘出的几个字丢了，换成听错的语音）；同一行字幕被识别切成前后两条的合成一条；v5：画面字只是语音里摘出的几个字（旁白“日本の伝統工芸をはじめ…”时的「伝統工芸」）时，整句语音单独成条，那几个字按重复去掉；没有广播字幕、和同时的画面字一个词都对不上的语音（标题卡下的“ぜひご覧ください”）单独成条，不再附为参考；v4：画面字只对上同时字幕的一小段（字幕“仮設。”、画面字“おれ仮設におった”）不再当重复丢掉；从背景框里救回的字幕行时间让开同一位置的另一条；v3：只有音乐记号的字幕（♬〜）不要；v2：标记“同时段字幕在说别的话”的画面字
+    "fuse": StageDef(["align", "ocr_refine", "asr"], ["fusion"], version=19),  # v19：_group_layout_cards 合并同生同灭卡片时将全量子块 pieces 与完整文字写入 ocr_marks（card_pieces / card_text），贯通 _text_rects 与编辑器画框（同块附属小字由 tight_rect._same_block 按纯几何版面关系保留，零语种硬编码）；v18：_join_split 增加双发声字音流判据（p 与 e 各自时段内先后完整念出两遍主干字音）与居中对称外扩重排几何判据（稳定停留 >=1.0s 后左右同步外扩换卡），防止接话/复述屏幕字（如「寒なった」→「寒なったね」）被当成打字机逐字渐显或断轨残片误吞；v17：将 ASR 连续字音流一对一单调额度核销统一前置贯穿至画面字与广播字幕的 dup_of 去重（并补齐跨段首/尾单音素交界衔接，兼容字幕 abc,def 对声音 abcd,ef 或 ab,cd,ef），严禁 1 条广播字幕既核销一次语音又跨发声删掉对应另一次未核销发声的画面字，并对另一次独立发声标记 distinct_from_subs 防 organize 误并；v16：在 ASR 读音词素轴上客观检测广播字幕（subs）因同期画面已有字而省掉句尾词的“缺字”场景（不依赖「…」等标点规矩：subs 自身末尾读音耗尽 + 同句连续未核销尾音被同期 ocr 读音印证），豁免该条 subs 自身的挂屏覆盖与 4 字切片门槛，标注 completes_sub 并挂载完整原声 asr_hint；v15：彻底取消规则层凭画面字（ocr）预先核销删除语音（asr），仅由官方广播字幕（subs）在 ASR 轴上做一对一核销与未覆盖半句切片，画面字与语音的共存（info）或合并去重（dialogue）统一交由带画面的 organize 裁决，物理根绝说明字误吞旁白/对话；v14：先执行同位同文接力/重叠缝合（_join_split）再运行 _drop_misread，并为 _drop_misread 增加面积与时长单向约束，彻底杜绝短小残框反向双杀完整片名主框；v13：_match_asr 引入多语言实词双向对等度（LanguagePack.content_key）与话轮落入包裹度，正确识别短答补充虚词（「大阪。」→「大阪から」、"Osaka."→"From Osaka"）并区分字幕挂屏阅读停留尾段，防止后半程接话人抢走说话人标签；v12：经整帧确认为 kind=caption 且整帧与特写均读出字迹但有出入的存疑画面字（ocr_check）不再静默丢弃，透传至整理与审校页提示确认；v11：经整帧确认为 kind=caption 的外文/数字叠加字幕（如过场英文标题、时刻表、角标）不再按 <=8 非本语字符误判为 junk 杂讯；v10：在 ASR 读音词素时间轴上对广播字幕与说话画面字做一对一单调额度核销（杜绝 1 条字幕抵消两句复述问候、已核销字幕不再吞相邻短句、半截覆盖自动按词素切出未覆盖半句）；v9：废除规则层 telop/info 预分类及画面字按时间占框吞语音，画面字统一为 src=ocr；v8：字幕/画面字统一向 ASR 对齐说话人与语音段归属，零歧义 dup_of、词级安全吸附、真实覆盖率判定与互补语音语序参考；v7：只有音乐记号的广播字幕（♬〜）只过滤广播字幕自身，不再屏蔽同时间段的 ASR（背景歌词或漏打对话正常放行）；v6：复核没作证 / 没复核过、本地也没把握、语音对不上的画面字不要；人名条和字幕连成一框的拆开；逐字出现的字幕前半截并进完整的那条；本地只认出乱码、模型读成旁边那条的按重复去掉；和招牌连成一框的两行字幕左对齐时，不居中的那行也救回来；底部居中的一整句采访字幕比语音短时照旧用字幕（v5 把它当成摘出的几个字丢了，换成听错的语音）；同一行字幕被识别切成前后两条的合成一条；v5：画面字只是语音里摘出的几个字（旁白“日本の伝統工芸をはじめ…”时的「伝統工芸」）时，整句语音单独成条，那几个字按重复去掉；没有广播字幕、和同时的画面字一个词都对不上的语音（标题卡下的“ぜひご覧ください”）单独成条，不再附为参考；v4：画面字只对上同时字幕的一小段（字幕“仮設。”、画面字“おれ仮設におった”）不再当重复丢掉；从背景框里救回的字幕行时间让开同一位置的另一条；v3：只有音乐记号的字幕（♬〜）不要；v2：标记“同时段字幕在说别的话”的画面字
     # 整理：几路来源合并成一条条字幕（多来源合并、纠错字、分类、丢杂字），只出原文（以前是“翻译”的一部分，翻译 v5 时拆出来）
     # v2：不再顺带翻译（要看译文才能定的合并、分屏放到翻译那一步）；v3：同样的话前后说了两遍（时间错开）各成一条
     "organize": StageDef(["fuse"], ["project.targets", "project.context", "project.synopsis", "llm.model", "llm.temperature",
@@ -1180,7 +1180,7 @@ class Run:
         out = fuse(aligned["subs"], events, asr["segments"], self.cfg.fusion.model_dump(), lang.get(self.src),
                    info["duration"])
         out["ocr_marks"] = {
-            e["id"]: {k: e[k] for k in ("dropped", "dup_of", "caption", "merged_into", "card_rect", "card_span") if e.get(k)}
+            e["id"]: {k: e[k] for k in ("dropped", "dup_of", "caption", "merged_into", "card_rect", "card_span", "card_text", "card_pieces") if e.get(k)}
             for e in events
         }
         return out
@@ -1621,11 +1621,30 @@ class Run:
             log(f"注音完成：{len(cues)} 条；读音词典 / 术语表 {len(readings)} 条；{n_guess} 条有读音待确认的专有名词")
         return {"cues": cues, "tokens": tokens, "rects": rects}
 
+    def _card_events(self):
+        """读取 ocr_refine 事件并叠加 _group_layout_cards 合并后的卡片几何、完整文字与全量子块 pieces。"""
+        fused = self.results.get("fuse") or load_json(self._out_path("fuse"), {}) or {}
+        ocr_marks = fused.get("ocr_marks") or {}
+        events = {}
+        for raw_e in self.results.get("ocr_refine") or []:
+            oid = raw_e["id"]
+            mk = ocr_marks.get(oid) or {}
+            if mk.get("card_rect"):
+                e = dict(raw_e, rect=mk["card_rect"], text=mk.get("card_text") or raw_e["text"])
+                if mk.get("card_span"):
+                    e["start"], e["end"] = mk["card_span"][0], mk["card_span"][1]
+                if mk.get("card_pieces"):
+                    e["pieces"] = mk["card_pieces"]
+                events[oid] = e
+            else:
+                events[oid] = raw_e
+        return events
+
     def _items(self, cues):
         """融合结果里的条目 {id: 条目}，加上手动恢复成字幕的画面字（被丢弃了，不在融合结果里）。"""
         fused = self.results.get("fuse") or load_json(self._out_path("fuse"), {}) or {}
         items = {i["id"]: i for i in fused.get("items", [])}
-        events = {e["id"]: e for e in self.results.get("ocr_refine") or []}
+        events = self._card_events()
         for c in cues:
             for s in c.get("sources", []):
                 if s not in items and s in events:
@@ -1647,11 +1666,11 @@ class Run:
         return items
 
     def _text_rects(self, cues):
-        """画面字的框只算最终原文里有的那几块字：扫描时旁边招牌上的字被并进同一条画面字、翻译时又清理掉了，
-        框还是包着招牌的大框，译文会被推得离字很远。返回 {画面字 id: 收紧后的框}，只含收紧了的。"""
+        """画面字的框只算最终原文里有的那几块字：扫描或同生同灭合并时旁边杂字被并进同一条画面字、下游又清理掉了，
+        按全量子块 pieces 自动收紧（同块附属小字/注音由 tight_rect._same_block 按纯几何版面关系保留，零语种硬编码）。"""
         from ..llm.translate import covered
 
-        events = {e["id"]: e for e in self.results.get("ocr_refine") or []}
+        events = self._card_events()
         kinds = {k for k, i in self._items(cues).items() if i["src"] in ("ocr", "telop", "info")}
         final = {}
         for c in cues:
@@ -1693,7 +1712,7 @@ class Run:
         items = {k: dict(i, rect=rects[k]) if k in (rects or {}) else i for k, i in self._items(cues).items()}
         speech = (self.results.get("asr") or {}).get("segments") or []  # 语音识别（逐字时间，给分段定时间用）
         # 融合时当成“和字幕重复”去掉的画面字：画面上打着和字幕同一句话。{字幕 id: [(开始, 结束, 画面字)]}
-        events = {e["id"]: e for e in self.results.get("ocr_refine") or []}
+        events = self._card_events()
         dup_on = {}
         for oid, m in ((self.results.get("fuse") or {}).get("ocr_marks") or {}).items():
             for sid in (m.get("dup_of") or []) if oid in events else []:
