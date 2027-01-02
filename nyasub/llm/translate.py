@@ -151,7 +151,62 @@ def make_cue(srcs, orig, tr, tgt, typ, src_lang, fallback=False):
                 cue["speaker"] = best_sp
     cue["flags"] = flags
     _attach_ocr_check(cue, srcs, orig)
+    _attach_ocr_typo_fix(cue, srcs, orig, src_lang)
     return cue
+
+
+def _is_pure_kana(s: str) -> bool:
+    return bool(s) and all("\u3040" <= ch <= "\u30ff" or ch in "ー・" for ch in s)
+
+
+def _attach_ocr_typo_fix(cue, srcs, orig, src_lang="ja"):
+    """当经视觉大模型清晰确认（vlm_verified=True 且无 ocr_check）的画面硬字幕，在整理阶段被按语音/语境替换了错别字
+    （如原片硬字幕印错「立抗ですね」→ 纠偏为「立坑ですね」）时，自动记入 auto_edits（ocr_fixed 警告，保持 show_orig 默认自动不强开），
+    提醒审校人核对画面是否原片印错字（排除标点空白、删同名外语装饰副标、半句语音拼接以及纯假名转同音汉字等正常整理）。"""
+    from difflib import SequenceMatcher
+
+    from . import autoedit
+
+    if not cue.get("onscreen") or any(s.get("src") == "subs" for s in srcs):
+        return
+    if any(x.get("kind") == "ocr" for x in (cue.get("auto_edits") or [])):
+        return
+    ocr_srcs = [s for s in srcs if s.get("src") in SCREEN and (s.get("text") or "").strip()]
+    if not ocr_srcs or not all(s.get("vlm_verified") and not s.get("ocr_check") for s in ocr_srcs):
+        return
+    screen_raw = "\n".join((s.get("text") or "").strip() for s in ocr_srcs)
+    clean_orig = (orig or "").replace("｜", "").strip()
+    n_scr = norm(screen_raw)
+    n_org = norm(clean_orig)
+    if not n_scr or not n_org or n_scr == n_org:
+        return
+    if n_org in n_scr or n_scr in n_org:
+        return
+    scr_lines = [nl for ln in screen_raw.splitlines() if (nl := norm(ln))]
+    org_lines = [nl for ln in clean_orig.splitlines() if (nl := norm(ln))]
+    if (org_lines and all(any(ol in sl for sl in scr_lines) for ol in org_lines)) or (
+        scr_lines and all(any(sl in ol for ol in org_lines) for sl in scr_lines)
+    ):
+        return
+    if full_sim(n_scr, n_org) < 65:
+        return
+    replaces = [
+        (n_scr[i1:i2], n_org[j1:j2])
+        for tag, i1, i2, j1, j2 in SequenceMatcher(None, n_scr, n_org, autojunk=False).get_opcodes()
+        if tag == "replace" and i2 > i1 and j2 > j1
+    ]
+    if not replaces:
+        return
+    pack = lang.get(src_lang)
+    # 排除纯假名转同音汉字（如画面打假名「たてこうですね」→ 规范写汉字「立坑ですね」，画面并非错别字）
+    if all(_is_pure_kana(sa) and not _is_pure_kana(sb) for sa, sb in replaces):
+        if pack.phonetic_norm(n_scr) == pack.phonetic_norm(n_org):
+            return
+    diff_pairs = "、".join(f"「{sa}→{sb}」" for sa, sb in replaces[:3])
+    autoedit.record(
+        cue, "ocr", "orig", screen_raw, clean_orig, applied=True,
+        reason=f"画面印字与整理原文存在字词差异（{diff_pairs}）：疑原片硬字幕错别字已按语音/语境纠偏，请对照画面确认（若确系原片错字，可开启显示原文）",
+    )
 
 
 def _attach_ocr_check(cue, srcs, orig):

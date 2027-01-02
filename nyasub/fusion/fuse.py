@@ -304,7 +304,77 @@ def _rescued_split_frags(ocr_events, logos, pack, max_gap=3.0):
     return saved
 
 
-def _join_split(ocr_events, gap=0.5):
+def _is_centered_retypeset(head, e) -> bool:
+    """判断后一条以 head 为前缀的画面字是否是“换了一张居中重排的新字幕卡”（如前人说「寒なった」停留 1.5s 后，
+    下一人接话「寒なったね」左右对称外扩重排），而非固定起始边单向延伸的逐字打字机动画。"""
+    if head.get("vertical") or e.get("vertical"):
+        return False
+    if e["start"] < head["end"] - 0.10 or (head["end"] - head["start"]) < 1.0:
+        return False
+    hx0, _, hx1, _ = head["rect"]
+    ex0, _, ex1, _ = e["rect"]
+    d_left = hx0 - ex0
+    d_right = ex1 - hx1
+    if d_left < 0.008 or d_right < 0.008:
+        return False
+    if not (0.35 <= d_left / d_right <= 2.85):
+        return False
+    return abs(((hx0 + hx1) - (ex0 + ex1)) * 0.5) <= 0.025
+
+
+def _is_two_distinct_utterances(p, e, asr, pack) -> bool:
+    """判断前后紧接的两条同位画面字 p → e 是否在音频里对应了“先后完整念出两遍”的独立发声：
+    - 真打字机渐显或背景切换断轨（如「昆虫が」→「昆虫が 国とか…」、「国連が…」前半→后半）在原声里整句只念一遍，后半时段不会从头重念 p；
+    - 两人接话/复述或同人连说两遍（如 #283「寒なった」→「寒なったね」）则在 p 时段已念完一遍 p，紧接着在 e 时段又从头完整念出 e（含重念 p 主干）。"""
+    if not asr or e["start"] < p["end"] - 0.15:
+        return False
+    p_fn = pack.phonetic_norm if pack is not None else norm
+    pp = p_fn(p["text"])
+    ep = p_fn(e["text"])
+    if len(pp) < 2 or len(ep) < 2:
+        return False
+    t_lo, t_hi = p["start"] - 0.35, e["end"] + 0.35
+    near_asr = [a for a in asr if a["end"] >= t_lo and a["start"] <= t_hi]
+    if not near_asr:
+        return False
+    stream = []  # [(phonetic_char, t_mid)]
+    for a in near_asr:
+        if pack is not None:
+            for u in _build_asr_units(a, pack):
+                if not u["p"]:
+                    continue
+                um = 0.5 * (u["s"] + u["e"])
+                for ch in u["p"]:
+                    stream.append((ch, um))
+        else:
+            an = norm(a.get("text") or "")
+            if not an:
+                continue
+            a0, a1 = float(a["start"]), float(a["end"])
+            for k, ch in enumerate(an):
+                stream.append((ch, a0 + (a1 - a0) * (k + 0.5) / len(an)))
+    if not stream:
+        return False
+    p_cut = min(p["end"] + 0.10, e["start"] + 0.15)
+    p_toks = [i for i, (_, tm) in enumerate(stream) if p["start"] - 0.35 <= tm <= p_cut]
+    if not p_toks:
+        return False
+    p_str = "".join(stream[i][0] for i in p_toks)
+    p_blocks = [b for b in SequenceMatcher(None, pp, p_str, autojunk=False).get_matching_blocks() if b.size >= 2]
+    p_hit = sum(b.size for b in p_blocks)
+    if p_hit < max(2, int(0.65 * len(pp))):
+        return False
+    last_p_idx = max(p_toks[b.b + b.size - 1] for b in p_blocks)
+    e_toks = [i for i in range(last_p_idx + 1, len(stream)) if e["start"] - 0.25 <= stream[i][1] <= e["end"] + 0.35]
+    if not e_toks:
+        return False
+    e_str = "".join(stream[i][0] for i in e_toks)
+    e_hit = sum(b.size for b in SequenceMatcher(None, ep, e_str, autojunk=False).get_matching_blocks() if b.size >= 2)
+    re_p_hit = sum(b.size for b in SequenceMatcher(None, pp, e_str, autojunk=False).get_matching_blocks() if b.size >= 2)
+    return e_hit >= max(2, int(0.65 * len(ep))) and re_p_hit >= max(2, int(0.60 * len(pp)))
+
+
+def _join_split(ocr_events, gap=0.5, asr=(), pack=None):
     """同一行画面字被识别切成前后两条（「国連が昆虫食は世界の飢えを救う」31:16.9–20.2 和 20.2–21.3，背景一变跟踪就断了）：
     同一个位置、字一样、前后接着的，合成一条（时间接上），后面那条按重复去掉，否则同一句会显示、翻译两遍。
     静态画面字因局部动画/背景闪烁漏检 1~3 秒断成两截的（如「静岡市」或长句硬字幕中间掉 1.2s），在严格同框同字且中间无异文插入时同样缝合；
@@ -339,13 +409,18 @@ def _join_split(ocr_events, gap=0.5):
                 or (not p.get("moving") and (not e.get("moving") or (not e.get("scroll") and _rect_area(e["rect"]) <= 0.6 * _rect_area(p["rect"]))))
             )
         ]
-        prev = next((p for p in near if len(a) >= 2 and full_sim(p["text"], e["text"]) >= 90), None)
+        prev = next(
+            (p for p in near if len(a) >= 2 and full_sim(p["text"], e["text"]) >= 90
+             and not _is_two_distinct_utterances(p, e, asr, pack)),
+            None,
+        )
         if prev is None and not e.get("moving") and len(a) >= (8 if _bottom_center(e) else 2):
             max_g = 2.0 if _bottom_center(e) else 3.0
             far = [p for p in reversed(kept)
                    if not p.get("moving") and gap < e["start"] - p["end"] <= max_g
                    and _same_box_static(p["rect"], e["rect"]) and full_sim(p["text"], e["text"]) >= 95
-                   and not has_intervening(p, e)]
+                   and not has_intervening(p, e)
+                   and not _is_two_distinct_utterances(p, e, asr, pack)]
             prev = far[0] if far else None
         if prev:
             prev["start"] = round(min(prev["start"], e["start"]), 3)
@@ -365,7 +440,12 @@ def _join_split(ocr_events, gap=0.5):
             e["dup_of"] = [prev["id"]]
             e["merged_into"] = prev["id"]
             continue
-        head = next((p for p in near if 2 <= len(norm(p["text"])) < len(a) and a.startswith(norm(p["text"]))), None)
+        head = next(
+            (p for p in near if 2 <= len(norm(p["text"])) < len(a) and a.startswith(norm(p["text"]))
+             and not _is_centered_retypeset(p, e)
+             and not _is_two_distinct_utterances(p, e, asr, pack)),
+            None,
+        )
         if head:
             kept.remove(head)
             e["start"] = round(min(e["start"], head["start"]), 3)
@@ -556,6 +636,8 @@ def _group_layout_cards(ocr_events):
         head["lines"] = sum(e.get("lines") or 1 for e in members)
         head["score"] = round(sum(e.get("score", 1.0) for e in members) / len(members), 3)
         head["merged"] = [*(head.get("merged") or []), *[e["id"] for e in members[1:]]]
+        if not all(("text_local" in m_ev or m_ev.get("found_by") == "vlm") for m_ev in members):
+            head.pop("text_local", None)
         if any(e.get("ocr_check") for e in members):
             alt_lines, reasons = [], []
             for m_ev in members:
@@ -1148,23 +1230,6 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
     """m 是 FusionCfg 的 dict，pack 是源语言的语言包。"""
     dup_th, asr_th = m["dup_similarity"], m["asr_match_similarity"]
 
-    prefilter(ocr_events, duration, pack)
-    n_caption = _caption_lines(ocr_events, asr, pack, asr_th)
-    ocr_all = ocr_events
-    _drop_vlm_dups(ocr_events)
-    alive = _join_split(_split_supers([e for e in ocr_events if not e.get("dropped")], pack))
-    _drop_misread(alive, pack)
-    ocr_events = _group_layout_cards([e for e in alive if not e.get("dropped")])
-    by_all = {e["id"]: e for e in ocr_all}
-    for e in ocr_all:
-        tgt = e.get("merged_into")
-        seen_ids = {e["id"]}
-        while tgt and tgt in by_all and tgt not in seen_ids and by_all[tgt].get("merged_into"):
-            seen_ids.add(tgt)
-            tgt = by_all[tgt]["merged_into"]
-        if tgt:
-            e["merged_into"] = tgt
-
     from ..sources.segment import _LEAD_CLOSE_PUNCT
 
     cleaned_asr = []
@@ -1182,6 +1247,23 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
                 a["words"] = ws
         cleaned_asr.append(a)
     asr = cleaned_asr
+
+    prefilter(ocr_events, duration, pack)
+    n_caption = _caption_lines(ocr_events, asr, pack, asr_th)
+    ocr_all = ocr_events
+    _drop_vlm_dups(ocr_events)
+    alive = _join_split(_split_supers([e for e in ocr_events if not e.get("dropped")], pack), asr=asr, pack=pack)
+    _drop_misread(alive, pack)
+    ocr_events = _group_layout_cards([e for e in alive if not e.get("dropped")])
+    by_all = {e["id"]: e for e in ocr_all}
+    for e in ocr_all:
+        tgt = e.get("merged_into")
+        seen_ids = {e["id"]}
+        while tgt and tgt in by_all and tgt not in seen_ids and by_all[tgt].get("merged_into"):
+            seen_ids.add(tgt)
+            tgt = by_all[tgt]["merged_into"]
+        if tgt:
+            e["merged_into"] = tgt
 
     # 0. 广播字幕先过滤纯音乐记号并向 ASR 对齐（继承真实说话人与语音段归属，供后续零歧义去重和 organize 使用）
     sub_items = [dict(c, src="subs") for c in subs if not music_only(c["text"])]
@@ -1273,8 +1355,10 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
                            or (reviewed and "text_local" not in e and e.get("score", 1.0) < 0.8)):
             e["dropped"] = "unverified"
             continue
+        vlm_ok = ("text_local" in e) or (e.get("found_by") == "vlm")
         item = {"id": e["id"], "src": "ocr", "start": e["start"], "end": e["end"], "text": e["text"],
                 "zone": e["zone"], "rect": e["rect"], "ocr_score": e["score"],
+                **({"vlm_verified": True} if vlm_ok else {}),
                 **({"moving": True} if e.get("moving") else {}),
                 **({"scroll": e["scroll"]} if e.get("scroll") else {}),
                 **({"distinct_from_subs": True} if distinct_from_subs else {})}

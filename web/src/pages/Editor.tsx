@@ -720,8 +720,9 @@ export function EditorPage() {
                       const isOcr = ae.kind === "ocr";
                       const stateTag = isOcr ? "" : (ae.applied ? "（已自动修改）" : ae.after ? "（建议）" : "（已复核）");
                       const title = ae.kind === "song" && c.song_ref?.title ? `♪ ${k?.title} · 《${c.song_ref.title}》`
+                        : isOcr && ae.applied ? "画面字已校（与画面原字不同）"
                         : `${k?.title ?? ae.kind}${stateTag}`;
-                      const sub = ae.applied && ae.before ? `原：${ae.before}`
+                      const sub = ae.applied && ae.before ? `${isOcr ? "画面原字" : "原"}：${ae.before}`
                         : !ae.applied && ae.after ? `${isOcr ? "另一读法" : "建议"}：${ae.after}`
                         : (ae.reason || "");
                       return (
@@ -1453,6 +1454,7 @@ function Inspector({ cue, index, onStep, time, onJump, indexMap, panels, onToggl
             const isOcr = ae.kind === "ocr";
             const headState = isOcr ? "" : (ae.applied ? " · 已自动修改" : ae.after ? " · 建议（未修改）" : ` · 已复核（${isOrig ? "保持原文" : "保持原译"}）`);
             const head = ae.kind === "song" && cue.song_ref?.title ? `♪ ${k?.title}（《${cue.song_ref.title}》）`
+              : isOcr && ae.applied ? "画面字已校 · 与画面原字不同"
               : `${k?.title ?? ae.kind}${headState}`;
             return (
               <div key={`${ae.kind}-${ae.field}`} className="sdiff-box">
@@ -1463,8 +1465,22 @@ function Inspector({ cue, index, onStep, time, onJump, indexMap, panels, onToggl
                     <>
                       {ae.before && (
                         <button type="button" className="btn sm" disabled={busy}
-                                onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "ignored", ae.before, isOrig ? "已恢复为原字幕" : "已恢复为原译文"); }}>
+                                onClick={(e) => { e.currentTarget.blur(); settleAuto(ae, "ignored", ae.before, isOrig ? "已恢复为画面原字" : "已恢复为原译文"); }}>
                           恢复
+                        </button>
+                      )}
+                      {isOcr && cue.onscreen && cue.show_orig !== "on" && (
+                        <button type="button" className="btn sm pri" disabled={busy}
+                                title="确认原片画面硬字幕有错字：保留纠错后的原文并在双语版式下显示该条原文"
+                                onClick={(e) => {
+                                  e.currentTarget.blur();
+                                  const base: AutoEdit[] = [...(cue.auto_edits ?? [])];
+                                  const idx = base.findIndex((x) => x.kind === ae.kind && x.field === ae.field);
+                                  if (idx >= 0) base[idx] = { ...base[idx], state: "kept" };
+                                  else base.push({ ...ae, state: "kept" });
+                                  patch({ auto_edits: base, show_orig: "on" }, "已保留纠错并设为显示原文");
+                                }}>
+                          保留并显示原文
                         </button>
                       )}
                       <button type="button" className="btn sm" disabled={busy}
@@ -1491,7 +1507,7 @@ function Inspector({ cue, index, onStep, time, onJump, indexMap, panels, onToggl
                   )}
                 </div>
                 {ae.reason && <div className="sdiff-box-reason">{ae.reason}</div>}
-                {ae.applied && ae.before && <div className={`sdiff-box-orig${isOrig ? " ja" : ""}`}>{isOrig ? "原字幕：" : "原译文："}{ae.before}</div>}
+                {ae.applied && ae.before && <div className={`sdiff-box-orig${isOrig ? " ja" : ""}`}>{isOcr ? "画面原字：" : isOrig ? "原字幕：" : "原译文："}{ae.before}</div>}
                 {!ae.applied && ae.after && <div className={`sdiff-box-orig${isOrig ? " ja" : ""}`}>{isOcr ? "另一读法：" : "建议："}{ae.after}</div>}
                 {ae.refs && ae.refs.length > 0 && (
                   <div className="sdiff-box-refs">

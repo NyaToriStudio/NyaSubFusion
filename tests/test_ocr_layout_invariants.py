@@ -455,3 +455,59 @@ def test_llm_client_retries_transient_gateway_400_then_aborts_on_exhaustion(monk
         llm._call("sys", "usr", None)
     assert ei401.value.status == 401
     assert len(calls) == 1
+
+
+def test_vlm_verified_hardsub_typo_correction_flags_ocr_fixed_without_forcing_show_orig():
+    """#553：经 VLM 清晰确认的画面硬字幕（如原片印错「立抗ですね」）被 organize 结合语音/语境纠偏为「立坑ですね」时，
+    自动挂 ocr_fixed（auto_edits applied=True）警告且不强制开启 show_orig；
+    纯假名转同音汉字（「たてこうですね」→「立坑ですね」）、删同名外语装饰副标、半句语音拼接及未复核本地 OCR 均零误报。"""
+    from nyasub import lang
+    from nyasub.core import config
+    from nyasub.fusion.fuse import fuse
+    from nyasub.llm import translate
+
+    ja = lang.get("ja")
+    f_cfg = config.FusionCfg().model_dump()
+
+    # 1) 经 VLM 确认（含 text_local）的原片硬字幕错字「立抗ですね」+ ASR「立坑ですね。」→ 整理为「立坑ですね」：触发 ocr_fixed，show_orig 保持未设置
+    ocr_typo = [{
+        "id": "o1711", "start": 3064.25, "end": 3067.45, "text": "立抗ですね", "text_local": "立抗ですね",
+        "kind": "caption", "rect": [0.405, 0.879, 0.593, 0.962], "zone": "bottom", "lines": 1, "score": 1.0, "vertical": False,
+    }]
+    asr_ok = [{"id": "a768", "start": 3064.33, "end": 3065.33, "text": "立坑ですね。", "speaker": "S43"}]
+    fused = fuse([], ocr_typo, asr_ok, f_cfg, ja, 3600.0)
+    cues, _ = translate.apply_result(fused["items"], {
+        "cues": [{"src": ["o1711", "a768"], "type": "dialogue", "orig": "立坑ですね"}], "drop": [],
+    }, "zh-Hans", "ja", has_visual=True)
+    assert len(cues) == 1
+    c = cues[0]
+    assert "ocr_fixed" in c["flags"] and "show_orig" not in c
+    ae = next(x for x in c["auto_edits"] if x["kind"] == "ocr")
+    assert ae["applied"] is True and ae["before"] == "立抗ですね" and ae["after"] == "立坑ですね"
+    assert "抗→坑" in ae["reason"]
+
+    # 2) 纯假名转同音汉字（「たてこうですね」→「立坑ですね」）：正常表记规范，零误报
+    cues_kana, _ = translate.apply_result([
+        {"id": "o1", "src": "ocr", "start": 1.0, "end": 3.0, "text": "たてこうですね", "vlm_verified": True, "rect": [0.4, 0.88, 0.6, 0.96]},
+        {"id": "a1", "src": 2.0, "src": "asr", "start": 1.0, "end": 2.5, "text": "立坑ですね。"},
+    ], {"cues": [{"src": ["o1", "a1"], "type": "dialogue", "orig": "立坑ですね"}], "drop": []}, "zh-Hans", "ja", has_visual=True)
+    assert "ocr_fixed" not in cues_kana[0]["flags"] and not cues_kana[0].get("auto_edits")
+
+    # 3) 删同名外语装饰副标（「新日本風土記\nSHIN NIHON FUDOKI」→「新日本風土記」）与半句拼接（「個人です」→「そうそう、個人です」）：零误报
+    cues_norm, _ = translate.apply_result([
+        {"id": "o2", "src": "ocr", "start": 5.0, "end": 8.0, "text": "新日本風土記\nSHIN NIHON FUDOKI", "vlm_verified": True, "rect": [0.7, 0.4, 0.95, 0.95]},
+        {"id": "o3", "src": "ocr", "start": 10.0, "end": 12.0, "text": "個人です", "vlm_verified": True, "rect": [0.4, 0.88, 0.6, 0.96]},
+        {"id": "a3", "src": "asr", "start": 9.2, "end": 12.0, "text": "そうそう、個人です。"},
+    ], {"cues": [
+        {"src": ["o2"], "type": "info", "orig": "新日本風土記"},
+        {"src": ["a3", "o3"], "type": "dialogue", "orig": "そうそう、個人です"},
+    ], "drop": []}, "zh-Hans", "ja", has_visual=True)
+    assert all("ocr_fixed" not in x["flags"] and not x.get("auto_edits") for x in cues_norm)
+
+    # 4) 未开视觉复核（无 vlm_verified）：本地 720p OCR 纠错不报警告，避免满屏打扰
+    cues_local, _ = translate.apply_result([
+        {"id": "o4", "src": "ocr", "start": 15.0, "end": 18.0, "text": "立抗ですね", "rect": [0.4, 0.88, 0.6, 0.96]},
+        {"id": "a4", "src": "asr", "start": 15.0, "end": 17.0, "text": "立坑ですね。"},
+    ], {"cues": [{"src": ["o4", "a4"], "type": "dialogue", "orig": "立坑ですね"}], "drop": []}, "zh-Hans", "ja", has_visual=True)
+    assert "ocr_fixed" not in cues_local[0]["flags"] and not cues_local[0].get("auto_edits")
+

@@ -612,4 +612,63 @@ def test_fuse_phoneme_stream_quota_keeps_second_utterance_and_handles_misaligned
         assert not [it for it in out2["items"] if it["src"] == "asr"]
 
 
+def test_join_split_preserves_echoed_prefix_captions_while_merging_true_typewriter():
+    """#283：前后紧接的两条同位屏幕字（「寒なった」→「寒なったね」）：
+    1) 有语音且先后完整念出两遍（无论分两段还是连成一段逐词语音）时，绝不按 startswith 打字机残片吞并，前句保留配对屏幕字；
+    2) 无语音时，稳定停留 >=1.0s 后左右对称外扩的居中重排新字幕卡同样不误吞；
+    3) 真正起始边锚定、单句只念一遍的逐字渐显（「昆虫が」→「昆虫が 国とか世界を救っちゃう」）照常合并。"""
+    ja = lang.get("ja")
+
+    # 1a) 实片 #283：两段独立语音（说话人 B → C）
+    ocr_pair = [
+        _ocr("o1038", 1606.453, 1607.953, "寒なった", rect=(0.4289, 0.8792, 0.5727, 0.9597)),
+        _ocr("o1039", 1607.953, 1610.153, "寒なったね", rect=(0.4102, 0.8792, 0.5891, 0.9583)),
+    ]
+    asr_pair = [
+        {"id": "a405", "start": 1606.279, "end": 1606.959, "text": "寒なった。", "speaker": "B"},
+        {"id": "a406", "start": 1607.979, "end": 1608.659, "text": "寒なったね。", "speaker": "C"},
+    ]
+    out1 = fuse([], [dict(x) for x in ocr_pair], asr_pair, FUSION, ja, 3600.0)
+    by1 = {it["id"]: it for it in out1["items"]}
+    assert {"o1038", "o1039", "a405", "a406"} <= set(by1)
+    assert by1["o1038"]["end"] == 1607.953 and by1["o1038"]["speaker"] == "B"
+    assert by1["o1039"]["start"] == 1607.953 and by1["o1039"]["speaker"] == "C"
+
+    # 1b) 即使左对齐框（不触发居中外扩几何）、且 ASR 将两声连成一段带逐词时间，字音流检出重念第二遍仍不误吞
+    ocr_left = [
+        _ocr("o1", 10.0, 11.4, "寒なった", rect=(0.20, 0.88, 0.36, 0.96)),
+        _ocr("o2", 11.4, 13.5, "寒なったね", rect=(0.20, 0.88, 0.40, 0.96)),
+    ]
+    asr_one_seg = [{
+        "id": "a1", "start": 10.0, "end": 12.6, "text": "寒なった。寒なったね。",
+        "words": [
+            {"w": "寒なった。", "s": 10.0, "e": 10.8},
+            {"w": "寒なったね。", "s": 11.5, "e": 12.5},
+        ],
+    }]
+    out1b = fuse([], ocr_left, asr_one_seg, FUSION, ja, 60.0)
+    assert {"o1", "o2"} <= {it["id"] for it in out1b["items"]}
+
+    # 2) 无语音（asr=[]）时，稳定停留 1.5s 后左右对称外扩居中重排的新字幕卡不误吞
+    out2 = fuse([], [dict(x) for x in ocr_pair], [], FUSION, ja, 3600.0)
+    assert {"o1038", "o1039"} <= {it["id"] for it in out2["items"]}
+
+    # 3) 真打字机逐字渐显（即使前半截已停留 >=1.0s，因左边界固定向右长、原声只念一遍整句，仍照常把前半截并入完整句）
+    ocr_type = [
+        _ocr("ot1", 20.0, 21.2, "昆虫が", rect=(0.18, 0.88, 0.30, 0.96)),
+        _ocr("ot2", 21.2, 24.5, "昆虫が 国とか世界を救っちゃう", rect=(0.18, 0.88, 0.82, 0.96)),
+    ]
+    asr_type = [{
+        "id": "at1", "start": 20.0, "end": 23.8, "text": "昆虫が国とか世界を救っちゃう。",
+        "words": [
+            {"w": "昆虫が", "s": 20.0, "e": 21.1},
+            {"w": "国とか世界を救っちゃう。", "s": 21.2, "e": 23.8},
+        ],
+    }]
+    out3 = fuse([], ocr_type, asr_type, FUSION, ja, 60.0)
+    by3 = {it["id"]: it for it in out3["items"]}
+    assert "ot1" not in by3 and "ot2" in by3 and by3["ot2"]["start"] == 20.0
+
+
+
 

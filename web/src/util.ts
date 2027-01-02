@@ -148,7 +148,8 @@ export function shownFlags(c: Cue, open: AutoEdit[] = openAutoEdits(c)): string[
 export function autoEditTip(e: AutoEdit): string {
   const k = AUTO_KIND[e.kind];
   if (e.kind === "ocr") {
-    return [k?.title ?? "画面字识别待确认", e.reason, !e.applied && e.after ? `另一读法：${e.after}` : ""]
+    const title = e.applied ? "画面字已校（与画面原字不同）" : (k?.title ?? "画面字识别待确认");
+    return [title, e.reason, e.applied && e.before ? `画面原字：${e.before}` : "", !e.applied && e.after ? `另一读法：${e.after}` : ""]
       .filter(Boolean).join("\n");
   }
   const suffix = e.applied ? "（已自动修改）" : e.after ? "（建议，未修改）" : "（已复核，保持不变）";
