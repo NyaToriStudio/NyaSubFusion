@@ -9,7 +9,7 @@
 产出的 items 交给大模型做最终的合并 / 纠错 / 翻译；cues 是不经过大模型的原文合并字幕。
 """
 import re
-from difflib import SequenceMatcher
+from difflib import Match, SequenceMatcher
 
 from ..textutil import covered, full_sim, norm, overlap, sim
 
@@ -706,14 +706,19 @@ def _speakers_conflict(item_a, item_b) -> bool:
     return bool(sa and sb and sa != sb)
 
 
-def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
-    """在 ASR 读音词素时间轴上对广播字幕 subs 与说话画面字 ocr 做一对一单调额度核销：
-    1. 每条字幕/画面字的每个读音字符最多只能核销一次（杜绝 1 条字幕跨句抵消师生先后两遍相同问候）；
-    2. 已在 ASR 轴上找到对应语音的字幕视为“已核销”，不再借时间外扩把相邻独立短句吞入 asr_hint；
-       仅自身在 ASR 轴上未被解释（explained < 0.55，如方言被听成乱码）的字幕才吸收同期未匹配语音作参考；
-    3. 广播字幕仅核销了某句 ASR 的前缀或后缀、另一端仍留有连续未核销实词子句（且字幕在该侧已无剩余未匹配字）时，
-       按词素精确时间戳切出未覆盖半句放行，既不丢半句也不与已覆盖字幕时间撞车。"""
-    asr_th = m["asr_match_similarity"]
+def _unit_span_for_p(st, p_indices):
+    if not p_indices:
+        return st["a"]["start"], st["a"]["end"]
+    u0 = st["p_u"][min(p_indices)]
+    u1 = st["p_u"][max(p_indices)]
+    return st["units"][u0]["s"], st["units"][u1]["e"]
+
+
+def _consume_subs_on_asr_axis(asr, sub_items, pack):
+    """第一阶段：构建 ASR 读音词素流状态，并由官方广播字幕 sub_items 做一对一单调字音额度核销。
+    按连续音素字符流（而非按段条数）逐字核销：
+    - 字幕切为 abc, def 而语音切为 abcd, ef 或 ab, cd, ef 时，跨段交界处的首/尾单音素余量也能顺畅衔接核销归零；
+    - 同一句话只说一遍时核销后无剩余字音；真正说了两遍（如两人先后说「絶品」而广播字幕只有一条）时，必完整剩下一遍未核销字音。"""
     a_states = []
     for a in asr:
         units = _build_asr_units(a, pack)
@@ -735,14 +740,6 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
             "per_item_hits": {},  # item_id -> matched phonetic char count
         })
 
-    def _unit_span_for_p(st, p_indices):
-        if not p_indices:
-            return st["a"]["start"], st["a"]["end"]
-        u0 = st["p_u"][min(p_indices)]
-        u1 = st["p_u"][max(p_indices)]
-        return st["units"][u0]["s"], st["units"][u1]["e"]
-
-    # 第一阶段：官方广播字幕 sub_items 在 ASR 轴上一对一核销
     sub_states = {}
     for c in sub_items:
         ct = spoken(c["text"])
@@ -768,9 +765,24 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
                 continue
             rem_c_s = "".join(cp[i] for i in rem_c)
             rem_a_s = "".join(st["p_str"][i] for i in rem_a)
+            is_seam_1char = False
             if len(rem_c) == 1 or len(rem_a) == 1:
                 if rem_c_s == rem_a_s and ov > 0:
                     blocks = [SequenceMatcher(None, rem_c_s, rem_a_s).find_longest_match(0, len(rem_c_s), 0, len(rem_a_s))]
+                elif ov > 0 and len(rem_c) == 1 and len(cp) >= 2 and any(c_used):
+                    if not c_used[0] and rem_a_s.endswith(rem_c_s):
+                        blocks, is_seam_1char = [Match(0, len(rem_a_s) - 1, 1)], True
+                    elif not c_used[-1] and rem_a_s.startswith(rem_c_s):
+                        blocks, is_seam_1char = [Match(0, 0, 1)], True
+                    else:
+                        continue
+                elif ov > 0 and len(rem_a) == 1 and len(st["p_str"]) >= 2 and any(st["cons_sub"]):
+                    if not st["cons_sub"][0] and rem_c_s.endswith(rem_a_s):
+                        blocks, is_seam_1char = [Match(len(rem_c_s) - 1, 0, 1)], True
+                    elif not st["cons_sub"][-1] and rem_c_s.startswith(rem_a_s):
+                        blocks, is_seam_1char = [Match(0, 0, 1)], True
+                    else:
+                        continue
                 else:
                     continue
             else:
@@ -778,16 +790,17 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
             m_len = sum(b.size for b in blocks)
             if m_len < 1:
                 continue
-            if len(rem_a) >= 2 and len(cp) >= 2 and m_len < 2:
-                continue
-            if m_len / len(rem_a) < 0.45 and m_len / len(cp) < 0.45 and m_len < 5:
-                continue
+            if not is_seam_1char:
+                if len(rem_a) >= 2 and len(cp) >= 2 and m_len < 2:
+                    continue
+                if m_len / len(rem_a) < 0.45 and m_len / len(cp) < 0.45 and m_len < 5:
+                    continue
             if ov <= 0 and (m_len / len(rem_a) < 0.70 or m_len / len(cp) < 0.70):
                 continue
             hit_a_p = [rem_a[b.b + k] for b in blocks for k in range(b.size)]
             # 局部子句核销保护（防 #205 下一句短字幕借尾音微弱重叠倒吞前一句末尾词）：
             # 若仅匹配该句 ASR 的局部（<70%），匹配词素自身的时间跨度须与字幕真实重合；单短句字幕自身也须与该语音充分重合
-            if len(st["p_str"]) > 0 and m_len / len(st["p_str"]) < 0.70:
+            if not is_seam_1char and len(st["p_str"]) > 0 and m_len / len(st["p_str"]) < 0.70:
                 ms0, me0 = _unit_span_for_p(st, hit_a_p)
                 if overlap(ms0, me0, c["start"], c["end"]) < 0.40 * max(0.25, me0 - ms0):
                     continue
@@ -800,6 +813,79 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
             if c not in st["sub_links"]:
                 st["sub_links"].append(c)
             st["per_item_hits"][c["id"]] = st["per_item_hits"].get(c["id"], 0) + m_len
+    return a_states, sub_states
+
+
+def _ocr_backed_by_unconsumed_asr(e, e_spk, near_subs, a_states, sub_states, pack) -> bool:
+    """检查候选被判 dup_of 的画面字 e 是否对应了广播字幕额度之外的“另一次真实未核销发声”：
+    条件：① 同期相似广播字幕 near_subs 自身的字音额度已在 ASR 轴上核销饱和（>= 55%，即已找到属于它的那一次发声）；
+         ② 扣除所有已被 subs 核销的字音后，时间窗内剩余的未核销 ASR 字音流仍能覆盖画面字 e（>= 55%）。
+    同时满足即证明现场实际说了不止一遍（禁止 1 条广播字幕“一票两销”同时核销语音又删掉另一声的画面硬字幕）。"""
+    if not near_subs or not a_states:
+        return False
+    saturated = any(
+        (st_c := sub_states.get(c["id"])) is not None
+        and len(st_c["cp"]) > 0
+        and sum(st_c["used"]) / len(st_c["cp"]) >= 0.55
+        for c in near_subs
+    )
+    if not saturated:
+        return False
+    op = pack.phonetic_norm(e["text"])
+    if not op:
+        return False
+    e_probe = {"speaker": e_spk} if e_spk else {}
+    o_used = [False] * len(op)
+    cands = []
+    for st in a_states:
+        a = st["a"]
+        if _speakers_conflict(e_probe, a):
+            continue
+        ov = overlap(a["start"], a["end"], e["start"], e["end"])
+        gap = max(0.0, max(a["start"] - e["end"], e["start"] - a["end"]))
+        if ov > 0 or gap <= 0.20:
+            cands.append((ov, -gap, st))
+    cands.sort(key=lambda x: (x[0] > 0, x[0], x[1]), reverse=True)
+    for ov, _, st in cands:
+        rem_o = [i for i, u in enumerate(o_used) if not u]
+        rem_a = [i for i, us in enumerate(st["cons_sub"]) if not us]
+        if not rem_o or not rem_a:
+            continue
+        rem_o_s = "".join(op[i] for i in rem_o)
+        rem_a_s = "".join(st["p_str"][i] for i in rem_a)
+        if len(rem_o) == 1 or len(rem_a) == 1:
+            if rem_o_s == rem_a_s and ov > 0:
+                blocks = [SequenceMatcher(None, rem_o_s, rem_a_s).find_longest_match(0, len(rem_o_s), 0, len(rem_a_s))]
+            elif ov > 0 and len(rem_o) == 1 and len(op) >= 2 and any(o_used):
+                if not o_used[0] and rem_a_s.endswith(rem_o_s):
+                    blocks = [Match(0, len(rem_a_s) - 1, 1)]
+                elif not o_used[-1] and rem_a_s.startswith(rem_o_s):
+                    blocks = [Match(0, 0, 1)]
+                else:
+                    continue
+            else:
+                continue
+        else:
+            blocks = [b for b in SequenceMatcher(None, rem_o_s, rem_a_s, autojunk=False).get_matching_blocks() if b.size >= 2]
+        m_len = sum(b.size for b in blocks)
+        if m_len < 1:
+            continue
+        if ov <= 0 and (m_len / len(rem_a) < 0.70 or m_len / len(op) < 0.70):
+            continue
+        hit_a_p = [rem_a[b.b + k] for b in blocks for k in range(b.size)]
+        ms0, me0 = _unit_span_for_p(st, hit_a_p)
+        if overlap(ms0, me0, e["start"] - 0.25, e["end"] + 0.25) <= 0:
+            continue
+        for b in blocks:
+            for k in range(b.size):
+                o_used[rem_o[b.a + k]] = True
+    need = max(2 if len(op) >= 2 else 1, int(0.55 * len(op)))
+    return sum(o_used) >= need
+
+
+def _settle_asr_axis(a_states, sub_states, sub_items, ocr_items, m: dict, pack):
+    """在已完成广播字幕一对一字音额度核销（a_states / sub_states）的基础上，关联画面字并结算每条未核销 ASR。"""
+    asr_th, dup_th = m["asr_match_similarity"], m["dup_similarity"]
 
     # 第二阶段：记录画面字 ocr_items 与未核销 ASR 词素的字面重合关联（绝不在规则层凭画面字删除语音！
     # 因规则层无法区分画面字是 info 说明牌还是 dialogue 台词硬字幕，去留与合并统一交由带画面的 organize 大模型裁决；
@@ -1040,9 +1126,18 @@ def _consume_asr_axis(asr, sub_items, ocr_items, m: dict, pack):
                         prev_c["asr_hint"] = (hint + " " + full_uttr).strip()
                         n_hint += 1
 
+        distinct_turn = any(o.get("distinct_from_subs") for o in st["ocr_links"]) or any(
+            st_c["c"] not in st["sub_links"]
+            and len(st_c["cp"]) > 0
+            and sum(st_c["used"]) / len(st_c["cp"]) >= 0.70
+            and overlap(a["start"] - 0.35, a["end"] + 0.35, st_c["c"]["start"], st_c["c"]["end"]) > 0
+            and full_sim(a["text"], spoken(st_c["c"]["text"]) or st_c["c"]["text"]) >= dup_th
+            for st_c in sub_states.values()
+        )
         asr_items.append({"id": a["id"], "src": "asr", "start": a["start"], "end": a["end"], "text": a["text"],
                           "uncovered": True,
                           **({"ocr_overlap": True} if st["ocr_links"] else {}),
+                          **({"distinct_from_subs": True} if distinct_turn else {}),
                           **({"completes_sub": completes_prev_id} if completes_prev_id else {}),
                           **({"second_pass": True} if a.get("second_pass") else {}),
                           **({"speaker": a["speaker"]} if a.get("speaker") else {})})
@@ -1099,7 +1194,10 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         if c_spk and not c.get("speaker"):
             c["speaker"] = c_spk
 
-    # 1. 画面字分类（先对齐 ASR，再做零歧义硬去重与词级安全吸附）
+    # 0.5 先由官方广播字幕 sub_items 在 ASR 连续字音流上完成一对一额度核销（禁止 1 条广播字幕既核销语音、又在 dup_of 跨发声删掉另一声的画面硬字幕）
+    a_states, sub_states = _consume_subs_on_asr_axis(asr, sub_items, pack)
+
+    # 1. 画面字分类（先对齐 ASR，再结合剩余未核销字音额度做零歧义硬去重与词级安全吸附）
     reviewed = any("text_local" in e for e in ocr_all)  # 做过视觉复核（没复核过的条目才值得怀疑）
     ocr_items = []
     for e in ocr_events:
@@ -1122,7 +1220,9 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         # - 长句（>= 6 字）：按 _mostly_said 判断整句重复（省掉大量一字不差的重复台词）；
         #   底部居中台词还要求问号一致（陈述与反问不硬去重）；人名年龄卡要求更严（不吞掉带年龄/头衔的独立信息卡）；
         # - 短句（< 6 字，如一问一答「（取材者）全部？」vs「全部」、角落地名/人名卡「新潟港」「ラナさん」）：
-        #   必须与某条字幕整条几乎完全一致且问号一致才硬去重，否则放行交给 organize 大模型按语义判断。
+        #   必须与某条字幕整条几乎完全一致且问号一致才硬去重，否则放行交给 organize 大模型按语义判断；
+        # - 一对一字音额度防线：若 near 中的广播字幕自身字音额度已在 ASR 轴上核销完另一次发声，而剩余未核销 ASR 字音流
+        #   仍能匹配当前画面字 e（说明现场实际说了不止一遍，如两人先后说「絶品」），严禁“一票两销”按 dup_of 删掉画面字。
         if len(norm(e["text"])) >= 6:
             q_ok = (not bc) or any(("?" in t or "？" in t) == q_e for t in near_spoken)
             et, st = norm(e["text"]), norm(said)
@@ -1140,6 +1240,10 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
             # 短句（< 6 字）硬去重仅限底部居中台词（如一问一答「全部」），角落地名/短人名牌（「新潟港」「鮎飛つや」）一律放行给 organize
             is_dup = bool(bc and any(full_sim(e["text"], t) >= dup_th
                                      and ("?" in t or "？" in t) == q_e for t in near_spoken))
+        distinct_from_subs = False
+        if is_dup and _ocr_backed_by_unconsumed_asr(e, e_spk, near, a_states, sub_states, pack):
+            is_dup = False
+            distinct_from_subs = True
         if is_dup:
             e["dup_of"] = [c["id"] for c in hit]
             continue
@@ -1172,7 +1276,8 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
         item = {"id": e["id"], "src": "ocr", "start": e["start"], "end": e["end"], "text": e["text"],
                 "zone": e["zone"], "rect": e["rect"], "ocr_score": e["score"],
                 **({"moving": True} if e.get("moving") else {}),
-                **({"scroll": e["scroll"]} if e.get("scroll") else {})}
+                **({"scroll": e["scroll"]} if e.get("scroll") else {}),
+                **({"distinct_from_subs": True} if distinct_from_subs else {})}
         if e.get("ocr_check"):
             item["ocr_check"] = dict(e["ocr_check"])
         if e.get("crop"):
@@ -1197,8 +1302,8 @@ def fuse(subs, ocr_events, asr, m: dict, pack, duration=0.0):
                 item["start"] = snapped
         ocr_items.append(item)
 
-    # 2. 语音：在 ASR 读音词素时间轴上对广播字幕与说话画面字做一对一单调额度核销（含句首/句尾未核销残余半句切片）
-    asr_items, n_hint = _consume_asr_axis(asr, sub_items, ocr_items, m, pack)
+    # 2. 语音：在已完成广播字幕字音额度核销的基础上关联画面字并结算未核销残余语音（含句首/句尾未核销半句切片）
+    asr_items, n_hint = _settle_asr_axis(a_states, sub_states, sub_items, ocr_items, m, pack)
 
     for c in sub_items:
         c.pop("_asr_ids", None)

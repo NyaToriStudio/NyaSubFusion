@@ -270,6 +270,8 @@ def item_line(it, asr_only: bool = False) -> str:
         extra.append(_position(it))
         if it.get("over_speech"):
             extra.append("同一时间字幕在说别的话")
+        if it.get("distinct_from_subs"):
+            extra.append("另一次独立发声，勿与同期自带字幕合并")
         if it.get("ocr_score", 1) < 0.85:
             extra.append("OCR 置信度低")
     if it.get("split_from"):  # 原来一条字幕里两个人各说一句，拆开了（见 fusion/speakers.py）
@@ -278,6 +280,8 @@ def item_line(it, asr_only: bool = False) -> str:
         if it.get("completes_sub"):
             extra.append(f"接续前句缺字字幕 {it['completes_sub']}")
         extra.append("无自带字幕，同期有画面字" if it.get("ocr_overlap") else "无字幕覆盖")
+        if it.get("distinct_from_subs"):
+            extra.append("另一次独立发声，勿与同期自带字幕合并")
     if it.get("speaker"):
         extra.append(f"说话人：{it['speaker']}")
     if it["src"] == "asr" and it.get("second_pass"):

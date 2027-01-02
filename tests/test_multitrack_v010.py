@@ -561,3 +561,55 @@ def test_fuse_and_organize_complete_sub_missing_tail_without_punctuation_relianc
     assert by_src[("o617",)]["type"] == "info" and by_src[("o617",)]["end"] == 590.25
 
 
+def test_fuse_phoneme_stream_quota_keeps_second_utterance_and_handles_misaligned_splits():
+    """#218：连续字音流一对一额度核销统一贯穿 dup_of：
+    1) 两人先后说同词「絶品」（即使第 2 声极短无声纹标签、或两声被 ASR 连成一段），1 条广播字幕核销 1 遍后不能跨发声硬删画面字，并标 distinct_from_subs；
+    2) 同一遍发言在字幕（abc, def）与声音（abcd, ef 或 ab, cd, ef）断句切法不一致时，跨段单音素交界核销归零，画面字照常判为 dup_of。"""
+    ja = lang.get("ja")
+
+    # 1a) 实片 #218：a316(S23) + a317(无 speaker)，广播字幕 c167 核销 a317 后额度耗尽，o905 对应未核销的 a316 完整保留
+    subs_echo = [{"id": "c167", "start": 1281.867, "end": 1283.867, "text": "（取材者）絶品。"}]
+    ocr_echo = [_ocr("o905", 1281.553, 1283.453, "絶品", rect=(0.457, 0.8764, 0.5437, 0.9625))]
+    asr_echo = [
+        {"id": "a316", "start": 1281.538, "end": 1282.018, "text": "絶品。", "speaker": "S23"},
+        {"id": "a317", "start": 1282.338, "end": 1282.718, "text": "絶品。"},
+    ]
+    out1 = fuse(subs_echo, ocr_echo, asr_echo, FUSION, ja, 3600.0)
+    by1 = {it["id"]: it for it in out1["items"]}
+    assert {"a316", "o905", "c167"} <= set(by1) and "a317" not in by1
+    assert not ocr_echo[0].get("dup_of")
+    assert by1["o905"].get("distinct_from_subs") is True and by1["a316"].get("distinct_from_subs") is True
+    assert "另一次独立发声" in prompts.item_line(by1["o905"])
+    assert "另一次独立发声" in prompts.item_line(by1["a316"])
+
+    # 1b) 即使 ASR 把先后两声连成同一段「絶品。絶品。」，字音流核销 1 遍后仍剩 1 遍未核销字音支撑 o905
+    ocr_echo2 = [_ocr("o905", 1281.553, 1283.453, "絶品", rect=(0.457, 0.8764, 0.5437, 0.9625))]
+    asr_merged = [{"id": "a316m", "start": 1281.538, "end": 1282.718, "text": "絶品。絶品。"}]
+    out1b = fuse(subs_echo, ocr_echo2, asr_merged, FUSION, ja, 3600.0)
+    by1b = {it["id"]: it for it in out1b["items"]}
+    assert "o905" in by1b and not ocr_echo2[0].get("dup_of")
+
+    # 2) 单次发言断句错位（字幕 abc, def vs 声音 abcd, ef 以及 ab, cd, ef）：字音全部核销归零，画面字照常 dup_of 去重
+    subs_split = [
+        {"id": "c1", "start": 10.0, "end": 11.4, "text": "これは美しい"},
+        {"id": "c2", "start": 11.4, "end": 13.0, "text": "贈り物です。"},
+    ]
+    for asr_split in (
+        [
+            {"id": "a1", "start": 10.0, "end": 12.1, "text": "これは美しい贈り物"},
+            {"id": "a2", "start": 12.1, "end": 12.9, "text": "です。"},
+        ],
+        [
+            {"id": "a1", "start": 10.0, "end": 10.7, "text": "これは"},
+            {"id": "a2", "start": 10.7, "end": 12.1, "text": "美しい贈り物"},
+            {"id": "a3", "start": 12.1, "end": 12.9, "text": "です。"},
+        ],
+    ):
+        ocr_single = [_ocr("o1", 10.0, 13.0, "これは美しい贈り物です")]
+        out2 = fuse(subs_split, ocr_single, asr_split, FUSION, ja, 60.0)
+        by2 = {it["id"]: it for it in out2["items"]}
+        assert "o1" not in by2 and ocr_single[0].get("dup_of") == ["c1", "c2"]
+        assert not [it for it in out2["items"] if it["src"] == "asr"]
+
+
+
