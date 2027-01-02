@@ -121,16 +121,18 @@ def _ask(llm, group, paths, frames_for=None, boxed=None):
 
 
 def _ask_each(llm, group, paths, frames_for=None, boxed=None):
-    """一批复核失败（返回条数不对、不是 JSON…）时逐条单独问；单独问也失败的那条保留本地结果。"""
+    """一批复核失败（返回条数不对、不是 JSON…）时逐条单独问；仍失败项记空字典由上层统一报错中止。"""
+    from .client import FatalLLMError
+
     boxed = boxed or [False] * len(paths)
     out = []
     for j in range(len(group)):
         try:
             out.append(_ask_once(llm, [group[j]], [paths[j]], frames_for([j]) if frames_for else None, [boxed[j]])[0])
-        except Cancelled:  # 停止按钮：不能当成一次普通失败吞掉
+        except (Cancelled, FatalLLMError):  # 停止按钮 / 接口致命错误：不能当成普通格式错误吞掉
             raise
         except Exception as ex:
-            log(f"  {group[j]['id']}：单独复核也失败，保留本地结果：{ex}")
+            log(f"  {group[j]['id']}：单独复核也失败：{ex}")
             out.append({})
     return out
 
@@ -366,28 +368,41 @@ def refine_ocr(events, cfg, workdir, cache_dir, batch=4, video=None, context=Fal
     try:
         progress(0, len(todo), "复核", every=0)
         results = parallel_map(prepared, ask_group, workers, on_done=on_done)
-    except FatalLLMError as ex:
-        log(f"  {ex}")
-        log("  视觉复核已跳过，继续使用本地 OCR 结果。请检查 [llm] vision_model / model")
+        ok_crops = 0
+        for (_, group, _, _, _, _), got in zip(prepared, results):
+            for e, g in zip(group, got):
+                if not g:
+                    continue
+                ok_crops += 1
+                e["text_local"] = e["text"]
+                if truncated(g.get("text") or "", e["text"]):
+                    short.append(e)
+                    if g.get("kind") in ("caption", "scene"):
+                        e["kind"] = g["kind"]
+                    continue
+                _apply(e, g)
+        if todo and ok_crops < len(todo):
+            raise RuntimeError(
+                f"视觉复核有 {len(todo) - ok_crops} 条特写因接口报错未能完成（已成功 {ok_crops} 条均已缓存），"
+                f"已中止流程（不回退本地 OCR）；待接口恢复后重试即可续跑"
+            )
+        if boxed:
+            log(f"  {n_boxed} 条用截图那一帧重新截了特写、框出了要转写的字"
+                + (f"（另外 {len(todo) - n_boxed} 条是旧的识别结果、字又挪过，用原来的特写）" if n_boxed < len(todo) else ""))
+        if short:
+            _retry_short(llm, short, workdir, video, batch, float(cfg.ocr.fps), workers=workers)
         return events
-    for (_, group, _, _, _, _), got in zip(prepared, results):
-        for e, g in zip(group, got):
-            e["text_local"] = e["text"]
-            if truncated(g.get("text") or "", e["text"]):
-                short.append(e)
-                if g.get("kind") in ("caption", "scene"):
-                    e["kind"] = g["kind"]
-                continue
-            _apply(e, g)
-    if boxed:
-        log(f"  {n_boxed} 条用截图那一帧重新截了特写、框出了要转写的字"
-            + (f"（另外 {len(todo) - n_boxed} 条是旧的识别结果、字又挪过，用原来的特写）" if n_boxed < len(todo) else ""))
-    if short:
-        _retry_short(llm, short, workdir, video, batch, float(cfg.ocr.fps), workers=workers)
-    # 整帧画面一批一张、占地方，复核完删掉（中途停止的留着，下次接着用；重新截出来的一样，请求缓存照样命中）
-    for d in ("frames", "marked", "recrop"):
-        shutil.rmtree(os.path.join(workdir, "crops", d), ignore_errors=True)
-    return events
+    except FatalLLMError as ex:
+        err = FatalLLMError(
+            f"视觉大模型复核失败，已中止流程（不回退本地 OCR；已成功复核的特写均已保存在 llm_cache，"
+            f"修复接口或更换 [llm] vision_model 后重跑即可续跑）：{ex}"
+        )
+        err.status = getattr(ex, "status", None)
+        raise err from ex
+    finally:
+        # 整帧画面一批一张、占地方，复核完或报错退出时清理临时图（已成功结果在 llm_cache 中照常命中）
+        for d in ("frames", "marked", "recrop"):
+            shutil.rmtree(os.path.join(workdir, "crops", d), ignore_errors=True)
 
 
 def _retry_short(llm, short, workdir, video, batch, fps, workers=1):
@@ -415,21 +430,29 @@ def _retry_short(llm, short, workdir, video, batch, fps, workers=1):
     batches = [ready[i:i + batch] for i in range(0, len(ready), batch)]
 
     def ask_short(group):
+        paths = [os.path.join(workdir, e["crop"]) for e in group]
         try:
-            return _ask(llm, group, [os.path.join(workdir, e["crop"]) for e in group])
+            return _ask(llm, group, paths)
         except (Cancelled, FatalLLMError):  # 停止按钮 / 配置错误：不能吞掉
             raise
         except Exception as ex:
-            log(f"  重新复核失败：{ex}")
-            return None
+            log(f"  重截特写整批复核失败（{ex}），逐条单独复核")
+            return _ask_each(llm, group, paths)
 
+    short_failed = 0
     for group, got in zip(batches, parallel_map(batches, ask_short, workers)):
-        if got is None:
-            continue
         for e, g in zip(group, got):
+            if not g:
+                short_failed += 1
+                continue
             # 还是半截：几行字幕先后出现、没有哪一帧同时有全部的字。本地识别把各帧的字都记下了，置信度高就信本地的
             if truncated(g.get("text") or "", e["text_local"]) and e.get("score", 0) >= 0.95:
                 if g.get("kind") in ("caption", "scene"):
                     e["kind"] = g["kind"]
                 continue
             _apply(e, g)
+    if short_failed:
+        raise RuntimeError(
+            f"视觉复核有 {short_failed} 条重截特写因接口报错未能完成，已中止流程（不回退本地 OCR）；"
+            f"待接口恢复后重跑即可续跑"
+        )

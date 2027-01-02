@@ -580,7 +580,7 @@ def organize_api(items, cfg, cache_dir, src_code, known_terms, *, video=None, gr
     返回 (cues, glossary)。"""
     from pathlib import Path
 
-    from .client import FatalLLMError, LLM
+    from .client import FatalLLMError, LLM, is_vision_unsupported_error
 
     llm = LLM(cfg, cache_dir=cache_dir, effort=cfg.effort("organize"), purpose="organize")
     src = lang.get(src_code)
@@ -628,14 +628,17 @@ def organize_api(items, cfg, cache_dir, src_code, known_terms, *, video=None, gr
     if use_grids:
         from ..sources import asr_visual
     all_cues = []
+    grids_ever_ok = False
 
     def _ask_chunk(user_text, chunk_grids):
-        nonlocal use_grids
+        nonlocal use_grids, grids_ever_ok
         if use_grids and chunk_grids:
             try:
-                return llm.chat_json(system, user_text + prompts.ORGANIZE_GRIDS_NOTE, chunk_grids), True
+                res = llm.chat_json(system, user_text + prompts.ORGANIZE_GRIDS_NOTE, chunk_grids)
+                grids_ever_ok = True
+                return res, True
             except FatalLLMError as e:
-                if e.status in (401, 403):
+                if grids_ever_ok or not is_vision_unsupported_error(e):
                     raise
                 use_grids = False
                 if callable(on_vision_unsupported):
@@ -779,17 +782,19 @@ class Asker:
     """带画面问；接口不收图片（模型不支持看图）就这一集剩下的都不带图。"""
 
     def __init__(self, llm, frames):
-        self.llm, self.frames, self.use = llm, frames or {}, bool(frames)
+        self.llm, self.frames, self.use, self.ever_ok = llm, frames or {}, bool(frames), False
 
     def __call__(self, system, prompt, chunk, limit=None):
-        from .client import FatalLLMError
+        from .client import FatalLLMError, is_vision_unsupported_error
 
         imgs = chunk_images(chunk, self.frames)[:limit] if self.use else []
         if imgs:
             try:
-                return self.llm.chat_json(system, prompt + prompts.FRAMES_NOTE, imgs)
+                res = self.llm.chat_json(system, prompt + prompts.FRAMES_NOTE, imgs)
+                self.ever_ok = True
+                return res
             except FatalLLMError as e:
-                if e.status in (401, 403):
+                if self.ever_ok or not is_vision_unsupported_error(e):
                     raise
                 self.use = False
                 log(f"  翻译接口不接受图片（{str(e)[:120]}），这一集改为不带画面截图翻译")

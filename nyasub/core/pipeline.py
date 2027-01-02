@@ -1141,7 +1141,7 @@ class Run:
                          size=(v["width"], v["height"]) if v.get("width") else None,
                          unread=load_json(self.proj.stage("ocr_unread.json"), []))
         if use_frames and out and not any("text_local" in e for e in out):
-            return group_static(out, aspect)  # 整帧复核完全跳过（例如接口不可用）时退回程序静态分组
+            return group_static(out, aspect)  # 全为预筛台标/振假名（无须送 VLM 复核的条目）时保持静态分组
         return out
 
     def _refine_on(self):

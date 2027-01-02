@@ -15,8 +15,30 @@ from ..env import cache_valid, check_cancel, current_op, log, op_stage
 
 
 class FatalLLMError(RuntimeError):
-    """配置类错误（模型不存在、key 无效等），不重试。status：接口返回的状态码。"""
+    """重试耗尽或不可恢复的接口配置/鉴权/模型错误。status：接口返回的状态码。"""
     status = None
+
+
+_VISION_UNSUPPORTED_TOKENS = (
+    "image", "vision", "multimodal", "multi-modal", "media", "picture", "photo",
+    "image_url", "input_image", "content must be a string", "expected string",
+    "不支持图", "视觉", "图片",
+)
+_MODEL_ROUTING_ERR_TOKENS = (
+    "model is not supported", "model_not_found", "does not exist", "unknown model",
+    "no endpoints found", "channel", "upstream", "account",
+)
+
+
+def is_vision_unsupported_error(err: BaseException) -> bool:
+    """判断首包 400/415/422 是否确系“纯文本模型不支持输入图片”（而非网关节点抽风、模型名错误或账号不支持该模型）。"""
+    status = getattr(err, "status", None)
+    if status not in (400, 415, 422):
+        return False
+    low = str(err).lower()
+    if any(t in low for t in _MODEL_ROUTING_ERR_TOKENS) and not any(t in low for t in ("image", "vision", "multimodal", "不支持图", "图片")):
+        return False
+    return any(t in low for t in _VISION_UNSUPPORTED_TOKENS)
 
 
 class LLM:
@@ -136,11 +158,16 @@ class LLM:
                     err = FatalLLMError(f"大模型接口报错（402，账户余额不足，到接口网站充值后再运行）：{msg[:300]}")
                     err.status = status
                     raise err from e
-                if status in (400, 401, 403, 404, 415, 422):
+                if status in (401, 403):
                     err = FatalLLMError(f"大模型接口报错（{status}）：{msg[:300]}")
                     err.status = status
                     raise err from e
                 if attempt == self.max_retries:
+                    if status in (400, 404, 415, 422):
+                        retry_note = f"，重试 {self.max_retries} 次后仍失败" if self.max_retries > 0 else ""
+                        err = FatalLLMError(f"大模型接口报错（{status}{retry_note}）：{msg[:300]}")
+                        err.status = status
+                        raise err from e
                     break
                 wait = min(60, 3 * 2 ** attempt)
                 log(f"  接口调用失败（{msg[:200]}），{wait}s 后重试")

@@ -285,7 +285,7 @@ def test_large_unspoken_display_title_vs_bloated_single_line_dialogue():
 
 
 def test_refine_ocr_outage_circuit_breaker_does_not_poison_text_local(tmp_path, monkeypatch):
-    """VLM 连续全灭（如 503 宕机）时快速熔断抛错、不写 text_local 伪装已复核；400 不支持图片仍温和降级且不写 text_local。"""
+    """VLM 失败（503 宕机或 400 重试耗尽）时一律异常中止、严禁静默回退本地 OCR 或伪造 text_local。"""
     import numpy as np
     import pytest
     from nyasub.llm import client, refine
@@ -321,7 +321,7 @@ def test_refine_ocr_outage_circuit_breaker_does_not_poison_text_local(tmp_path, 
     assert len(calls_503) == 24
     assert not any("text_local" in e for e in evs1)
 
-    # 2) 400 纯文本模型不支持图片：温和跳过，且不写 text_local（让 pipeline._refine 正常退回 group_static）
+    # 2) 400/415/422 重试耗尽后的 FatalLLMError（无论首帧还是中途）：严禁静默跳过或回退本地 OCR，必须直接抛异常中止
     class NoVision400:
         kind = "openai"
 
@@ -332,8 +332,28 @@ def test_refine_ocr_outage_circuit_breaker_does_not_poison_text_local(tmp_path, 
 
     monkeypatch.setattr(client, "LLM", lambda *a, **k: NoVision400())
     evs2 = [dict(e) for e in base_evs[:3]]
-    out2 = refine.refine_ocr(evs2, Config(), str(tmp_path), None, video=str(vid), size=(320, 180))
-    assert len(out2) == 3 and not any("text_local" in e for e in out2)
+    with pytest.raises(FatalLLMError, match="不回退本地 OCR"):
+        refine.refine_ocr(evs2, Config(), str(tmp_path), None, video=str(vid), size=(320, 180))
+    assert not any("text_local" in e for e in evs2)
+
+    # 2b) 中途网关节点报 400（前 1 帧成功、第 2 帧报 400）：同样直接抛 FatalLLMError 中止，不写半成品缓存
+    mid_400_calls = []
+
+    class MidGateway400:
+        kind = "openai"
+
+        def chat_json(self, *_a, **_k):
+            mid_400_calls.append(1)
+            if len(mid_400_calls) >= 2:
+                err = FatalLLMError("The 'gpt-6-luna' model is not supported when using Codex with a ChatGPT account.")
+                err.status = 400
+                raise err
+            return {"items": [{"text": "テスト字幕1", "kind": "caption", "box": [200, 880, 800, 960]}]}
+
+    monkeypatch.setattr(client, "LLM", lambda *a, **k: MidGateway400())
+    evs2b = [dict(e) for e in base_evs[:3]]
+    with pytest.raises(FatalLLMError, match="不回退本地 OCR"):
+        refine.refine_ocr(evs2b, Config(), str(tmp_path), None, video=str(vid), size=(320, 180))
 
     # 3) 偶发单帧 503：不静默放行进入后续翻译，抛错暂停以便基于 llm_cache 秒续补跑
     calls_one = []
@@ -377,3 +397,61 @@ def test_refine_ocr_outage_circuit_breaker_does_not_poison_text_local(tmp_path, 
     with pytest.raises(RuntimeError, match="连续多批全部失败"):
         refine.refine_ocr(evs4, Config(), str(tmp_path), None, video=str(vid), size=(320, 180))
     assert len(calls_mid) == 36  # 第 1 批 12 帧成功 + 第 2/3 批 24 帧失败后立即熔断，不再跑第 4 批
+
+
+def test_llm_client_retries_transient_gateway_400_then_aborts_on_exhaustion(monkeypatch):
+    """多节点网关偶发切到坏节点返回 HTTP 400 时先按 max_retries 重试；重试恢复即成功，重试耗尽抛 FatalLLMError(status=400)。"""
+    import pytest
+    import time
+    from nyasub.core import config as config_mod
+    from nyasub.llm import client
+    from nyasub.llm.client import FatalLLMError
+
+    monkeypatch.setenv("NYASUB_TEST_KEY", "x")
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    cfg = config_mod.Config.model_validate({"llm": {"model": "gpt-6-luna", "api_key_env": "NYASUB_TEST_KEY", "max_retries": 2}})
+    llm = client.LLM(cfg)
+
+    class BadNode400(Exception):
+        status_code = 400
+
+    class Resp:
+        usage = None
+        choices = [type("C", (), {"message": type("M", (), {"content": '{"ok": true}'})()})()]
+
+    # 1) 第 1 次命中坏节点 400，第 2 次重试切到健康节点恢复
+    calls = []
+
+    def flaky_create(**_kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise BadNode400("Error code: 400 - The 'gpt-6-luna' model is not supported when using Codex with a ChatGPT account.")
+        return Resp()
+
+    monkeypatch.setattr(llm.client.chat.completions, "create", flaky_create)
+    assert llm._call("sys", "usr", None) == {"ok": True}
+    assert len(calls) == 2
+
+    # 2) 连续 1 + max_retries 次均报 400：重试耗尽后抛 FatalLLMError(status=400)
+    calls.clear()
+
+    def always_400(**_kw):
+        calls.append(1)
+        raise BadNode400("Error code: 400 - The 'gpt-6-luna' model is not supported when using Codex with a ChatGPT account.")
+
+    monkeypatch.setattr(llm.client.chat.completions, "create", always_400)
+    with pytest.raises(FatalLLMError, match="重试 2 次后仍失败") as ei:
+        llm._call("sys", "usr", None)
+    assert ei.value.status == 400
+    assert len(calls) == 3
+
+    # 3) 401 鉴权错误不浪费重试，首包立即抛 FatalLLMError(status=401)
+    class BadAuth401(Exception):
+        status_code = 401
+
+    calls.clear()
+    monkeypatch.setattr(llm.client.chat.completions, "create", lambda **_kw: (calls.append(1), (_ for _ in ()).throw(BadAuth401("invalid api key"))))
+    with pytest.raises(FatalLLMError) as ei401:
+        llm._call("sys", "usr", None)
+    assert ei401.value.status == 401
+    assert len(calls) == 1

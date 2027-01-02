@@ -589,22 +589,16 @@ def refine_scrolling_clusters(llm, events, todo, cfg, workdir, video, size, read
         mode_lbl = "全景长条拼接" if mode == "slit" else "连续抽帧序列"
         dir_lbl = ("右→左" if direction < 0 else "左→右") if axis == "x" else ("下→上" if direction < 0 else "上→下")
         log(f"  检测到连续滚动字幕段（{t_c0:.1f}–{t_c1:.1f}s，{dir_lbl}，{step * fps_eff:.0f}px/s，原本地 {len(grp)} 条）→ 采用{mode_lbl}复核")
-        try:
-            if mode == "slit":
-                got = _run_slit_cluster(
-                    llm, frames, fps_eff, t0, axis, band, step, direction,
-                    read_dir, f"c{ci}", workdir, grp[0]["id"], sw, sh, crop_xywh,
-                )
-            else:
-                got = _run_filmstrip_cluster(
-                    llm, frames, fps_eff, t0, axis, band, step, direction,
-                    read_dir, f"c{ci}", workdir, grp[0]["id"], grp,
-                )
-        except (Cancelled, FatalLLMError):
-            raise
-        except Exception as ex:
-            log(f"  滚动字幕段 {t_c0:.1f}–{t_c1:.1f}s {mode_lbl}复核失败（{ex}），回退常规单帧复核")
-            continue
+        if mode == "slit":
+            got = _run_slit_cluster(
+                llm, frames, fps_eff, t0, axis, band, step, direction,
+                read_dir, f"c{ci}", workdir, grp[0]["id"], sw, sh, crop_xywh,
+            )
+        else:
+            got = _run_filmstrip_cluster(
+                llm, frames, fps_eff, t0, axis, band, step, direction,
+                read_dir, f"c{ci}", workdir, grp[0]["id"], grp,
+            )
 
         if got:
             taken_ids.update(e["id"] for e in grp)
